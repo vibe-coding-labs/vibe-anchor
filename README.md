@@ -7,45 +7,92 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 ## 它解决什么
 
 - 平时在 SSH/mosh 里开 Claude Code，终端一断、SSH 一掉，回合就没了。
-- `vibe-anchor` 把每个 Claude Code 会话托管在本机 **独立的 tmux server** 里（默认 socket `va`，不干扰你已有的 ~90 个 `default` session），终端只是一个可随时进出、可随时换的客户端。
+- `vibe-anchor` 把每个 Claude Code 会话托管在本机 **独立的 tmux server** 里（默认 socket `va`，不干扰 `default` server 上已有的几十个 session），终端只是一个可随时进出、可随时换的客户端。
 - **隔离键 = 目录的绝对路径**。同一目录只认一个锚定会话；会话名形如 `va-<目录名>-<hash8>`，同一目录永远是同一个 key。
 - 启动器直接用你 PATH 上的快捷命令：`claude`、`cc-opencode`、`cc-agent`、`cc-code`、`cc-opencode-001`…（全部 `cc-*` 包装器原样走，等价于你在终端里直接敲它）。
-- 状态机只有两个模式：`auto`（无人值守）与 `hold`（人类接管）。`attach` 进入即 `hold`，退出恢复原模式；`release` 交还 `auto`。
+- 状态机：`auto`（无人值守）与 `hold`（人类接管）。`attach` 进入即 `hold`，离开后自动恢复进入前的模式。
 
-## 快速开始
+## 安装到本机（已执行）
 
 ```bash
-cargo build --release          # 产出 target/release/vibe-anchor
-va install --systemd           # 建 va / vibe-anchor 软链 + ~/.bashrc hook + systemd ensure.timer
-
-# 用某个快捷启动器，在目录里锚一个会话（默认 --continue 续跑最近对话）
-va start --dir ~/github/foo --launcher cc-opencode
-
-# 列出所有锚定会话（STATE / DETAIL / LAUNCHER / MODE / ATTACHED / AGE / SESSION / DIR）
-va list
-
-# 接管（自动 hold，Ctrl-b d 分离后恢复 auto）
-va attach ~/github/foo
-
-# 无人值守发指令 / 查看 / 出图
-va send ~/github/foo "把单测跑一遍并修掉失败项"
-va run  ~/github/foo --compact "继续完成 docs/990 的任务"
-va capture ~/github/foo --lines 40
-va anchor ~/github/foo            # -> ~/.local/state/vibe-anchor/outputs/<slug>.png
-
-# 交还自动 / 重启 / 关闭 / 现场恢复
-va release ~/github/foo
-va restart ~/github/foo
-va kill ~/github/foo --yes
-va recover
-va ensure
+./install.sh
+# = cargo build --release
+#   + 软链 ~/.local/bin/{va,vibe-anchor} -> target/release/vibe-anchor
+#   + 写 ~/.local/bin/vibe-anchor-shell.sh 并在 ~/.bashrc source 一行
+#   + 安装并启用 ~/.config/systemd/user/vibe-anchor-ensure.timer
+#   + 运行 va doctor 体检
 ```
 
-在交互终端直接敲 `va`（无参数）进入 TUI：`↑↓/jk` 选择、`Enter` 接管、`a` 新建、`s` 发 `continue`、`h` 切 hold/auto、`p` 出 PNG、`r` 刷新、`q` 退出。
+## 日常用法（你要求的三个操作）
+
+```bash
+# 1) 当前目录绑定的会话（默认只看当前目录；--all 全部，--all-tmux 连非托管 tmux 会话）
+vibe-anchor list
+vibe-anchor list --dir ~/github/foo   # 看指定目录
+vibe-anchor list --all
+
+# 2) 用快捷启动脚本在当前目录起一个新会话（同目录已有活会话则直接接管；已退出则自动重启）
+vibe-anchor new cc-opencode
+vibe-anchor new cc-opencode-001 --dir ~/github/foo
+vibe-anchor new cc-agent --fresh      # 不加 --continue
+vibe-anchor new                              # 用配置默认启动器（claude）
+vibe-anchor new cc-opencode --no-attach      # 只起后台
+
+# 3) 接管某个会话（目标可以是会话名 / 绝对路径 / 唯一子串；省略=当前目录）
+vibe-anchor attach
+vibe-anchor attach va-foo-1a2b3c4d
+vibe-anchor attach ~/github/foo
+```
+
+### 怎么退出 attach？（安全退出）
+
+tmux 的标准分离键，**不要按 Ctrl-C / Ctrl-D**（那会杀 Claude 或退到 tmux 外）：
+
+```
+先按 Ctrl-b，松开，再按 d
+```
+
+- 会话继续在后台跑，Claude 回合不会被打断。
+- 退出后 `mode` 自动恢复为进入前（`auto`/`hold`）。
+- 从外面踢掉所有客户端：`vibe-anchor detach <目标>`。
+- **其他已连接的客户端**（比如之前的 SSH 没断）不受影响，你重新 `attach` 即可。
+- 终端卡死/SSH 断了也没关系：tmux 检测到客户端消失，`client-detached` hook 同样自动恢复 mode，会话照常跑。
+
+attach 前会打印一行提示 `进入会话… 离开：先按 Ctrl-b 再按 d`。
+
+## 其余命令
+
+```bash
+# 不动终端投递 / 查看
+vibe-anchor prompt "把单测跑一遍并修掉失败项"   # 当前目录会话；没有会话则用默认启动器新建
+vibe-anchor send   <目标> "文本"              # 已有会话，强制发
+vibe-anchor run    <目标> --compact "任务"     # 先 /compact 再等空闲再发
+vibe-anchor capture <目标> --lines 40
+vibe-anchor anchor  <目标>                     # PNG 截图 -> ~/.local/state/vibe-anchor/outputs/
+
+# 生命周期
+vibe-anchor release <目标>      # 交还 auto（working 时拒绝，VIBE_ANCHOR_FORCE=1 强制）
+vibe-anchor detach  <目标>      # 从外面分离所有客户端（安全退出 attach 的远程版）
+vibe-anchor restart <目标>      # 重新拉起（同目录 key 不变，保留原启动参数）
+vibe-anchor kill    <目标> --yes # 关闭并移除
+vibe-anchor recover             # registry 记录 vs tmux 实际存活
+vibe-anchor ensure              # 按 registry 拉起所有消失/死掉的会话（timer 每分钟跑）
+vibe-anchor ensure --dry-run
+vibe-anchor rename  <目标> <新名>
+
+vibe-anchor doctor [--fix]      # 体检：tmux、claude、61 个 cc-* 启动器、linger、Pillow、detach hook…
+vibe-anchor config              # 当前生效配置
+```
+
+直接敲 `va`（无参数，交互终端）进入 TUI：`↑↓/jk` 选择、`Enter` 接管、`n` 新建（填 `目录 启动器`）、`s` 发 `continue`、`h` 切 hold/auto、`p` 出 PNG、`r` 刷新、`q` 退出。
 
 ## 在 Claude Code 子会话里用 `va`
 
-Claude Code 是非交互子 shell，直接跑 TUI 会报「Raw mode is not supported」。`va install` 会往 `~/.bashrc` 追加一段 hook：当 `CLAUDE_CODE_SESSION_ID` 存在且 stdin/stdout 是 TTY 时，`va` 自动带 `-t`；无参数 `va` 也进 TUI。`va list --json`、`va send ...` 这类非交互用法完全不受影响。
+Claude Code 的 Bash 工具是非交互子 shell，且继承了父会话的 `TMUX=/tmp/tmux-1000/default,...`。`~/.bashrc` 里的 hook 只在这类子 shell 生效：
+
+- 自动 `env -u TMUX -u TMUX_PANE` 再调 `va` / `vibe-anchor`，避免误判「在 tmux 里」或连错 server；
+- 交互 tty 时自动加 `-t` 进 TUI，非 tty（管道/脚本）直接执行；
+- 用户自己的普通终端完全不受影响。
 
 ## 状态是怎么判断的
 
@@ -60,22 +107,24 @@ Claude Code 是非交互子 shell，直接跑 TUI 会报「Raw mode is not suppo
 
 ## 7×24 保障
 
-1. 会话跑在 **独立 tmux server**（`socket = "va"`）里，与你的 `default` server 解耦；所有 `va` 命令都带 `-L va`，不会误伤现有 session。
-2. `va ensure`（registry 中每个目录一个会话）由 systemd user timer 每分钟跑一次：目录有记录但会话不存在或 pane 已死，就按原参数重建。本机 `linger=yes`，重启后仍生效。
-3. 每个会话的启动命令固化为 `~/.local/state/vibe-anchor/run/<session>.sh`（0600，启动脚本自动 `unset CLAUDE*`/`AI_AGENT`/`TMUX*`，保留 `ANTHROPIC_*`）。
-4. `va autostart <target>` 额外装一个 `vibe-anchor-attach-<session>.service`：机器重启后由 systemd 以 detached 客户端把会话重新挂回（`attach --no-switch`）。
-5. 如果 Claude 进程崩溃，systemd 一分钟内重建会话；要续跑刚才的对话：新会话默认在该目录已有 `~/.claude/projects/<slug>/*.jsonl` 时自动 `--continue`，也可在 `claude` 里 `/resume`。
+1. 会话跑在 **独立 tmux server**（socket `va`）里；所有 `va` 命令都带 `-L va`，不会误伤现有 session。
+2. `va ensure` 由 systemd user timer 每分钟跑一次：registry 中每个目录一个会话；会话不存在或 pane 已死就按原参数重建。本机 `linger=yes`，重启后仍生效。
+3. 每个会话的启动命令固化为 `~/.local/state/vibe-anchor/run/<session>.sh`（0600，`unset CLAUDE*`/`AI_AGENT`/`TMUX*`，保留 `ANTHROPIC_*`）。
+4. tmux server 挂全局 `client-detached` hook：任何客户端脱离时，若 `@va_mode=hold` 且已无客户端连着，自动恢复 `@va_prev_mode`。
+5. `va autostart <target>` 额外装一个 `vibe-anchor-attach-<session>.service`：机器重启后由 systemd 以 detached 客户端把会话重新挂回。
+6. `va start` / `va new` 默认在**该目录已有历史对话**时自动带 `--continue`（检查 `~/.claude/projects/<slug>/*.jsonl`，没有就不带，避免 `No conversation found to continue` 直接退出）；`--fresh` 强制不续跑。
 
 ## 非目标 / 已知边界
 
-- **不替 Claude 做自动决策**（不自动填权限弹窗）；`hold/auto` 是给外部自动化（vibe-focus、脚本、hook）看的模式标记，`release` 在 `working` 状态会拒绝，除非 `VIBE_ANCHOR_FORCE=1`。
-- 快捷启动器（`cc-opencode` 等）每个都会自检 Sub2API 健康、打印会话计数，因此「本次启动后 N 个」的计数语义是它自己的；`va` 只是原样执行它。
-- 崩溃后重建是**新 Claude 会话**（新 session id）；要接回原对话在 Claude 里 `/resume`。`va start` 默认在**该目录已有历史对话时**自动带 `--continue`（先检查 `~/.claude/projects/<slug>/*.jsonl`，没有就不带，避免 "No conversation found to continue" 直接退出）；`--fresh` 强制不续跑。
-- PNG 截图用 Pillow + Noto Sans CJK，字体缺失时退回纯色卡片 PNG；不含终端颜色。
+- **不替 Claude 做自动决策**（不自动填权限弹窗）；`hold/auto` 是给外部自动化（vibe-focus、脚本、hook）看的模式标记。
+- 快捷启动器（`cc-opencode` 等）每个都会自检 Sub2API 健康、打印会话计数，`va` 只是原样执行它；它自己报错退出时 `list` 会显示 `dead` + 退出码，`va new` 会重新拉起。
+- 崩溃重建是**新 Claude 会话**（新 session id）；要接回原对话在 Claude 里 `/resume`，或依赖上述 `--continue` 自动续跑。
+- PNG 是纯文本渲染（无终端颜色），Nerd 图标替换为 ASCII。
+- attach 里按 `tmux` 的 `Ctrl-b d` 分离；若你想改 prefix 键，在 `~/.tmux.conf` 配置后对 `va` 的独立 server 需自行 `tmux -L va source-file`。
 
 ## 配置
 
-`~/.config/vibe-anchor/config.toml`（可选，全部有默认值）：
+`~/.config/vibe-anchor/config.toml`（可选，全部有默认值），示例见 `examples/config.toml`：
 
 ```toml
 [default]
@@ -85,12 +134,15 @@ args = ["--dangerously-skip-permissions"]
 
 [tmux]
 socket = "va"      # 默认独立 socket；填 "" 用 default server
-cols = 200         # 锚定会话固定 200x50，接管时 tmux 会按客户端尺寸自适应
+cols = 200
 rows = 50
 
 [launchers]
 # 自定义别名，用 @名字 引用
 # fast = "cc-opencode"
+
+[env]
+# 注入到每个锚定会话的环境变量（写进启动脚本，0600）
 ```
 
 ## 文件位置

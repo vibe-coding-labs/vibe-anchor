@@ -171,19 +171,29 @@ impl Tmux {
     /// 在 tmux 内用 switch-client / 在 tmux 外用 attach-session 进入目标会话。
     /// 返回 Ok(true) 表示调用了 attach（进程被 tmux 接管），Ok(false) 表示 switch。    
     pub fn attach_or_switch(&self, target: &str) -> Result<bool, String> {
-        if std::env::var_os("TMUX").is_some() {
-            self.run(&["switch-client", "-t", target])?;
-            Ok(false)
-        } else {
-            let mut c = self.cmd();
-            c.args(["attach-session", "-t", target]);
-            let st = c.status().map_err(|e| format!("tmux attach 失败：{e}"))?;
-            if st.success() {
-                Ok(true)
-            } else {
-                Err(format!("tmux attach 退出码 {}", st.code().unwrap_or(-1)))
+        // 只有「真的处在 tmux 客户端里」才用 switch-client：当前 TMUX 指向的 socket 必须与本工具一致，
+        // 且 TMUX_PANE 对应的 pane 仍在。Claude Code 的工具子 shell 会带着父会话的 TMUX，但那里
+        // 没法 switch，直接 attach 反而可能把用户的终端抢走——所以只有在线时才 switch。
+        if let Some(_tmux_env) = std::env::var_os("TMUX") {
+            let in_pane = std::env::var_os("TMUX_PANE").is_some();
+            if in_pane && self.same_server() {
+                self.run(&["switch-client", "-t", target])?;
+                return Ok(false);
             }
         }
+        let mut c = self.cmd();
+        c.args(["attach-session", "-t", target]);
+        let st = c.status().map_err(|e| format!("tmux attach 失败：{e}"))?;
+        if st.success() {
+            Ok(true)
+        } else {
+            Err(format!("tmux attach 退出码 {}", st.code().unwrap_or(-1)))
+        }
+    }
+
+    /// 给定 $TMUX 的值是否指向本实例驱动的 tmux server。
+    fn same_server(&self) -> bool {
+        self.current_tmux_socket().is_some()
     }
 
     pub fn has_session(&self, name: &str) -> bool {
@@ -226,8 +236,44 @@ impl Tmux {
         Ok(())
     }
 
+    /// 如果当前进程的 $TMUX + $TMUX_PANE 真的指向本实例驱动的 tmux server，返回该 socket 路径。
+    pub fn current_tmux_socket(&self) -> Option<std::path::PathBuf> {
+        let val = std::env::var_os("TMUX")?;
+        let v = val.to_string_lossy().to_string();
+        let mut it = v.split(',');
+        let first = it.next().unwrap_or("").to_string();
+        if first.is_empty() {
+            return None;
+        }
+        let env_sock = std::path::PathBuf::from(&first);
+        if self.socket.is_empty() {
+            // default socket：验证 TMUX 里记录的 server pid 确实是无 -L 的 tmux
+            let pid: u32 = it.next().and_then(|x| x.parse().ok())?;
+            let cmd = std::fs::read_to_string(format!("/proc/{pid}/cmdline")).ok()?;
+            let cmd = cmd.replace('\0', " ");
+            if cmd.contains("tmux") && !cmd.contains(" -L ") {
+                return Some(env_sock);
+            }
+            return None;
+        }
+        let my_sock = tmux_dir().join(&self.socket);
+        if my_sock == env_sock {
+            Some(my_sock)
+        } else {
+            None
+        }
+    }
+
     pub fn send_enter(&self, target: &str) -> Result<(), String> {
         self.run(&["send-keys", "-t", target, "C-m"])?;
         Ok(())
     }
+}
+
+fn tmux_dir() -> std::path::PathBuf {
+    if let Some(d) = std::env::var_os("TMUX_TMPDIR") {
+        return std::path::PathBuf::from(d);
+    }
+    let uid = unsafe { libc::getuid() };
+    std::path::PathBuf::from("/tmp").join(format!("tmux-{uid}"))
 }

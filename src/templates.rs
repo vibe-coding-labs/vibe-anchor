@@ -47,27 +47,40 @@ Restart=no
 // ---- shell hook（claude 子会话里的 `va` 包装）----
 
 const SHELL_HOOK: &str = r#"#!/bin/bash
-# vibe-anchor: 在 Claude Code 子会话里把 `va` 包装成交互式（自动进入 TUI）。
-# 由 `va install --shell-hook` 追加到 ~/.bashrc。
-if [[ $- == *i* && -n "${CLAUDE_CODE_SESSION_ID:-}" && -x "$HOME/.local/bin/va" ]]; then
-  va() {
-    if [[ $# -eq 0 || "$1" == "list" || "$1" == "ls" || "$1" == "help" || "$1" == "--help" || "$1" == "-h" ]]; then
-      tie=''
-    elif [[ "$*" == *' --json'* || "$*" == *' -j'* ]]; then
-      tie=''
-    else
-      tie='-t'
-    fi
-    if [[ -z "$tie" ]]; then
-      command "$HOME/.local/bin/va" "$@"
-    else
-      if [[ -t 0 && -t 1 ]]; then
-        command "$HOME/.local/bin/va" -t "$@"
+# vibe-anchor shell hook（由 `va install --shell-hook` 追加到 ~/.bashrc）。
+# 只影响 Claude Code 的 Bash 工具子 shell（环境里有 CLAUDE_CODE_SESSION_ID / CLAUDECODE）：
+#   - 这类子 shell 会继承父会话的 TMUX=/tmp/tmux-1000/default,...，但它指向的不是 tmux 客户端；
+#   - 直接调 vibe-anchor 可能误判「在 tmux 里」或连错 server；
+#   - 且非交互子 shell 无法跑 TUI，所以要区分 tty / 非 tty。
+# 用户自己的普通终端完全不受影响。
+if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" || -n "${CLAUDECODE:-}" ]]; then
+  _vibe_anchor_wrap() {
+    local bin="$1"; shift
+    local is_tty=0
+    [[ -t 0 && -t 1 ]] && is_tty=1
+    if [[ $# -eq 0 ]]; then
+      if [[ $is_tty -eq 1 ]]; then
+        env -u TMUX -u TMUX_PANE "$bin" -t
       else
-        command "$HOME/.local/bin/va" "$@"
+        env -u TMUX -u TMUX_PANE "$bin" --help
       fi
+      return
     fi
+    case "$1" in
+      list|ls|help|--help|-h|install|config|doctor|detach)
+        env -u TMUX -u TMUX_PANE "$bin" "$@"
+        ;;
+      *)
+        if [[ $is_tty -eq 1 ]]; then
+          env -u TMUX -u TMUX_PANE "$bin" -t "$@"
+        else
+          env -u TMUX -u TMUX_PANE "$bin" "$@"
+        fi
+        ;;
+    esac
   }
+  va() { _vibe_anchor_wrap "$HOME/.local/bin/va" "$@"; }
+  vibe-anchor() { _vibe_anchor_wrap "$HOME/.local/bin/vibe-anchor" "$@"; }
 fi
 "#;
 
@@ -112,10 +125,14 @@ pub fn install(
     if shell_hook {
         let hook_path = bin_dir.join("vibe-anchor-shell.sh");
         write_file(&hook_path, SHELL_HOOK)?;
+        let _ = std::fs::set_permissions(
+            &hook_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        );
         let rc = PathBuf::from(home_dir()).join(".bashrc");
         let marker = "# vibe-anchor shell hook";
         let cur = std::fs::read_to_string(&rc).unwrap_or_default();
-        if !cur.contains(&hook_path.to_string_lossy().to_string()) {
+        if !cur.contains("vibe-anchor-shell.sh") {
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
                 .create(true)
@@ -131,7 +148,8 @@ pub fn install(
 
     if install_systemd {
         let unit_dir = PathBuf::from(home_dir()).join(".config/systemd/user");
-        write_file(&unit_dir.join("vibe-anchor-ensure.service"), ENSURE_SERVICE)?;
+        let svc = ENSURE_SERVICE.replace("%h/.local/bin/va", &self_exe.display().to_string());
+        write_file(&unit_dir.join("vibe-anchor-ensure.service"), &svc)?;
         write_file(&unit_dir.join("vibe-anchor-ensure.timer"), ENSURE_TIMER)?;
         msg.push(format!(
             "写入 {} 下的 ensure service/timer",

@@ -1,6 +1,7 @@
 //! 命令实现：list / start / attach / release / send / capture / anchor / run /
 //! restart / kill / ensure / rename / install / autostart / recover / doctor / config。
 use std::io::IsTerminal;
+use std::io::Write as _;
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -73,20 +74,23 @@ pub fn dispatch(cli: Cli) -> i32 {
         }
         Some(Command::List(a)) => with_ctx(json, |ctx| cmd_list(ctx, a)),
         Some(Command::Start(a)) => with_ctx(json, |ctx| cmd_start(ctx, a)),
+        Some(Command::New(a)) => with_ctx(json, |ctx| cmd_new(ctx, a)),
         Some(Command::Attach(a)) => with_ctx(json, |ctx| cmd_attach(ctx, a)),
         Some(Command::Release(a)) => with_ctx(json, |ctx| cmd_release(ctx, a)),
+        Some(Command::Detach(a)) => with_ctx(json, |ctx| cmd_detach(ctx, a)),
         Some(Command::Send(a)) => with_ctx(json, |ctx| cmd_send(ctx, a)),
         Some(Command::Capture(a)) => with_ctx(json, |ctx| cmd_capture(ctx, a)),
         Some(Command::Anchor(a)) => with_ctx(json, |ctx| cmd_anchor(ctx, a)),
         Some(Command::Run(a)) => with_ctx(json, |ctx| cmd_run(ctx, a)),
         Some(Command::Restart(a)) => with_ctx(json, |ctx| cmd_restart(ctx, a)),
         Some(Command::Kill(a)) => with_ctx(json, |ctx| cmd_kill(ctx, a)),
+        Some(Command::Prompt(a)) => with_ctx(json, |ctx| cmd_prompt(ctx, a)),
         Some(Command::Ensure(a)) => with_ctx(json, |ctx| cmd_ensure(ctx, a)),
         Some(Command::Rename(a)) => with_ctx(json, |ctx| cmd_rename(ctx, a)),
         Some(Command::Install(a)) => with_ctx(json, |ctx| cmd_install(ctx, a)),
         Some(Command::Autostart(a)) => with_ctx(json, |ctx| cmd_autostart(ctx, a)),
         Some(Command::Recover) => with_ctx(json, |ctx| cmd_recover(ctx)),
-        Some(Command::Doctor) => with_ctx(json, |ctx| cmd_doctor(ctx)),
+        Some(Command::Doctor(a)) => with_ctx(json, |ctx| cmd_doctor(ctx, a)),
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
     }
 }
@@ -308,10 +312,23 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
 }
 
 fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
-    let panes: Vec<PaneInfo> = if args.all {
-        ctx.tmux.list_panes()
+    let all_panes = ctx.tmux.list_panes();
+    let (panes, scoped_dir): (Vec<PaneInfo>, Option<String>) = if args.all_tmux {
+        (all_panes, None)
+    } else if args.all {
+        (
+            all_panes.into_iter().filter(|p| p.is_managed()).collect(),
+            None,
+        )
     } else {
-        ctx.managed_panes()
+        // 默认：当前目录（或 --dir 指定目录）绑定的会话
+        let dir_path = util::normalize_abs(args.dir.as_deref().unwrap_or("."))?;
+        let dir_s = dir_path.to_string_lossy().to_string();
+        let filtered: Vec<PaneInfo> = all_panes
+            .into_iter()
+            .filter(|p| p.is_managed() && dir_of(p) == dir_s)
+            .collect();
+        (filtered, Some(dir_s))
     };
     let rows = build_rows(ctx, &panes);
     if ctx.json {
@@ -337,9 +354,17 @@ fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
         return Ok(0);
     }
     if rows.is_empty() {
-        println!(
-            "没有锚定会话。用 `vibe-anchor start --dir <目录> --launcher cc-opencode` 启动一个。"
-        );
+        if let Some(d) = &scoped_dir {
+            println!("当前目录没有锚定会话：{d}");
+            println!(
+                "  用 `vibe-anchor new --launcher <cc-opencode|...>` 或 `vibe-anchor new cc-opencode` 新建"
+            );
+            println!("  看全部：`vibe-anchor list --all`（或 `va` 进 TUI）");
+        } else {
+            println!(
+                "没有锚定会话。用 `vibe-anchor start --dir <目录> --launcher cc-opencode` 或 `vibe-anchor new cc-opencode` 启动一个。"
+            );
+        }
         return Ok(0);
     }
     if args.plain {
@@ -423,6 +448,12 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
         .clone()
         .unwrap_or_else(|| ctx.cfg.default.launcher.clone());
     let launcher = ctx.cfg.resolve_launcher(&launcher_spec)?;
+    if which(&launcher.command).is_none() {
+        return Err(format!(
+            "启动器不存在：`{}` 不在 PATH 上（用 `vibe-anchor doctor` 看可用启动器）",
+            launcher.command
+        ));
+    }
 
     // 启动参数的拼装：默认参数在脚本里，这里处理续跑/额外参数
     let mut extra: Vec<String> = launcher.base_args.clone();
@@ -659,8 +690,169 @@ fn wait_ready(ctx: &Ctx, name: &str, timeout: Duration) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// new（日常入口：在当前目录用某个快捷启动器起会话；同目录已有则直接接管）
+// ---------------------------------------------------------------------------
+
+fn cmd_new(ctx: &mut Ctx, args: NewArgs) -> Result<i32, String> {
+    let dir_path = util::normalize_abs(args.dir.as_deref().unwrap_or("."))?;
+    if !dir_path.is_dir() {
+        return Err(format!("目录不存在：{}", dir_path.display()));
+    }
+    let dir = dir_path.to_string_lossy().to_string();
+
+    // 同目录已有托管会话：不加 --second 就直接接管它（这就是 daily flow）
+    let existing: Vec<PaneInfo> = ctx
+        .tmux
+        .list_panes()
+        .into_iter()
+        .filter(|p| p.is_managed() && dir_of(p) == dir)
+        .collect();
+    if !args.second && !existing.is_empty() {
+        let alive: Vec<&PaneInfo> = existing.iter().filter(|p| !p.pane_dead).collect();
+        let dead: Vec<&PaneInfo> = existing.iter().filter(|p| p.pane_dead).collect();
+        if !alive.is_empty() {
+            let name = alive[0].session.clone();
+            if !ctx.json {
+                println!("该目录已有会话 {name}，直接接管（新建第二个用 --second）");
+            }
+            if args.no_attach {
+                return Ok(0);
+            }
+            let motion = ctx.tmux.get_opt(&name, tmux::OPT_MODE);
+            let prev = if motion.is_empty() {
+                "auto".to_string()
+            } else {
+                motion
+            };
+            return attach_session(ctx, &name, true, false, Some(prev));
+        }
+        if !dead.is_empty() {
+            // 已退出：按原参数恢复
+            if !ctx.json {
+                println!("该目录会话 {} 已退出，重新拉起", dead[0].session);
+            }
+            if !args.second {
+                return cmd_restart(
+                    ctx,
+                    RestartArgs {
+                        target: dir.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    let launcher_spec = args
+        .launcher
+        .clone()
+        .unwrap_or_else(|| ctx.cfg.default.launcher.clone());
+    // 先解析一次以便给出清晰的错误
+    let _ = ctx.cfg.resolve_launcher(&launcher_spec)?;
+    let start_args = StartArgs {
+        dir: dir.clone(),
+        launcher: Some(launcher_spec),
+        extra_args: args.extra_args.clone(),
+        resume: false,
+        fresh: args.fresh,
+        resume_id: args.resume_id.clone(),
+        no_attach: args.no_attach,
+        second: args.second,
+        hold: args.hold,
+        force: args.second,
+        replace: false,
+        envs: args.envs.clone(),
+        name: args.name.clone(),
+    };
+    cmd_start(ctx, start_args)
+}
+
+// ---------------------------------------------------------------------------
+// prompt（目录级便捷：当前目录已有会话就发，没有就 --launcher 新建再发）
+// ---------------------------------------------------------------------------
+
+fn cmd_prompt(ctx: &mut Ctx, args: PromptArgs) -> Result<i32, String> {
+    let dir_path = util::normalize_abs(&args.dir)?;
+    if !dir_path.is_dir() {
+        return Err(format!("目录不存在：{}", dir_path.display()));
+    }
+    let dir = dir_path.to_string_lossy().to_string();
+    let target: Option<String> = ctx
+        .managed_panes()
+        .into_iter()
+        .find(|p| dir_of(p) == dir && !p.pane_dead)
+        .map(|p| p.session);
+    let name = match target {
+        Some(n) => n,
+        None => {
+            let start_args = StartArgs {
+                dir: dir.clone(),
+                launcher: args.launcher.clone(),
+                extra_args: vec![],
+                resume: false,
+                fresh: false,
+                resume_id: None,
+                no_attach: true,
+                second: false,
+                hold: false,
+                force: false,
+                replace: false,
+                envs: vec![],
+                name: None,
+            };
+            ctx.json = false;
+            let rc = cmd_start(ctx, start_args)?;
+            if rc != 0 {
+                return Err("目录没有会话且新建失败（看上面输出）".into());
+            }
+            // 新建后等就绪
+            ctx.managed_panes()
+                .into_iter()
+                .filter(|p| dir_of(p) == dir && !p.pane_dead)
+                .max_by_key(|p| p.created)
+                .map(|p| p.session)
+                .ok_or("新建的会话不见了")?
+        }
+    };
+    let send_args = SendArgs {
+        target: name,
+        text: args.text,
+        no_enter: false,
+        delay: 0.15,
+    };
+    cmd_send(ctx, send_args)
+}
+
+// ---------------------------------------------------------------------------
 // attach / release
 // ---------------------------------------------------------------------------
+
+/// attach 前给一句怎么安全退出的提示（写到 stderr，attach 接管屏幕前可见）。
+fn print_attach_hint(ctx: &Ctx, name: &str) {
+    if std::env::var("VIBE_ANCHOR_NO_HINT").is_ok() {
+        return;
+    }
+    let _ = ctx;
+    eprintln!("\n  进入会话… 离开：先按 Ctrl-b 再按 d（会话继续在后台跑，恢复进入前的 mode）\n");
+    let _ = name;
+    let _ = std::io::stderr().flush();
+}
+
+const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux display-message -p -t "$s" "#{session_attached}"); m=$(tmux show-options -t "$s" -q -v @va_mode); if [ "$a" = 0 ] && [ "$m" = hold ]; then p=$(tmux show-options -t "$s" -q -v @va_prev_mode); [ -z "$p" ] && p=auto; tmux set-option -t "$s" @va_mode "$p"; tmux set-option -t "$s" @va_prev_mode ""; fi'"##;
+
+/// 在 tmux server 上挂全局 client-detached hook：任何客户端脱离会话时，
+/// 若该会话 @va_mode=hold 且记着 @va_prev_mode，就自动恢复成进入前的模式。
+/// 这样 Ctrl-b d、断网、kill 客户端、多客户端混合脱离都能兜住。
+fn install_detach_hook(ctx: &Ctx, _name: &str) {
+    let cur = ctx.tmux.run(&["show-options", "-g", "client-detached"]);
+    if let Ok(c) = &cur {
+        if c.contains("va_mode") {
+            return; // 已安装
+        }
+    }
+    let _ = ctx
+        .tmux
+        .run(&["set-hook", "-g", "client-detached", DETACH_HOOK_CMD]);
+}
 
 fn attach_session(
     ctx: &mut Ctx,
@@ -687,6 +879,8 @@ fn attach_session(
         // 记下进入前的模式，供 detached 客户端（autostart unit）退出时恢复
         let _ = ctx.tmux.set_opt(name, tmux::OPT_PREV_MODE, &prev);
     }
+    install_detach_hook(ctx, name);
+    print_attach_hint(ctx, name);
     ctx.tmux.attach_or_switch(name)?;
     // 走到这里说明用户退出了 attach / switch
     // 若之前设置了 @va_prev_mode（由本进程或 detached 客户端在进入前写入），恢复到它
@@ -708,7 +902,11 @@ fn attach_session(
 }
 
 fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
-    let r = resolve_target(ctx, &args.target)?;
+    let target = match &args.target {
+        Some(t) => t.clone(),
+        None => util::normalize_abs(".")?.to_string_lossy().to_string(),
+    };
+    let r = resolve_target(ctx, &target)?;
     let name = r.pane.session.clone();
     if !r.pane.is_managed() {
         // 非托管会话也能 attach，但不动元数据
@@ -747,6 +945,7 @@ fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
         return Ok(0);
     }
     if args.no_switch {
+        install_detach_hook(ctx, &name);
         // detached 客户端（systemd unit）：进入前让 mode 变 hold，退出时恢复进入前记录
         if !args.no_hold {
             let prev = if cur_mode.is_empty() {
@@ -804,6 +1003,34 @@ fn cmd_release(ctx: &mut Ctx, args: ReleaseArgs) -> Result<i32, String> {
         println!("已交还自动模式：{name}（state={}）", st.label());
     }
     Ok(0)
+}
+
+fn cmd_detach(ctx: &mut Ctx, args: DetachArgs) -> Result<i32, String> {
+    let r = resolve_target(ctx, &args.target)?;
+    let name = r.pane.session.clone();
+    let out = ctx.tmux.run(&["detach-client", "-s", &name]);
+    match out {
+        Ok(_) => {
+            if ctx.json {
+                println!("{}", json!({"ok": true, "session": name}));
+            } else {
+                println!("已分离 {name}（会话继续在后台运行）");
+            }
+            Ok(0)
+        }
+        Err(e) => {
+            if e.contains("no client") || e.contains("can't find") {
+                if ctx.json {
+                    println!("{}", json!({"ok": true, "session": name, "detached": 0}));
+                } else {
+                    println!("{name} 当前没有已连接的客户端，无需分离");
+                }
+                Ok(0)
+            } else {
+                Err(e)
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,7 +1587,12 @@ fn cmd_recover(ctx: &mut Ctx) -> Result<i32, String> {
     Ok(0)
 }
 
-fn cmd_doctor(ctx: &mut Ctx) -> Result<i32, String> {
+fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
+    if args.fix {
+        let _ = ctx
+            .tmux
+            .run(&["set-hook", "-g", "client-detached", DETACH_HOOK_CMD]);
+    }
     let mut lines: Vec<(String, bool, String)> = Vec::new();
     // tmux
     match ctx.tmux.run(&["-V"]) {
@@ -1397,12 +1629,16 @@ fn cmd_doctor(ctx: &mut Ctx) -> Result<i32, String> {
             None => lines.push((awk.into(), false, "不在 PATH".into())),
         }
     }
-    let pyte_ok = std::process::Command::new("python3")
-        .args(["-c", "import pyte"])
+    let pillow_ok = std::process::Command::new("python3")
+        .args(["-c", "import PIL"])
         .status()
         .map(|s| s.success())
         .unwrap_or(false);
-    lines.push(("python3-pyte".into(), pyte_ok, "rfb 渲染用，可选".into()));
+    lines.push((
+        "python3-pillow".into(),
+        pillow_ok,
+        "anchor PNG 截图用，可选".into(),
+    ));
     lines.push((
         "config".into(),
         true,
@@ -1412,6 +1648,41 @@ fn cmd_doctor(ctx: &mut Ctx) -> Result<i32, String> {
         "state".into(),
         true,
         launch::state_dir().display().to_string(),
+    ));
+    let hook_installed = ctx
+        .tmux
+        .run(&["show-options", "-g", "client-detached"])
+        .map(|h| h.contains("va_mode"))
+        .unwrap_or(false);
+    lines.push((
+        "client-detached-hook".into(),
+        hook_installed,
+        if hook_installed {
+            "已安装：脱离 attach 时自动恢复 mode".into()
+        } else {
+            "未安装：运行 va doctor --fix 或任意 attach 后自动安装".into()
+        },
+    ));
+    let builtins = ["claude", "cc-opencode", "cc-agent", "cc-code"];
+    let path_launchers = find_launchers();
+    let mut l: Vec<String> = builtins
+        .iter()
+        .filter(|n| which(n).is_some())
+        .map(|s| s.to_string())
+        .collect();
+    for x in &path_launchers {
+        if !l.contains(x) {
+            l.push(x.clone());
+        }
+    }
+    lines.push((
+        "launchers".into(),
+        !l.is_empty(),
+        format!(
+            "{} 个：{}",
+            l.len(),
+            util::truncate_width(&l.join(" "), 120)
+        ),
     ));
     let managed = ctx.managed_panes().len();
     let total = ctx.tmux.list_panes().len();
@@ -1503,6 +1774,42 @@ rows = {}
     )
 }
 
+/// 扫描 PATH 与 ~/.local/bin 下的 cc-* 快捷启动器（去重、排序）。
+fn find_launchers() -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let mut dirs: Vec<PathBuf> = vec![PathBuf::from(util::home_dir()).join(".local/bin")];
+    if let Ok(p) = std::env::var("PATH") {
+        for d in p.split(':') {
+            if !d.is_empty() {
+                dirs.push(PathBuf::from(d));
+            }
+        }
+    }
+    for d in dirs {
+        let Ok(rd) = std::fs::read_dir(&d) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let n = e.file_name().to_string_lossy().to_string();
+            if !n.starts_with("cc-") {
+                continue;
+            }
+            if n.ends_with(".bak") || n.contains(".bak-") || n.contains(".bak.") {
+                continue;
+            }
+            let p = e.path();
+            if !p.is_file() || !is_executable(&p) {
+                continue;
+            }
+            if !names.contains(&n) {
+                names.push(n);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 fn which(name: &str) -> Option<String> {
     if name.contains('/') {
         let p = PathBuf::from(name);
@@ -1552,7 +1859,9 @@ fn cmd_tui(ctx: &mut Ctx, force_tui: bool) -> i32 {
         let _ = cmd_list(
             ctx,
             ListArgs {
-                all: false,
+                dir: None,
+                all: true,
+                all_tmux: false,
                 plain: false,
             },
         );
@@ -1569,7 +1878,9 @@ fn cmd_tui(ctx: &mut Ctx, force_tui: bool) -> i32 {
                 let _ = cmd_list(
                     ctx,
                     ListArgs {
-                        all: false,
+                        dir: None,
+                        all: true,
+                        all_tmux: false,
                         plain: false,
                     },
                 );

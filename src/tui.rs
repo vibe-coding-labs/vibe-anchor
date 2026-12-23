@@ -44,6 +44,12 @@ pub fn run(ctx: &mut Ctx) -> Result<(), String> {
                 let _ = st;
                 // 循环回去重新进入 TUI
             }
+            Action::New(dir, launcher) => {
+                let exe = std::env::current_exe().map_err(|e| format!("取可执行文件失败：{e}"))?;
+                let _ = Command::new(exe)
+                    .args(["new", &launcher, "--dir", &dir, "--no-attach"])
+                    .status();
+            }
             Action::Start(dir, launcher) => {
                 let exe = std::env::current_exe().map_err(|e| format!("取可执行文件失败：{e}"))?;
                 let _ = Command::new(exe)
@@ -66,6 +72,7 @@ enum Action {
     Quit,
     Attach(String),
     Start(String, String),
+    New(String, String),
 }
 
 fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
@@ -148,6 +155,19 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
                     }
                 }
             }
+            "n" => {
+                let line = prompt_line(tty, "新建会话：<目录> [启动器]（Esc 取消）")?;
+                match line {
+                    Some(l) if !l.trim().is_empty() => {
+                        let mut parts = l.split_whitespace();
+                        let dir = parts.next().unwrap_or(".").to_string();
+                        let launcher = parts.next().unwrap_or("claude").to_string();
+                        let _ = ctx;
+                        return Ok(Action::New(dir, launcher));
+                    }
+                    _ => message = "已取消".into(),
+                }
+            }
             "a" => {
                 // 底部输入一行：目录 [启动器]
                 let dir_prompt = prompt_line(
@@ -181,7 +201,7 @@ fn draw(rows: &[ListRow], selected: usize, message: &str) -> Result<(), String> 
     let mut buf = String::new();
     buf.push_str("\x1b[H\x1b[2J");
     buf.push_str(
-        "\x1b[1m vibe-anchor\x1b[0m   ↑↓/jk 选择 · Enter 接管 · a 新建 · s 发 continue · h 切 hold/auto · p 出图 · r 刷新 · q 退出\r\n\r\n",
+        "\x1b[1m vibe-anchor\x1b[0m   ↑↓/jk 选择 · Enter 接管 · n 新建 · p 截图 · s 发 continue · h 切 hold/auto · p 出图 · r 刷新 · q 退出\r\n\r\n",
     );
     if rows.is_empty() {
         buf.push_str("  还没有锚定会话。按 a 新建一个。\r\n");

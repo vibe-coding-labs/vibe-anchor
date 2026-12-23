@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
     version,
     about = "把 Claude Code 会话锚在 tmux 里——SSH 断了照常 7x24 跑，随时列出、接管、交还",
     long_about = "vibe-anchor 管理「锚定」在 tmux 中的 Claude Code 会话。\n\n\
-约定：\n  • 隔离键是目录的绝对路径（同一目录只允许一个锚定会话，除非 --force）。\n  • 启动器直接用你 PATH 上的命令：claude、cc-opencode、cc-agent、cc-code…\n  • 会话名形如 va-<目录名>-<hash8>，断开终端不影响运行。\n  • 在 Claude Code 子会话里用 `va` 时会自动进入交互 TUI（见 `va install --shell-hook`）。"
+日常流程：\n  vibe-anchor new cc-opencode     # 在当前目录用 cc-opencode 起会话并进入\n  Ctrl-b d 离开（会话继续在后台跑，mode 自动恢复）\n  vibe-anchor list                # 当前目录绑定的会话（--all 全部）\n  vibe-anchor attach <目标>       # 人类接管（进入即 hold，离开恢复）；或直接 vibe-anchor attach 当前目录\n  vibe-anchor prompt <文本>       # 不动终端，直接在当前目录的会话里投一句话\n\n约定：\n  • 隔离键是目录的绝对路径（同一目录只允许一个锚定会话，除非 --force）。\n  • 启动器直接用你 PATH 上的命令：claude、cc-opencode、cc-agent、cc-code…\n  • 会话名形如 va-<目录名>-<hash8>，断开终端不影响运行。\n  • 在 Claude Code 子会话里用 `va` 会自动清 TMUX 并进交互 TUI（见 `va install`）。"
 )]
 pub struct Cli {
     /// 输出 JSON（适合脚本；交互模式本身不可用）
@@ -29,10 +29,15 @@ pub enum Command {
     List(ListArgs),
     /// 启动一个新锚定会话（或用 --resume/--continue 续跑该目录最近的 Claude 会话）
     Start(StartArgs),
+    /// 日常入口：在当前目录用某个快捷启动器起会话；同目录已有会话则直接接管
+    /// 例：vibe-anchor new cc-opencode-001
+    New(NewArgs),
     /// 接管 / 进入某个会话：自动切到「人工接管」hold，退出后可选交还自动
     Attach(AttachArgs),
     /// 把会话切回自动模式（交给外部驱动/继续无人值守）
     Release(ReleaseArgs),
+    /// 从外面把所有已连接的客户端踢出该会话（等价于在 attach 里按 Ctrl-b d）
+    Detach(DetachArgs),
     /// 向会话发送文本（自动回车；默认短延迟）
     Send(SendArgs),
     /// 查看会话最近 N 行输出（不进入）
@@ -45,6 +50,8 @@ pub enum Command {
     Restart(RestartArgs),
     /// 关闭并移除某个锚定会话
     Kill(KillArgs),
+    /// 在当前目录的会话里直接投入一句话（目录无会话则用启动器新建）
+    Prompt(PromptArgs),
     /// 确保每个有 registry 记录的目录都有会话活着（systemd timer 调用；幂等）
     Ensure(EnsureArgs),
     /// 重命名会话（只改展示，不改目录 key）
@@ -55,20 +62,39 @@ pub enum Command {
     Autostart(AutostartArgs),
     /// 查看重启后的现场：registry 中记录 vs tmux 中实际存活
     Recover,
-    /// 环境体检：tmux、claude、快捷启动器、systemd linger、pyte 等
-    Doctor,
+    /// 环境体检：tmux、claude、快捷启动器、systemd linger、Pillow 等
+    Doctor(DoctorArgs),
     /// 打印当前生效的配置路径与内容
     Config,
 }
 
 #[derive(Args, Debug, Clone)]
 pub struct ListArgs {
-    /// 包含所有 tmux session（默认只显示 vibe-anchor 托管的 va-*）
+    /// 只看这个目录绑定的会话（默认当前目录；用 --all 看全部，用 --all-tmux 看 tmux 里所有 session）
+    #[arg(long, short)]
+    pub dir: Option<String>,
+    /// 列出所有 vibe-anchor 托管的会话（忽略当前目录）
     #[arg(long)]
     pub all: bool,
+    /// 连同非托管 tmux session 一起列出（隐含 --all）
+    #[arg(long = "all-tmux")]
+    pub all_tmux: bool,
     /// 显示管道友好的 TSV
     #[arg(long)]
     pub plain: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PromptArgs {
+    /// 目标目录（默认当前目录）
+    #[arg(long, short, default_value = ".")]
+    pub dir: String,
+    /// 目录里没有会话时用哪个启动器新建（默认取配置）
+    #[arg(long, short)]
+    pub launcher: Option<String>,
+    /// 投递的文本；后续所有位置参数按空格拼接
+    #[arg(required = true)]
+    pub text: Vec<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -94,6 +120,9 @@ pub struct StartArgs {
     /// 不自动 attach（只启动后台）
     #[arg(long)]
     pub no_attach: bool,
+    /// 即使目录已有活会话也新建第二个（默认拒绝）
+    #[arg(long)]
+    pub second: bool,
     /// 启动后直接由人工接管（mode=hold）
     #[arg(long)]
     pub hold: bool,
@@ -112,9 +141,43 @@ pub struct StartArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct NewArgs {
+    /// 启动器（cc-opencode / cc-opencode-001 / cc-agent / cc-code …）；
+    /// 省略则用配置里的默认启动器
+    pub launcher: Option<String>,
+    /// 目标目录（默认当前目录）
+    #[arg(long, short)]
+    pub dir: Option<String>,
+    /// 追加给启动器的原始参数
+    #[arg(long = "arg", allow_hyphen_values = true)]
+    pub extra_args: Vec<String>,
+    /// 强制开新会话，不续跑最近对话
+    #[arg(long)]
+    pub fresh: bool,
+    /// 续跑指定 session id
+    #[arg(long)]
+    pub resume_id: Option<String>,
+    /// 只启动后台，不进入
+    #[arg(long)]
+    pub no_attach: bool,
+    /// 同目录已有会话也强制新建第二个
+    #[arg(long)]
+    pub second: bool,
+    /// 启动后直接处于人工接管（mode=hold）
+    #[arg(long)]
+    pub hold: bool,
+    /// 额外环境变量 K=V（可多次）
+    #[arg(long = "env", value_name = "K=V", allow_hyphen_values = true)]
+    pub envs: Vec<String>,
+    /// 覆盖会话名
+    #[arg(long)]
+    pub name: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct AttachArgs {
-    /// 会话名 / 目录绝对路径 / 唯一子串
-    pub target: String,
+    /// 会话名 / 目录绝对路径 / 唯一子串；省略 = 当前目录绑定的会话
+    pub target: Option<String>,
     /// 进入后不切换 mode（默认进入即 hold）
     #[arg(long)]
     pub no_hold: bool,
@@ -130,6 +193,11 @@ pub struct AttachArgs {
     /// 在 tmux 里就以 switch-client 进入
     #[arg(long)]
     pub switch: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DetachArgs {
+    pub target: String,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -224,6 +292,13 @@ pub struct InstallArgs {
     /// 安装并启用 systemd user ensure.timer
     #[arg(long)]
     pub systemd: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct DoctorArgs {
+    /// 安装缺失的 tmux 全局 hook（client-detached 自动恢复 mode）
+    #[arg(long)]
+    pub fix: bool,
 }
 
 #[derive(Args, Debug, Clone)]
