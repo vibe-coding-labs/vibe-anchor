@@ -66,6 +66,9 @@ pub enum Command {
     Doctor(DoctorArgs),
     /// 打印当前生效的配置路径与内容
     Config,
+    /// 内部：外层 tmux 里的临时 view 会话入口（由 attach 自动调用）
+    #[command(name = "_view", hide = true)]
+    View(ViewArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -292,6 +295,12 @@ pub struct InstallArgs {
     /// 安装并启用 systemd user ensure.timer
     #[arg(long)]
     pub systemd: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ViewArgs {
+    pub target: String,
+    pub outer_session: String,
 }
 
 #[derive(Args, Debug, Clone)]

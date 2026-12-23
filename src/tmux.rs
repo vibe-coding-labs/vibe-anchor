@@ -14,6 +14,17 @@ pub const OPT_CREATED: &str = "@va_created";
 
 pub const SESSION_PREFIX: &str = "va-";
 
+/// attach_or_switch 的结果：
+/// - Attached：本进程阻塞在 attach 里，用户分离后才返回，由调用方收尾
+/// - SwitchedSameServer：本就在 va socket 的 tmux 客户端里，switch-client 立刻返回（外层 tmux 负责一切）
+/// - SpawnedView：在用户的 default tmux 里开了临时 view 会话，view 子进程负责收尾，本进程立刻返回
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachMode {
+    Attached,
+    SwitchedSameServer,
+    SpawnedView,
+}
+
 #[derive(Debug, Clone, Default)]
 #[allow(dead_code)]
 pub struct PaneInfo {
@@ -169,26 +180,87 @@ impl Tmux {
     }
 
     /// 在 tmux 内用 switch-client / 在 tmux 外用 attach-session 进入目标会话。
-    /// 返回 Ok(true) 表示调用了 attach（进程被 tmux 接管），Ok(false) 表示 switch。    
-    pub fn attach_or_switch(&self, target: &str) -> Result<bool, String> {
-        // 只有「真的处在 tmux 客户端里」才用 switch-client：当前 TMUX 指向的 socket 必须与本工具一致，
-        // 且 TMUX_PANE 对应的 pane 仍在。Claude Code 的工具子 shell 会带着父会话的 TMUX，但那里
-        // 没法 switch，直接 attach 反而可能把用户的终端抢走——所以只有在线时才 switch。
-        if let Some(_tmux_env) = std::env::var_os("TMUX") {
+    /// 如果当前在**另一个** tmux（例如用户 SSH 登录后的默认 tmux）里：
+    ///   在 default server 上开一个临时「窗口会话」va-view-<slug>，里面运行 `vb _view <target> <outer>`
+    ///   再 switch-client 过去；用户在 va 会话里 Ctrl-b d 分离后，_view 会把外层切回原会话并退出。
+    /// 返回 Ok(true) 表示调用了 attach（进程被 tmux 接管），Ok(false) 表示 switch。
+    pub fn attach_or_switch(&self, target: &str) -> Result<AttachMode, String> {
+        if std::env::var_os("TMUX").is_some() {
             let in_pane = std::env::var_os("TMUX_PANE").is_some();
             if in_pane && self.same_server() {
                 self.run(&["switch-client", "-t", target])?;
-                return Ok(false);
+                return Ok(AttachMode::SwitchedSameServer);
+            }
+            if in_pane {
+                // 在用户的 default tmux 客户端里：走临时 view 会话，不嵌套 attach
+                if self.spawn_view_switch(target).is_ok() {
+                    return Ok(AttachMode::SpawnedView);
+                }
+                // view 创建失败（例如 Claude 工具子 shell 里 TMUX 是过期的），
+                // 退回到普通 attach，由调用方决定
             }
         }
+        self.attach_session_raw(target)?;
+        Ok(AttachMode::Attached)
+    }
+
+    /// 真正把当前进程接管到目标 tmux 会话（先清掉外层 TMUX 环境，避免 tmux 拒绝嵌套）。
+    pub fn attach_session_raw(&self, target: &str) -> Result<(), String> {
         let mut c = self.cmd();
         c.args(["attach-session", "-t", target]);
+        c.env_remove("TMUX").env_remove("TMUX_PANE");
         let st = c.status().map_err(|e| format!("tmux attach 失败：{e}"))?;
         if st.success() {
-            Ok(true)
+            Ok(())
         } else {
             Err(format!("tmux attach 退出码 {}", st.code().unwrap_or(-1)))
         }
+    }
+
+    /// 在外层 tmux server（由 $TMUX 指向的 default server）上开 view 会话并切过去。
+    fn spawn_view_switch(&self, target: &str) -> Result<(), String> {
+        let outer_sess = outer_display("#{session_name}")?;
+        if outer_sess.is_empty() {
+            return Err("外层 tmux 没有当前会话".into());
+        }
+        let exe = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
+        let view = format!("va-view-{target}");
+        let exe_s = exe.to_string_lossy().to_string();
+        // 外层已有同名的 view：直接切
+        let has = Command::new("tmux")
+            .args(["has-session", "-t", &view])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has {
+            let cmdline = format!("exec {} _view {} {}", exe_s, target, outer_sess);
+            let st = Command::new("tmux")
+                .args([
+                    "new-session",
+                    "-d",
+                    "-s",
+                    &view,
+                    "-c",
+                    &crate::util::home_dir(),
+                    &cmdline,
+                ])
+                .status()
+                .map_err(|e| format!("外层 tmux new-session 失败：{e}"))?;
+            if !st.success() {
+                return Err("外层 tmux new-session 失败".into());
+            }
+        }
+        let st = Command::new("tmux")
+            .args(["switch-client", "-t", &view])
+            .status()
+            .map_err(|e| format!("外层 tmux switch-client 失败：{e}"))?;
+        if !st.success() {
+            let _ = Command::new("tmux")
+                .args(["kill-session", "-t", &view])
+                .status();
+            return Err("外层 tmux switch-client 失败（没有连接的客户端？）".into());
+        }
+        Ok(())
     }
 
     /// 给定 $TMUX 的值是否指向本实例驱动的 tmux server。
@@ -276,4 +348,17 @@ fn tmux_dir() -> std::path::PathBuf {
     }
     let uid = unsafe { libc::getuid() };
     std::path::PathBuf::from("/tmp").join(format!("tmux-{uid}"))
+}
+
+/// 在外层 tmux（$TMUX 指向的 server）里执行 display-message。
+pub fn outer_display(fmt: &str) -> Result<String, String> {
+    let out = Command::new("tmux")
+        .args(["display-message", "-p", fmt])
+        .output()
+        .map_err(|e| format!("外层 tmux display-message 失败：{e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }

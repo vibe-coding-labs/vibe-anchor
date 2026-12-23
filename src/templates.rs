@@ -81,6 +81,7 @@ if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" || -n "${CLAUDECODE:-}" ]]; then
   }
   va() { _vibe_anchor_wrap "$HOME/.local/bin/va" "$@"; }
   vibe-anchor() { _vibe_anchor_wrap "$HOME/.local/bin/vibe-anchor" "$@"; }
+  vibe-claude() { _vibe_anchor_wrap "$HOME/.local/bin/vibe-claude" "$@"; }
 fi
 "#;
 
@@ -103,7 +104,7 @@ pub fn install(
         .map_err(|e| format!("创建目录失败 {}：{e}", bin_dir.display()))?;
 
     if link_aliases {
-        for alias in ["va", "vibe-anchor"] {
+        for alias in ["va", "vibe-anchor", "vibe-claude"] {
             let dst = bin_dir.join(alias);
             if dst.exists() || std::fs::symlink_metadata(&dst).is_ok() {
                 let meta = std::fs::symlink_metadata(&dst);

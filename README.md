@@ -17,7 +17,7 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 ```bash
 ./install.sh
 # = cargo build --release
-#   + 软链 ~/.local/bin/{va,vibe-anchor} -> target/release/vibe-anchor
+#   + 软链 ~/.local/bin/{va,vibe-anchor,vibe-claude} -> target/release/vibe-anchor
 #   + 写 ~/.local/bin/vibe-anchor-shell.sh 并在 ~/.bashrc source 一行
 #   + 安装并启用 ~/.config/systemd/user/vibe-anchor-ensure.timer
 #   + 运行 va doctor 体检
@@ -32,11 +32,11 @@ vibe-anchor list --dir ~/github/foo   # 看指定目录
 vibe-anchor list --all
 
 # 2) 用快捷启动脚本在当前目录起一个新会话（同目录已有活会话则直接接管；已退出则自动重启）
-vibe-anchor new cc-opencode
-vibe-anchor new cc-opencode-001 --dir ~/github/foo
+vibe-claude new cc-opencode
+vibe-claude new cc-opencode-001 --dir ~/github/foo
 vibe-anchor new cc-agent --fresh      # 不加 --continue
 vibe-anchor new                              # 用配置默认启动器（claude）
-vibe-anchor new cc-opencode --no-attach      # 只起后台
+vibe-claude new cc-opencode --no-attach      # 只起后台
 
 # 3) 接管某个会话（目标可以是会话名 / 绝对路径 / 唯一子串；省略=当前目录）
 vibe-anchor attach
@@ -59,6 +59,14 @@ tmux 的标准分离键，**不要按 Ctrl-C / Ctrl-D**（那会杀 Claude 或�
 - 终端卡死/SSH 断了也没关系：tmux 检测到客户端消失，`client-detached` hook 同样自动恢复 mode，会话照常跑。
 
 attach 前会打印一行提示 `进入会话… 离开：先按 Ctrl-b 再按 d`。
+
+### 终端体验（每个锚定会话都按正常终端配置）
+
+- **底部没有 tmux 绿色状态条**（`status off`）：只保留 Claude Code 自己的底栏。
+- **能看超过一屏**：`history-limit 100000`；在 attach 里用鼠标滚轮或 PageUp 滚进 copy-mode 回看历史。
+- **鼠标滚轮 / 选择复制**：`mouse on`；拖选自动进 copy-mode，松开即复制（`Ctrl-b ]` 粘贴）。`|` 管道模式下不受影响。
+- **尺寸自适应**：`window-size latest`，attach 时按当前终端尺寸自适应（实测 35×120 客户端 → pane 变 120×35），退出后保持。
+- 想要真正的系统剪贴板复制，可把 `~/.tmux.conf` 里的 `copy-pipe` 配好（本工具不覆盖用户自己的 tmux 配置）。
 
 ## 其余命令
 

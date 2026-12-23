@@ -92,6 +92,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Recover) => with_ctx(json, |ctx| cmd_recover(ctx)),
         Some(Command::Doctor(a)) => with_ctx(json, |ctx| cmd_doctor(ctx, a)),
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
+        Some(Command::View(a)) => with_ctx(json, |ctx| cmd_view(ctx, a)),
     }
 }
 
@@ -612,6 +613,23 @@ fn tmux_start(
     let _ = ctx
         .tmux
         .run(&["set-option", "-w", "-t", name, "remain-on-exit", "on"]);
+    // 像个正常终端（全局 + 会话级都设，新老会话都覆盖）：
+    // - status off：底部不要绿色状态条（只保留 Claude 自己的底栏）
+    // - history-limit 很大：能回滚看到超过一屏的内容
+    // - mouse on：滚轮滚进 tmux copy-mode、拖选复制
+    // - window-size latest：接管时按当前客户端尺寸自适应，退出后回到 200x50
+    for opt in ["mouse on", "window-size latest"] {
+        let kv: Vec<&str> = opt.split(' ').collect();
+        let _ = ctx.tmux.run(&["set-option", "-g", kv[0], kv[1]]);
+    }
+    let _ = ctx.tmux.run(&["set-option", "-t", name, "status", "off"]);
+    let _ = ctx
+        .tmux
+        .run(&["set-option", "-t", name, "history-limit", "100000"]);
+    let _ = ctx.tmux.run(&["set-option", "-t", name, "mouse", "on"]);
+    let _ = ctx
+        .tmux
+        .run(&["set-option", "-t", name, "window-size", "latest"]);
     // 记录 registry
     let mut reg = Registry::load();
     reg.upsert(SessionRec {
@@ -881,9 +899,13 @@ fn attach_session(
     }
     install_detach_hook(ctx, name);
     print_attach_hint(ctx, name);
-    ctx.tmux.attach_or_switch(name)?;
-    // 走到这里说明用户退出了 attach / switch
-    // 若之前设置了 @va_prev_mode（由本进程或 detached 客户端在进入前写入），恢复到它
+    let mode = ctx.tmux.attach_or_switch(name)?;
+    if mode != tmux::AttachMode::Attached {
+        // 同一 server 的 switch-client 或外层 tmux 的 view 会话：mode 由对方/maintain；
+        // 这里不能立刻改回，否则刚进入就变回 auto 了。
+        return Ok(0);
+    }
+    // Attached：用户分离后返回，这里恢复模式
     let resume = ctx.tmux.get_opt(name, tmux::OPT_PREV_MODE);
     let new_mode = if release_on_exit {
         "auto".to_string()
@@ -914,7 +936,7 @@ fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
             println!("tmux attach-session -t {name}");
             return Ok(0);
         }
-        ctx.tmux.attach_or_switch(&name)?;
+        let _ = ctx.tmux.attach_session_raw(&name);
         return Ok(0);
     }
     let cur_mode = ctx.tmux.get_opt(&name, tmux::OPT_MODE);
@@ -956,7 +978,7 @@ fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
             let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, "hold");
             let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, &prev);
         }
-        ctx.tmux.attach_or_switch(&name)?;
+        let _ = ctx.tmux.attach_session_raw(&name);
         if !args.no_hold {
             let resume = ctx.tmux.get_opt(&name, tmux::OPT_PREV_MODE);
             let new_mode = if resume.is_empty() {
@@ -1587,11 +1609,58 @@ fn cmd_recover(ctx: &mut Ctx) -> Result<i32, String> {
     Ok(0)
 }
 
+/// `_view`：在外层 tmux 的临时会话里，把用户接进目标 va 会话。
+/// 流程：进入前记下原 mode → 置 hold → attach（阻塞）→ 分离后恢复 mode → 切回外层原会话 → 退出（临时会话销毁）。
+fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
+    let name = args.target.clone();
+    let cur = ctx.tmux.get_opt(&name, tmux::OPT_MODE);
+    let prev = if cur.is_empty() {
+        "auto".to_string()
+    } else {
+        cur
+    };
+    let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, "hold");
+    let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, &prev);
+    ctx.tmux.attach_session_raw(&name)?;
+    // 用户分离了：恢复进入前的模式
+    let resume = ctx.tmux.get_opt(&name, tmux::OPT_PREV_MODE);
+    let new_mode = if resume.is_empty() { prev } else { resume };
+    let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, &new_mode);
+    let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, "");
+    if let Some(rec) = ctx.registry.get_mut(&name) {
+        rec.mode = new_mode;
+        let _ = ctx.save_registry();
+    }
+    // 把外层 tmux 客户端切回原来的会话；随后本 pane 退出，临时 view 会话自动销毁
+    if !args.outer_session.is_empty() {
+        let _ = std::process::Command::new("tmux")
+            .args(["switch-client", "-t", &args.outer_session])
+            .status();
+    }
+    Ok(0)
+}
+
 fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
     if args.fix {
         let _ = ctx
             .tmux
             .run(&["set-hook", "-g", "client-detached", DETACH_HOOK_CMD]);
+        let _ = ctx.tmux.run(&["set-option", "-g", "mouse", "on"]);
+        let _ = ctx.tmux.run(&["set-option", "-g", "window-size", "latest"]);
+        for p in ctx.managed_panes() {
+            let _ = ctx
+                .tmux
+                .run(&["set-option", "-t", &p.session, "status", "off"]);
+            let _ = ctx
+                .tmux
+                .run(&["set-option", "-t", &p.session, "history-limit", "100000"]);
+            let _ = ctx
+                .tmux
+                .run(&["set-option", "-t", &p.session, "mouse", "on"]);
+            let _ = ctx
+                .tmux
+                .run(&["set-option", "-t", &p.session, "window-size", "latest"]);
+        }
     }
     let mut lines: Vec<(String, bool, String)> = Vec::new();
     // tmux
