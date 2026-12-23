@@ -1,0 +1,1580 @@
+//! 命令实现：list / start / attach / release / send / capture / anchor / run /
+//! restart / kill / ensure / rename / install / autostart / recover / doctor / config。
+use std::io::IsTerminal;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::json;
+
+use crate::cli::*;
+use crate::config::Config;
+use crate::launch;
+use crate::output;
+use crate::status::{self, State, Status};
+use crate::store::{Registry, SessionRec};
+use crate::templates;
+use crate::tmux::{self, PaneInfo, Tmux};
+use crate::util::{self, now_secs, slug_for_dir, truncate_width};
+
+pub struct Ctx {
+    pub cfg: Config,
+    pub tmux: Tmux,
+    pub registry: Registry,
+    pub json: bool,
+}
+
+impl Ctx {
+    fn load() -> Result<Self, String> {
+        let cfg = Config::load()?;
+        let tmux = Tmux::from_config(&cfg);
+        let registry = Registry::load();
+        Ok(Self {
+            cfg,
+            tmux,
+            registry,
+            json: false,
+        })
+    }
+
+    fn reload_registry(&mut self) {
+        self.registry = Registry::load();
+    }
+
+    fn save_registry(&self) -> Result<(), String> {
+        self.registry.save()
+    }
+
+    fn managed_panes(&self) -> Vec<PaneInfo> {
+        self.tmux
+            .list_panes()
+            .into_iter()
+            .filter(|p| p.is_managed())
+            .collect()
+    }
+}
+
+pub fn dispatch(cli: Cli) -> i32 {
+    let json = cli.json;
+    let tui = cli.tui;
+    let cmd = cli.command.clone();
+    match cmd {
+        None => {
+            // 默认进入交互 TUI
+            let mut ctx = match Ctx::load() {
+                Ok(c) => c,
+                Err(e) => {
+                    eprintln!("vibe-anchor：{e}");
+                    return 1;
+                }
+            };
+            ctx.json = json;
+            cmd_tui(&mut ctx, tui)
+        }
+        Some(Command::List(a)) => with_ctx(json, |ctx| cmd_list(ctx, a)),
+        Some(Command::Start(a)) => with_ctx(json, |ctx| cmd_start(ctx, a)),
+        Some(Command::Attach(a)) => with_ctx(json, |ctx| cmd_attach(ctx, a)),
+        Some(Command::Release(a)) => with_ctx(json, |ctx| cmd_release(ctx, a)),
+        Some(Command::Send(a)) => with_ctx(json, |ctx| cmd_send(ctx, a)),
+        Some(Command::Capture(a)) => with_ctx(json, |ctx| cmd_capture(ctx, a)),
+        Some(Command::Anchor(a)) => with_ctx(json, |ctx| cmd_anchor(ctx, a)),
+        Some(Command::Run(a)) => with_ctx(json, |ctx| cmd_run(ctx, a)),
+        Some(Command::Restart(a)) => with_ctx(json, |ctx| cmd_restart(ctx, a)),
+        Some(Command::Kill(a)) => with_ctx(json, |ctx| cmd_kill(ctx, a)),
+        Some(Command::Ensure(a)) => with_ctx(json, |ctx| cmd_ensure(ctx, a)),
+        Some(Command::Rename(a)) => with_ctx(json, |ctx| cmd_rename(ctx, a)),
+        Some(Command::Install(a)) => with_ctx(json, |ctx| cmd_install(ctx, a)),
+        Some(Command::Autostart(a)) => with_ctx(json, |ctx| cmd_autostart(ctx, a)),
+        Some(Command::Recover) => with_ctx(json, |ctx| cmd_recover(ctx)),
+        Some(Command::Doctor) => with_ctx(json, |ctx| cmd_doctor(ctx)),
+        Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
+    }
+}
+
+fn with_ctx<F>(json: bool, f: F) -> i32
+where
+    F: FnOnce(&mut Ctx) -> Result<i32, String>,
+{
+    let mut ctx = match Ctx::load() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("vibe-anchor：{e}");
+            return 1;
+        }
+    };
+    ctx.json = json;
+    match f(&mut ctx) {
+        Ok(code) => code,
+        Err(e) => {
+            if json {
+                println!("{}", json!({"ok": false, "error": e}));
+            } else {
+                eprintln!("vibe-anchor：{e}");
+            }
+            1
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 目标解析
+// ---------------------------------------------------------------------------
+
+struct Resolved {
+    pane: PaneInfo,
+    status: Status,
+    screen: String,
+}
+
+/// 把一个 target（会话名 / 目录 / 唯一子串）解析到具体 pane。
+fn resolve_target(ctx: &Ctx, target: &str) -> Result<Resolved, String> {
+    let panes = ctx.tmux.list_panes();
+    let mut matches: Vec<&PaneInfo> = Vec::new();
+    // 1. 目录（绝对路径归一化后匹配）
+    if let Ok(abs) = util::normalize_abs(target) {
+        let abs_s = abs.to_string_lossy().to_string();
+        for p in &panes {
+            let dir = dir_of(p);
+            if !dir.is_empty() && dir == abs_s {
+                matches.push(p);
+            }
+        }
+    }
+    // 2. 精确 session 名
+    if matches.is_empty() {
+        for p in &panes {
+            if p.session == target {
+                matches.push(p);
+            }
+        }
+    }
+    // 3. 唯一子串（session / 目录名）
+    if matches.is_empty() {
+        for p in &panes {
+            let dir = dir_of(p);
+            if p.session.contains(target) || dir.contains(target) {
+                matches.push(p);
+            }
+        }
+    }
+    // 优先托管会话
+    if matches.len() > 1 {
+        let managed: Vec<&PaneInfo> = matches.iter().copied().filter(|p| p.is_managed()).collect();
+        if managed.len() == 1 {
+            matches = managed;
+        }
+    }
+    if matches.is_empty() {
+        return Err(format!(
+            "找不到会话 `{target}`（用 `vibe-anchor list` 看有哪些）"
+        ));
+    }
+    if matches.len() > 1 {
+        let names: Vec<String> = matches.iter().map(|p| p.session.clone()).collect();
+        return Err(format!(
+            "`{target}` 匹配到多个会话：{}，请写更精确的名字或绝对路径",
+            names.join(", ")
+        ));
+    }
+    let pane = matches[0].clone();
+    let screen = ctx.tmux.capture(&pane.session).unwrap_or_default();
+    let st = status::classify(&pane, &screen);
+    Ok(Resolved {
+        pane,
+        status: st,
+        screen,
+    })
+}
+
+pub(crate) fn dir_of(p: &PaneInfo) -> String {
+    if !p.va_dir.is_empty() {
+        p.va_dir.clone()
+    } else {
+        p.current_path.clone()
+    }
+}
+
+fn is_auto(p: &PaneInfo) -> bool {
+    p.va_mode.is_empty() || p.va_mode == "auto"
+}
+
+// ---------------------------------------------------------------------------
+// list
+// ---------------------------------------------------------------------------
+
+fn print_list_human(rows: &[ListRow]) {
+    let headers = [
+        "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "AGE", "SESSION", "DIR",
+    ];
+    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    for r in rows {
+        let vals = [
+            r.state.label().to_string(),
+            r.detail.clone(),
+            r.launcher.clone(),
+            r.mode.clone(),
+            if r.attached {
+                "yes".into()
+            } else {
+                "no".into()
+            },
+            r.age.clone(),
+            r.session.clone(),
+            r.dir.clone(),
+        ];
+        for (i, v) in vals.iter().enumerate() {
+            widths[i] = widths[i].max(util::display_width(v));
+        }
+    }
+    let cap = [10usize, 18, 18, 6, 8, 8, 36, 52];
+    let w: Vec<usize> = widths
+        .iter()
+        .zip(cap.iter())
+        .map(|(a, b)| (*a).min(*b))
+        .collect();
+    for (i, h) in headers.iter().enumerate() {
+        print!("{} ", util::pad_width(h, w[i]));
+    }
+    println!();
+    for r in rows {
+        let vals = [
+            r.state.label().to_string(),
+            r.detail.clone(),
+            r.launcher.clone(),
+            r.mode.clone(),
+            if r.attached {
+                "yes".into()
+            } else {
+                "no".into()
+            },
+            r.age.clone(),
+            r.session.clone(),
+            r.dir.clone(),
+        ];
+        for (i, v) in vals.iter().enumerate() {
+            print!("{} ", util::pad_width(v, w[i]));
+        }
+        println!();
+    }
+}
+
+pub(crate) struct ListRow {
+    pub(crate) state: State,
+    pub(crate) detail: String,
+    pub(crate) launcher: String,
+    pub(crate) mode: String,
+    pub(crate) attached: bool,
+    pub(crate) age: String,
+    pub(crate) session: String,
+    pub(crate) dir: String,
+    pub(crate) status_line: String,
+    pub(crate) pane_dead: bool,
+    pub(crate) dead_status: Option<i32>,
+    pub(crate) activity: i64,
+}
+
+pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
+    let mut rows = Vec::new();
+    for p in pm {
+        let screen = ctx.tmux.capture(&p.session).unwrap_or_default();
+        let st = status::classify(p, &screen);
+        let dir = dir_of(p);
+        let launcher = if !p.va_launcher.is_empty() {
+            p.va_launcher.clone()
+        } else {
+            p.current_command.clone()
+        };
+        let age = match st.idle_since {
+            Some(t) => util::human_duration(now_secs() - t),
+            None => util::human_duration(now_secs() - p.created),
+        };
+        rows.push(ListRow {
+            state: st.state,
+            detail: st.detail,
+            launcher,
+            mode: st.mode,
+            attached: p.attached,
+            age,
+            session: p.session.clone(),
+            dir,
+            status_line: st.status_line,
+            pane_dead: p.pane_dead,
+            dead_status: p.dead_status,
+            activity: p.activity,
+        });
+    }
+    rows.sort_by(|a, b| b.activity.cmp(&a.activity));
+    rows
+}
+
+fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
+    let panes: Vec<PaneInfo> = if args.all {
+        ctx.tmux.list_panes()
+    } else {
+        ctx.managed_panes()
+    };
+    let rows = build_rows(ctx, &panes);
+    if ctx.json {
+        let v: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                json!({
+                    "session": r.session,
+                    "dir": r.dir,
+                    "state": r.state.label(),
+                    "detail": r.detail,
+                    "launcher": r.launcher,
+                    "mode": r.mode,
+                    "attached": r.attached,
+                    "age": r.age,
+                    "status_line": r.status_line,
+                    "pane_dead": r.pane_dead,
+                    "dead_status": r.dead_status,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        return Ok(0);
+    }
+    if rows.is_empty() {
+        println!(
+            "没有锚定会话。用 `vibe-anchor start --dir <目录> --launcher cc-opencode` 启动一个。"
+        );
+        return Ok(0);
+    }
+    if args.plain {
+        for r in &rows {
+            println!(
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                r.session,
+                r.state.label(),
+                r.detail,
+                r.launcher,
+                r.mode,
+                r.attached,
+                r.age,
+                r.dir
+            );
+        }
+        return Ok(0);
+    }
+    print_list_human(&rows);
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// start
+// ---------------------------------------------------------------------------
+
+fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
+    let dir_path = util::normalize_abs(&args.dir)?;
+    if !dir_path.is_dir() {
+        return Err(format!("目录不存在：{}", dir_path.display()));
+    }
+    let dir = dir_path.to_string_lossy().to_string();
+
+    // 同目录已有托管会话？
+    let existing: Vec<PaneInfo> = ctx
+        .tmux
+        .list_panes()
+        .into_iter()
+        .filter(|p| p.is_managed() && dir_of(p) == dir)
+        .collect();
+    if !existing.is_empty() {
+        let dead: Vec<&PaneInfo> = existing.iter().filter(|p| p.pane_dead).collect();
+        let alive: Vec<&PaneInfo> = existing.iter().filter(|p| !p.pane_dead).collect();
+        if !dead.is_empty() && args.replace {
+            for p in &dead {
+                let _ = ctx.tmux.kill_session(&p.session);
+                ctx.registry.remove(&p.session);
+            }
+            let _ = ctx.save_registry();
+        } else if !alive.is_empty() && !args.force {
+            let p = alive[0];
+            println!("该目录已有会话：{}（state 见 `list`）", p.session);
+            println!(
+                "  attach：vibe-anchor attach {}   新建：--force   替换已退出：--replace",
+                p.session
+            );
+            return Ok(1);
+        } else if !dead.is_empty() && !args.replace && !args.force {
+            let p = dead[0];
+            println!(
+                "该目录会话已退出：{}（退出码 {:?}）",
+                p.session, p.dead_status
+            );
+            println!(
+                "  restart：vibe-anchor restart {}   替换：--replace",
+                p.session
+            );
+            return Ok(1);
+        } else if !dead.is_empty() {
+            for p in &dead {
+                let _ = ctx.tmux.kill_session(&p.session);
+                ctx.registry.remove(&p.session);
+            }
+            let _ = ctx.save_registry();
+        }
+    }
+
+    // 解析启动器
+    let launcher_spec = args
+        .launcher
+        .clone()
+        .unwrap_or_else(|| ctx.cfg.default.launcher.clone());
+    let launcher = ctx.cfg.resolve_launcher(&launcher_spec)?;
+
+    // 启动参数的拼装：默认参数在脚本里，这里处理续跑/额外参数
+    let mut extra: Vec<String> = launcher.base_args.clone();
+    if let Some(id) = &args.resume_id {
+        extra.push("--resume".into());
+        extra.push(id.clone());
+    } else if args.resume {
+        extra.push("--continue".into());
+    } else if args.fresh || !ctx.cfg.default.resume {
+        // fresh：不给 --continue，render_script 也不再补（见 render_script 的 fresh 参数）
+        extra.push("--va-fresh".into());
+    }
+    extra.extend(args.extra_args.iter().cloned());
+
+    // 会话名
+    let base_slug = slug_for_dir(&dir);
+    let name = match &args.name {
+        Some(n) if !n.trim().is_empty() => sanitize_session_name(n),
+        _ => {
+            let base = format!("{}{}", tmux::SESSION_PREFIX, base_slug);
+            if ctx.tmux.has_session(&base) {
+                format!("{base}-{}", ctx.tmux.list_panes().len() + 1)
+            } else {
+                base
+            }
+        }
+    };
+    if ctx.tmux.has_session(&name) {
+        return Err(format!("tmux 会话已存在：{name}"));
+    }
+
+    let script_path = launch::run_script_path(&name);
+    let script = launch::render_script(
+        &ctx.cfg,
+        &name,
+        &dir,
+        &launcher.name,
+        &launcher.command,
+        &extra,
+    );
+    launch::write_script(&script_path, &script)?;
+
+    // 传给 tmux 的环境：只传 PATH/LANG/HOME/USER/SHELL + 用户 @env，不传 Claude 注入的变量
+    let mut envs: Vec<(String, String)> = vec![
+        ("PATH".into(), launch::anchored_path()),
+        ("LANG".into(), launch::anchored_lang()),
+        ("TERM".into(), "tmux-256color".into()),
+    ];
+    for k in ["HOME", "USER", "LOGNAME", "SHELL", "COLORTERM"] {
+        if let Ok(v) = std::env::var(k) {
+            envs.push((k.into(), v));
+        }
+    }
+    for (k, v) in launch::config_env(&ctx.cfg) {
+        envs.push((k, v));
+    }
+    for kv in &args.envs {
+        if let Some((k, v)) = kv.split_once('=') {
+            envs.push((k.to_string(), v.to_string()));
+        } else {
+            return Err(format!("--env 需要 K=V 形式：{kv}"));
+        }
+    }
+
+    let cols = ctx.cfg.tmux.cols.max(60);
+    let rows = ctx.cfg.tmux.rows.max(20);
+    let pid = tmux_start(
+        ctx,
+        &name,
+        &dir,
+        cols,
+        rows,
+        &envs,
+        &launcher.name,
+        &launcher.command,
+        &extra,
+        args.hold,
+        &script_path,
+    )?;
+
+    // 等待 Claude 界面就绪（最多 8 秒），便于紧接着 attach
+    let _ = wait_ready(ctx, &name, Duration::from_secs(8));
+
+    if ctx.json {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "session": name,
+                "dir": dir,
+                "launcher": launcher.name,
+                "mode": if args.hold { "hold" } else { "auto" },
+                "pane_pid": pid,
+            })
+        );
+        return Ok(0);
+    }
+    println!("已锚定会话：{name}");
+    println!("  目录：{dir}");
+    println!("  启动器：{}（{}）", launcher.name, launcher.command);
+    println!(
+        "  模式：{}",
+        if args.hold {
+            "hold（人工接管）"
+        } else {
+            "auto"
+        }
+    );
+    if args.no_attach {
+        println!("  连接：vibe-anchor attach {name}");
+        return Ok(0);
+    }
+    attach_session(ctx, &name, !args.hold, args.hold, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tmux_start(
+    ctx: &Ctx,
+    name: &str,
+    dir: &str,
+    cols: u16,
+    rows: u16,
+    envs: &[(String, String)],
+    launcher_name: &str,
+    launcher_cmd: &str,
+    extra_args: &[String],
+    hold: bool,
+    script_path: &std::path::Path,
+) -> Result<u32, String> {
+    // 用脚本文件 + 短命令，避免参数里的 -- 触发 tmux 选项解析
+    let cmd = format!("exec sh {}", util::sh_quote(&script_path.to_string_lossy()));
+    let has_session = ctx.tmux.has_session(name);
+    if has_session {
+        return Err(format!("tmux 会话已存在：{name}"));
+    }
+    // tmux 参数
+    let mut args: Vec<String> = vec!["new-session".into(), "-d".into(), "-s".into(), name.into()];
+    args.extend(["-x".into(), cols.to_string()]);
+    args.extend(["-y".into(), rows.to_string()]);
+    args.extend(["-c".into(), dir.to_string()]);
+    for (k, v) in envs {
+        args.extend(["-e".into(), format!("{k}={v}")]);
+    }
+    args.push(cmd);
+    let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+    ctx.tmux.run(&a)?;
+    set_meta(
+        ctx,
+        name,
+        dir,
+        launcher_name,
+        launcher_cmd,
+        if hold { "hold" } else { "auto" },
+    )?;
+    // 退出后保留 pane，list 能看到 dead 状态/退出码，restart 也能 respawn
+    let _ = ctx
+        .tmux
+        .run(&["set-option", "-w", "-t", name, "remain-on-exit", "on"]);
+    // 记录 registry
+    let mut reg = Registry::load();
+    reg.upsert(SessionRec {
+        session: name.into(),
+        dir: dir.into(),
+        launcher: launcher_name.into(),
+        command: launcher_cmd.into(),
+        args: extra_args.to_vec(),
+        mode: if hold { "hold".into() } else { "auto".into() },
+        created_at: now_secs(),
+        last_activity: String::new(),
+        last_attached_at: 0,
+    });
+    reg.save()?;
+    ctx.tmux.session_pid(name)
+}
+
+fn set_meta(
+    ctx: &Ctx,
+    name: &str,
+    dir: &str,
+    launcher_name: &str,
+    launcher_cmd: &str,
+    mode: &str,
+) -> Result<(), String> {
+    ctx.tmux.set_opt(name, tmux::OPT_DIR, dir)?;
+    ctx.tmux.set_opt(name, tmux::OPT_LAUNCHER, launcher_name)?;
+    ctx.tmux
+        .set_opt(name, tmux::OPT_LAUNCHER_CMD, launcher_cmd)?;
+    ctx.tmux.set_opt(name, tmux::OPT_MODE, mode)?;
+    ctx.tmux
+        .set_opt(name, tmux::OPT_CREATED, &now_secs().to_string())?;
+    Ok(())
+}
+
+fn sanitize_session_name(n: &str) -> String {
+    let mut s: String = n
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect();
+    if !s.starts_with(tmux::SESSION_PREFIX) && s.starts_with("va") {
+        s = format!("{}-{}", tmux::SESSION_PREFIX, s);
+    }
+    if s.is_empty() {
+        s = format!("{}session", tmux::SESSION_PREFIX);
+    }
+    s
+}
+
+/// 等会话的屏幕出现 Claude 输入框/底部提示，或进程死掉。
+fn wait_ready(ctx: &Ctx, name: &str, timeout: Duration) -> bool {
+    let dl = Instant::now() + timeout;
+    loop {
+        let screen = ctx.tmux.capture(name).unwrap_or_default();
+        let pane = ctx.tmux.find_session(name);
+        if let Some(p) = &pane {
+            if p.pane_dead {
+                return false;
+            }
+            let st = status::classify(p, &screen);
+            if st.state != State::Unknown {
+                return true;
+            }
+        }
+        if Instant::now() >= dl {
+            return false;
+        }
+        sleep_ms(200);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// attach / release
+// ---------------------------------------------------------------------------
+
+fn attach_session(
+    ctx: &mut Ctx,
+    name: &str,
+    set_hold: bool,
+    release_on_exit: bool,
+    prev_mode: Option<String>,
+) -> Result<i32, String> {
+    let cur_mode = ctx.tmux.get_opt(name, tmux::OPT_MODE);
+    let prev = prev_mode.unwrap_or_else(|| {
+        if cur_mode.is_empty() {
+            "auto".into()
+        } else {
+            cur_mode.clone()
+        }
+    });
+    if set_hold {
+        let _ = ctx.tmux.set_opt(name, tmux::OPT_MODE, "hold");
+        if let Some(rec) = ctx.registry.get_mut(name) {
+            rec.mode = "hold".into();
+            rec.last_attached_at = now_secs();
+            let _ = ctx.save_registry();
+        }
+        // 记下进入前的模式，供 detached 客户端（autostart unit）退出时恢复
+        let _ = ctx.tmux.set_opt(name, tmux::OPT_PREV_MODE, &prev);
+    }
+    ctx.tmux.attach_or_switch(name)?;
+    // 走到这里说明用户退出了 attach / switch
+    // 若之前设置了 @va_prev_mode（由本进程或 detached 客户端在进入前写入），恢复到它
+    let resume = ctx.tmux.get_opt(name, tmux::OPT_PREV_MODE);
+    let new_mode = if release_on_exit {
+        "auto".to_string()
+    } else if !resume.is_empty() {
+        let _ = ctx.tmux.set_opt(name, tmux::OPT_PREV_MODE, "");
+        resume
+    } else {
+        prev
+    };
+    let _ = ctx.tmux.set_opt(name, tmux::OPT_MODE, &new_mode);
+    if let Some(rec) = ctx.registry.get_mut(name) {
+        rec.mode = new_mode;
+        let _ = ctx.save_registry();
+    }
+    Ok(0)
+}
+
+fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
+    let r = resolve_target(ctx, &args.target)?;
+    let name = r.pane.session.clone();
+    if !r.pane.is_managed() {
+        // 非托管会话也能 attach，但不动元数据
+        if args.dry_run {
+            println!("tmux attach-session -t {name}");
+            return Ok(0);
+        }
+        ctx.tmux.attach_or_switch(&name)?;
+        return Ok(0);
+    }
+    let cur_mode = ctx.tmux.get_opt(&name, tmux::OPT_MODE);
+    if args.dry_run {
+        println!(
+            "mode {} -> hold; tmux {} -t {}; 退出后恢复为 {}",
+            if cur_mode.is_empty() {
+                "auto"
+            } else {
+                &cur_mode
+            },
+            if std::env::var_os("TMUX").is_some() {
+                "switch-client"
+            } else {
+                "attach-session"
+            },
+            name,
+            if args.release_on_exit {
+                "auto"
+            } else {
+                if cur_mode.is_empty() {
+                    "auto"
+                } else {
+                    &cur_mode
+                }
+            },
+        );
+        return Ok(0);
+    }
+    if args.no_switch {
+        // detached 客户端（systemd unit）：进入前让 mode 变 hold，退出时恢复进入前记录
+        if !args.no_hold {
+            let prev = if cur_mode.is_empty() {
+                "auto".to_string()
+            } else {
+                cur_mode
+            };
+            let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, "hold");
+            let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, &prev);
+        }
+        ctx.tmux.attach_or_switch(&name)?;
+        if !args.no_hold {
+            let resume = ctx.tmux.get_opt(&name, tmux::OPT_PREV_MODE);
+            let new_mode = if resume.is_empty() {
+                "auto".to_string()
+            } else {
+                resume
+            };
+            let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, &new_mode);
+            let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, "");
+        }
+        return Ok(0);
+    }
+    let prev = if cur_mode.is_empty() {
+        "auto".to_string()
+    } else {
+        cur_mode
+    };
+    attach_session(ctx, &name, !args.no_hold, args.release_on_exit, Some(prev))
+}
+
+fn cmd_release(ctx: &mut Ctx, args: ReleaseArgs) -> Result<i32, String> {
+    let r = resolve_target(ctx, &args.target)?;
+    let name = r.pane.session.clone();
+    let pane = ctx.tmux.find_session(&name).ok_or("会话消失了")?;
+    let st = if r.screen.is_empty() {
+        r.status.state
+    } else {
+        status::classify(&pane, &r.screen).state
+    };
+    let force = std::env::var("VIBE_ANCHOR_FORCE").ok().as_deref() == Some("1");
+    if matches!(st, State::Working) && !force {
+        return Err(format!(
+            "会话 {name} 正在运行（working），现在释放可能和自动回合抢输入；确认要打断请用 VIBE_ANCHOR_FORCE=1 va release {name}"
+        ));
+    }
+    ctx.tmux.set_opt(&name, tmux::OPT_MODE, "auto")?;
+    if let Some(rec) = ctx.registry.get_mut(&name) {
+        rec.mode = "auto".into();
+        let _ = ctx.save_registry();
+    }
+    if ctx.json {
+        println!("{}", json!({"ok": true, "session": name, "mode": "auto"}));
+    } else {
+        println!("已交还自动模式：{name}（state={}）", st.label());
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// send / capture
+// ---------------------------------------------------------------------------
+
+fn cmd_send(ctx: &mut Ctx, args: SendArgs) -> Result<i32, String> {
+    let r = resolve_target(ctx, &args.target)?;
+    let name = r.pane.session.clone();
+    if r.pane.pane_dead {
+        return Err(format!(
+            "会话 {name} 进程已退出，先 `vibe-anchor restart {name}`"
+        ));
+    }
+    let text = args.text.join(" ");
+    // 多行文本：逐行发送（避免行间被 shell 吞掉）
+    let lines: Vec<&str> = text.split('\n').collect();
+    for (i, line) in lines.iter().enumerate() {
+        ctx.tmux.send_text(&name, line)?;
+        if i + 1 < lines.len() {
+            // 行间用 C-j（插入换行不提交）
+            ctx.tmux.send_key(&name, "C-j")?;
+        }
+    }
+    if !args.no_enter {
+        sleep_ms((args.delay * 1000.0).max(0.0) as u64);
+        ctx.tmux.send_enter(&name)?;
+    }
+    if ctx.json {
+        println!("{}", json!({"ok": true, "session": name, "sent": text}));
+    } else {
+        println!(
+            "已发送到 {name}：{}",
+            truncate_width(&text.replace('\n', " "), 100)
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_capture(ctx: &mut Ctx, args: CaptureArgs) -> Result<i32, String> {
+    let r = resolve_target(ctx, &args.target)?;
+    let name = r.pane.session.clone();
+    let full = ctx.tmux.capture(&name)?;
+    let lines: Vec<&str> = full.lines().collect();
+    let start = lines.len().saturating_sub(args.lines);
+    let out: String = lines[start..].join("\n");
+    if ctx.json {
+        println!("{}", json!({"session": name, "text": out}));
+    } else {
+        println!("{out}");
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// anchor（PNG 快照）
+// ---------------------------------------------------------------------------
+
+fn cmd_anchor(ctx: &mut Ctx, args: AnchorArgs) -> Result<i32, String> {
+    let panes: Vec<PaneInfo> = if let Some(t) = &args.target {
+        vec![resolve_target(ctx, t)?.pane]
+    } else {
+        ctx.managed_panes()
+    };
+    if panes.is_empty() {
+        return Err("没有锚定会话可渲染".into());
+    }
+    let out_dir = match &args.out {
+        Some(d) => PathBuf::from(d),
+        None => {
+            let p = launch::state_dir().join("outputs");
+            p
+        }
+    };
+    std::fs::create_dir_all(&out_dir).map_err(|e| format!("创建输出目录失败：{e}"))?;
+
+    let mut paths = Vec::new();
+    for p in &panes {
+        let screen = ctx.tmux.capture(&p.session).unwrap_or_default();
+        let path = out_dir.join(if panes.len() == 1 {
+            format!("{}.png", slug_for_dir(&dir_of(p)))
+        } else {
+            format!("{}.png", p.session)
+        });
+        output::render_png(p, &screen, &path)?;
+        paths.push(path);
+    }
+    if ctx.json {
+        println!("{}", json!({"ok": true, "files": paths}));
+    } else {
+        for p in &paths {
+            println!("{}", p.display());
+        }
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// run（可选先 /compact，再在空闲时发任务）
+// ---------------------------------------------------------------------------
+
+fn cmd_run(ctx: &mut Ctx, args: RunArgs) -> Result<i32, String> {
+    let r = resolve_target(ctx, &args.target)?;
+    let name = r.pane.session.clone();
+    if r.pane.pane_dead {
+        return Err(format!("会话 {name} 进程已退出，先 restart"));
+    }
+    if args.interrupt {
+        ctx.tmux.send_key(&name, "Escape")?;
+        sleep_ms(300);
+    }
+    if args.compact {
+        ctx.tmux.send_text(&name, "/compact")?;
+        sleep_ms(150);
+        ctx.tmux.send_enter(&name)?;
+        // 等回到提示符
+        if !wait_state(
+            ctx,
+            &name,
+            &[State::Idle],
+            Duration::from_secs(args.wait.max(10)),
+        ) {
+            return Err(format!(
+                "`{name}` 的 /compact 没有在 {}s 内结束",
+                args.wait.max(10)
+            ));
+        }
+    }
+    // 等空闲（最多 wait 秒）
+    if !wait_state(ctx, &name, &[State::Idle], Duration::from_secs(args.wait)) {
+        return Err(format!(
+            "等 `{name}` 空闲超时（{}s，状态 {}）；可用 --interrupt 打断或加 --wait",
+            args.wait,
+            current_state(ctx, &name).label()
+        ));
+    }
+    let text = args.text.join(" ");
+    ctx.tmux.send_text(&name, &text)?;
+    sleep_ms(150);
+    ctx.tmux.send_enter(&name)?;
+    if ctx.json {
+        println!("{}", json!({"ok": true, "session": name, "sent": text}));
+    } else {
+        println!("已投递任务到 {name}：{}", truncate_width(&text, 100));
+    }
+    Ok(0)
+}
+
+fn current_state(ctx: &Ctx, name: &str) -> State {
+    let pane = ctx.tmux.find_session(name);
+    match pane {
+        Some(p) => {
+            let screen = ctx.tmux.capture(name).unwrap_or_default();
+            status::classify(&p, &screen).state
+        }
+        None => State::Dead,
+    }
+}
+
+fn wait_state(ctx: &Ctx, name: &str, want: &[State], timeout: Duration) -> bool {
+    let dl = Instant::now() + timeout;
+    loop {
+        let st = current_state(ctx, name);
+        if want.contains(&st) {
+            return true;
+        }
+        if Instant::now() >= dl {
+            return false;
+        }
+        sleep_ms(250);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// restart / kill
+// ---------------------------------------------------------------------------
+
+fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
+    let r = resolve_target(ctx, &args.target)?;
+    let p = r.pane.clone();
+    if !p.is_managed() {
+        return Err(format!(
+            "{} 不是 vibe-anchor 托管的会话，无法重启",
+            p.session
+        ));
+    }
+    let dir = dir_of(&p);
+    let name = p.session.clone();
+    let launcher_name = if p.va_launcher.is_empty() {
+        ctx.cfg.default.launcher.clone()
+    } else {
+        p.va_launcher.clone()
+    };
+    let launcher = ctx.cfg.resolve_launcher(&launcher_name)?;
+    let rec = Registry::load().get(&name).cloned();
+    let extra: Vec<String> = rec.as_ref().map(|r| r.args.clone()).unwrap_or_default();
+
+    // 重新生成脚本（目录可能重新存在/脚本被清理）
+    let script_path = launch::run_script_path(&name);
+    let script = launch::render_script(
+        &ctx.cfg,
+        &name,
+        &dir,
+        &launcher.name,
+        &launcher.command,
+        &extra,
+    );
+    launch::write_script(&script_path, &script)?;
+
+    if p.pane_dead {
+        // 置换已死 pane
+        let cmd = format!("exec sh {}", util::sh_quote(&script_path.to_string_lossy()));
+        // respawn-pane 会继承原 pane 的尺寸/目录，命令重跑即可
+        ctx.tmux
+            .run(&["respawn-pane", "-k", "-t", &name, "-c", &dir, &cmd])?;
+    } else {
+        // 还活着：杀掉会话，按同 key 重新拉起
+        let _ = ctx.tmux.kill_session(&name);
+        let _ = sleep_ms(200);
+        let mut envs: Vec<(String, String)> = vec![
+            ("PATH".into(), launch::anchored_path()),
+            ("LANG".into(), launch::anchored_lang()),
+            ("TERM".into(), "tmux-256color".into()),
+        ];
+        for k in ["HOME", "USER", "LOGNAME", "SHELL"] {
+            if let Ok(v) = std::env::var(k) {
+                envs.push((k.into(), v));
+            }
+        }
+        for (k, v) in launch::config_env(&ctx.cfg) {
+            envs.push((k, v));
+        }
+        tmux_start(
+            ctx,
+            &name,
+            &dir,
+            ctx.cfg.tmux.cols.max(60),
+            ctx.cfg.tmux.rows.max(20),
+            &envs,
+            &launcher.name,
+            &launcher.command,
+            &extra,
+            !is_auto(&p),
+            &script_path,
+        )?;
+    }
+    let _ = wait_ready(ctx, &name, Duration::from_secs(8));
+    if ctx.json {
+        println!("{}", json!({"ok": true, "session": name, "dir": dir}));
+    } else {
+        println!("已重新拉起：{name}（{dir}）");
+    }
+    Ok(0)
+}
+
+fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
+    let r = resolve_target(ctx, &args.target)?;
+    let name = r.pane.session.clone();
+    if !args.yes && !ctx.json {
+        println!(
+            "将关闭会话 {name}（{}）及其进程；退出后 list 不再显示（remaining registry 记录保留）",
+            r.pane.session
+        );
+        println!("如确认，加 --yes 重跑。");
+        return Ok(1);
+    }
+    let _ = ctx.tmux.kill_session(&name);
+    ctx.registry.remove(&name);
+    ctx.save_registry()?;
+    if ctx.json {
+        println!("{}", json!({"ok": true, "killed": name}));
+    } else {
+        println!("已关闭：{name}");
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// ensure（systemd timer / 手动修复）
+// ---------------------------------------------------------------------------
+
+fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
+    ctx.reload_registry();
+    let mut report = Vec::new();
+    let mut started = 0;
+    let reg_snapshot = ctx.registry.sessions.clone();
+    for rec in &reg_snapshot {
+        if ctx.tmux.has_session(&rec.session) {
+            let alive = ctx
+                .tmux
+                .find_session(&rec.session)
+                .map(|p| !p.pane_dead)
+                .unwrap_or(false);
+            if alive {
+                continue;
+            }
+            // 已死 pane：respawn
+            if args.dry_run {
+                report.push(format!("[dry-run] respawn {}", rec.session));
+                continue;
+            }
+            let launcher = ctx.cfg.resolve_launcher(&rec.command)?;
+            let script_path = launch::run_script_path(&rec.session);
+            // 若 script 丢失则重建
+            if !script_path.exists() {
+                let script = launch::render_script(
+                    &ctx.cfg,
+                    &rec.session,
+                    &rec.dir,
+                    &rec.launcher,
+                    &launcher.command,
+                    &rec.args,
+                );
+                launch::write_script(&script_path, &script)?;
+            }
+            // pane_dead 且 remain-on-exit：respawn-pane 不会回到脚本的第一行，
+            // 所以 kill-session 后按同 key 重建更稳妥
+            let _ = ctx.tmux.kill_session(&rec.session);
+            sleep_ms(150);
+            let mut envs: Vec<(String, String)> = vec![
+                ("PATH".into(), launch::anchored_path()),
+                ("LANG".into(), launch::anchored_lang()),
+                ("TERM".into(), "tmux-256color".into()),
+            ];
+            for k in ["HOME", "USER", "LOGNAME", "SHELL"] {
+                if let Ok(v) = std::env::var(k) {
+                    envs.push((k.into(), v));
+                }
+            }
+            for (k, v) in launch::config_env(&ctx.cfg) {
+                envs.push((k, v));
+            }
+            match tmux_start(
+                ctx,
+                &rec.session,
+                &rec.dir,
+                ctx.cfg.tmux.cols.max(60),
+                ctx.cfg.tmux.rows.max(20),
+                &envs,
+                &rec.launcher,
+                &launcher.command,
+                &rec.args,
+                rec.mode == "hold",
+                &script_path,
+            ) {
+                Ok(_) => {
+                    started += 1;
+                    report.push(format!("respawn {}", rec.session));
+                }
+                Err(e) => report.push(format!("respawn {} 失败：{e}", rec.session)),
+            }
+            continue;
+        }
+        // registry 有记录但 tmux 会话不存在：重建
+        if !std::path::Path::new(&rec.dir).is_dir() {
+            report.push(format!("skip {}：目录不存在 {}", rec.session, rec.dir));
+            continue;
+        }
+        if args.dry_run {
+            report.push(format!("[dry-run] start {}", rec.session));
+            continue;
+        }
+        let launcher = match ctx.cfg.resolve_launcher(&rec.command) {
+            Ok(l) => l,
+            Err(e) => {
+                report.push(format!("skip {}：{e}", rec.session));
+                continue;
+            }
+        };
+        let script_path = launch::run_script_path(&rec.session);
+        let script = launch::render_script(
+            &ctx.cfg,
+            &rec.session,
+            &rec.dir,
+            &rec.launcher,
+            &launcher.command,
+            &rec.args,
+        );
+        launch::write_script(&script_path, &script)?;
+        let mut envs: Vec<(String, String)> = vec![
+            ("PATH".into(), launch::anchored_path()),
+            ("LANG".into(), launch::anchored_lang()),
+            ("TERM".into(), "tmux-256color".into()),
+        ];
+        for k in ["HOME", "USER", "LOGNAME", "SHELL"] {
+            if let Ok(v) = std::env::var(k) {
+                envs.push((k.into(), v));
+            }
+        }
+        for (k, v) in launch::config_env(&ctx.cfg) {
+            envs.push((k, v));
+        }
+        match tmux_start(
+            ctx,
+            &rec.session,
+            &rec.dir,
+            ctx.cfg.tmux.cols.max(60),
+            ctx.cfg.tmux.rows.max(20),
+            &envs,
+            &rec.launcher,
+            &launcher.command,
+            &rec.args,
+            rec.mode == "hold",
+            &script_path,
+        ) {
+            Ok(_) => {
+                started += 1;
+                report.push(format!("start {}", rec.session));
+            }
+            Err(e) => report.push(format!("start {} 失败：{e}", rec.session)),
+        }
+    }
+    if ctx.json {
+        println!(
+            "{}",
+            json!({"ok": true, "started": started, "report": report})
+        );
+    } else if !report.is_empty() {
+        for line in &report {
+            println!("{line}");
+        }
+        println!("ensure 完成：处理 {started} 个会话");
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// rename
+// ---------------------------------------------------------------------------
+
+fn cmd_rename(ctx: &mut Ctx, args: RenameArgs) -> Result<i32, String> {
+    let r = resolve_target(ctx, &args.target)?;
+    let old = r.pane.session.clone();
+    let new_slug = slug_for_dir(&args.new_name);
+    let new_name = format!("{}{}", tmux::SESSION_PREFIX, new_slug);
+    if ctx.tmux.has_session(&new_name) && new_name != old {
+        return Err(format!("已存在会话：{new_name}"));
+    }
+    ctx.tmux.run(&["rename-session", "-t", &old, &new_name])?;
+    if let Some(rec) = ctx.registry.get_mut(&old) {
+        rec.session = new_name.clone();
+    }
+    ctx.save_registry()?;
+    if ctx.json {
+        println!("{}", json!({"ok": true, "from": old, "to": new_name}));
+    } else {
+        println!("已重命名：{old} -> {new_name}");
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// install / autostart / recover / doctor / config
+// ---------------------------------------------------------------------------
+
+fn cmd_install(_ctx: &mut Ctx, args: InstallArgs) -> Result<i32, String> {
+    let msgs = templates::install(args.link_aliases, args.shell_hook, args.systemd)?;
+    if _ctx.json {
+        println!("{}", json!({"ok": true, "steps": msgs}));
+    } else {
+        for m in &msgs {
+            println!("{m}");
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_autostart(ctx: &mut Ctx, args: AutostartArgs) -> Result<i32, String> {
+    let r = resolve_target(ctx, &args.target)?;
+    let name = r.pane.session.clone();
+    // 前提：会话已在 tmux 里；systemd 重启后需要 tmux server 还在，
+    // 因此先把当前会话的 tmux server 记录进 registry（ensure 会拉起），
+    // attach unit 用 detached attach 把客户端挂回。
+    let _ = ctx.tmux.set_opt(
+        &name,
+        tmux::OPT_MODE,
+        if is_auto(&r.pane) { "auto" } else { "hold" },
+    );
+    let msg = templates::install_attach_service(&name)?;
+    if ctx.json {
+        println!("{}", json!({"ok": true, "session": name, "message": msg}));
+    } else {
+        println!("{msg}");
+        println!(
+            "提示：机器重启后 systemd 会执行 `va attach {name} --no-switch` 挂回；配合 ensure.timer 可先拉起会话。"
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_recover(ctx: &mut Ctx) -> Result<i32, String> {
+    ctx.reload_registry();
+    let panes = ctx.tmux.list_panes();
+    let mut live = Vec::new();
+    let mut missing = Vec::new();
+    for rec in &ctx.registry.sessions {
+        match panes.iter().find(|p| p.session == rec.session) {
+            Some(p) => live.push((rec, p)),
+            None => missing.push(rec),
+        }
+    }
+    if ctx.json {
+        let v: Vec<_> = ctx
+            .registry
+            .sessions
+            .iter()
+            .map(|rec| {
+                let p = panes.iter().find(|p| p.session == rec.session);
+                json!({
+                    "session": rec.session,
+                    "dir": rec.dir,
+                    "launcher": rec.launcher,
+                    "live": p.is_some(),
+                    "pane_dead": p.map(|x| x.pane_dead),
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+        return Ok(0);
+    }
+    println!("registry 记录 {} 个会话：", ctx.registry.sessions.len());
+    for rec in &ctx.registry.sessions {
+        if let Some(p) = panes.iter().find(|p| p.session == rec.session) {
+            let screen = ctx.tmux.capture(&p.session).unwrap_or_default();
+            let st = status::classify(p, &screen);
+            println!(
+                "  [live ] {}  {}  {}  {}",
+                rec.session,
+                rec.launcher,
+                st.state.label(),
+                rec.dir
+            );
+        } else {
+            println!("  [gone ] {}  {}  {}", rec.session, rec.launcher, rec.dir);
+        }
+    }
+    let mut orph: Vec<&PaneInfo> = panes
+        .iter()
+        .filter(|p| p.is_managed() && !ctx.registry.sessions.iter().any(|r| r.session == p.session))
+        .collect();
+    orph.sort_by(|a, b| a.session.cmp(&b.session));
+    if !orph.is_empty() {
+        println!("tmux 中有、registry 没有的托管会话（可用于找回）：");
+        for p in orph {
+            println!("  [orphan] {}  {}  {}", p.session, p.va_launcher, dir_of(p));
+        }
+    }
+    if !missing.is_empty() {
+        println!(
+            "有 {} 个会话不在 tmux 中；`va ensure` 可按 registry 重新拉起。",
+            missing.len()
+        );
+    }
+    Ok(0)
+}
+
+fn cmd_doctor(ctx: &mut Ctx) -> Result<i32, String> {
+    let mut lines: Vec<(String, bool, String)> = Vec::new();
+    // tmux
+    match ctx.tmux.run(&["-V"]) {
+        Ok(v) => lines.push(("tmux".into(), true, v)),
+        Err(e) => lines.push(("tmux".into(), false, e)),
+    }
+    // claude 与常用启动器
+    for name in ["claude", "cc-opencode", "cc-agent", "cc-code"] {
+        match which(name) {
+            Some(p) => lines.push((name.into(), true, p)),
+            None => lines.push((name.into(), false, "不在 PATH".into())),
+        }
+    }
+    lines.push((
+        "systemd-linger".into(),
+        std::process::Command::new("loginctl")
+            .args([
+                "show-user",
+                &std::env::var("USER").unwrap_or_default(),
+                "--property=Linger",
+            ])
+            .output()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .trim()
+                    .contains("Linger=yes")
+            })
+            .unwrap_or(false),
+        "机器重启后用户 systemd 仍存活的条件".into(),
+    ));
+    for awk in ["tmux", "python3", "fc-list"] {
+        match which(awk) {
+            Some(p) => lines.push((awk.into(), true, p)),
+            None => lines.push((awk.into(), false, "不在 PATH".into())),
+        }
+    }
+    let pyte_ok = std::process::Command::new("python3")
+        .args(["-c", "import pyte"])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    lines.push(("python3-pyte".into(), pyte_ok, "rfb 渲染用，可选".into()));
+    lines.push((
+        "config".into(),
+        true,
+        crate::config::config_path().display().to_string(),
+    ));
+    lines.push((
+        "state".into(),
+        true,
+        launch::state_dir().display().to_string(),
+    ));
+    let managed = ctx.managed_panes().len();
+    let total = ctx.tmux.list_panes().len();
+    lines.push((
+        "tmux-sessions".into(),
+        true,
+        format!("托管 {managed} / 全部 {total}"),
+    ));
+    if ctx.json {
+        let v: Vec<_> = lines
+            .iter()
+            .map(|(n, ok, d)| json!({"name": n, "ok": ok, "detail": d}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+    } else {
+        for (n, ok, d) in &lines {
+            println!(
+                "{} {}  {}",
+                if *ok { "✔" } else { "✘" },
+                util::pad_width(n, 16),
+                d
+            );
+        }
+    }
+    Ok(0)
+}
+
+fn cmd_config(ctx: &mut Ctx) -> Result<i32, String> {
+    let path = crate::config::config_path();
+    if ctx.json {
+        println!(
+            "{}",
+            json!({
+                "path": path,
+                "here": cfg_here(&path),
+                "config": {
+                    "default": ctx.cfg.default,
+                    "tmux": ctx.cfg.tmux,
+                    "launchers": ctx.cfg.launchers,
+                }
+            })
+        );
+    } else {
+        println!(
+            "配置文件：{}{}",
+            path.display(),
+            if path.exists() {
+                ""
+            } else {
+                "（不存在，使用默认值；可创建）"
+            }
+        );
+        println!("{}", render_default_config(&ctx.cfg));
+    }
+    Ok(0)
+}
+
+fn cfg_here(p: &std::path::Path) -> bool {
+    p.exists()
+}
+
+fn render_default_config(cfg: &Config) -> String {
+    format!(
+        r#"[default]
+launcher = "{}"
+resume = {}
+args = [{}]
+
+[tmux]
+socket = "{}"
+cols = {}
+rows = {}
+
+[launchers]
+# 名字 = PATH 上的命令或绝对路径，可写 @别名 使用
+# my-fast = "cc-opencode"
+"#,
+        cfg.default.launcher,
+        cfg.default.resume,
+        cfg.default
+            .args
+            .iter()
+            .map(|a| format!("\"{}\"", a))
+            .collect::<Vec<_>>()
+            .join(", "),
+        cfg.tmux.socket,
+        cfg.tmux.cols,
+        cfg.tmux.rows
+    )
+}
+
+fn which(name: &str) -> Option<String> {
+    if name.contains('/') {
+        let p = PathBuf::from(name);
+        return if p.is_file() && is_executable(&p) {
+            Some(name.into())
+        } else {
+            None
+        };
+    }
+    let path = std::env::var("PATH").ok()?;
+    for d in path.split(':') {
+        if d.is_empty() {
+            continue;
+        }
+        let cand = PathBuf::from(d).join(name);
+        if cand.is_file() && is_executable(&cand) {
+            return Some(cand.display().to_string());
+        }
+    }
+    None
+}
+
+fn is_executable(p: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(p)
+            .map(|m| m.permissions().mode() & 0o111 != 0)
+            .unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    {
+        p.is_file()
+    }
+}
+
+fn sleep_ms(ms: u64) {
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+// ---------------------------------------------------------------------------
+// TUI
+// ---------------------------------------------------------------------------
+
+fn cmd_tui(ctx: &mut Ctx, force_tui: bool) -> i32 {
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        let _ = cmd_list(
+            ctx,
+            ListArgs {
+                all: false,
+                plain: false,
+            },
+        );
+        return 0;
+    }
+    match crate::tui::run(ctx) {
+        Ok(_) => 0,
+        Err(e) => {
+            if force_tui {
+                eprintln!("vibe-anchor TUI：{e}");
+                1
+            } else {
+                eprintln!("vibe-anchor TUI 出错：{e}（退化为 list）");
+                let _ = cmd_list(
+                    ctx,
+                    ListArgs {
+                        all: false,
+                        plain: false,
+                    },
+                );
+                0
+            }
+        }
+    }
+}

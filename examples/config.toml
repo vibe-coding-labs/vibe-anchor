@@ -1,0 +1,25 @@
+# vibe-anchor 示例配置：复制到 ~/.config/vibe-anchor/config.toml 后按需修改
+[default]
+# 默认启动器：claude 或任意 cc-* 快捷启动器
+launcher = "claude"
+# 该目录在 ~/.claude/projects 下已有对话记录时自动带 --continue（start --fresh 可关）
+resume = true
+args = ["--dangerously-skip-permissions"]
+
+[tmux]
+# 独立 tmux server socket（-L va），与 default server 的几十个 session 隔离；
+# 想复用 default server 改成 ""
+socket = "va"
+# 锚定时固定 200x50，接管时 tmux 会按客户端尺寸自适应
+cols = 200
+rows = 50
+
+[launchers]
+# 自定义别名（用 @名字 引用）；直接写 cc-opencode 等 PATH 上的命令不需要声明
+# fast = "cc-opencode"
+# design = "cc-agent"
+# cmd = "cc-code"
+
+[env]
+# 注入到每个锚定会话的环境变量（会写进启动脚本，脚本 0600）
+# CLAUDE_CODE_AUTO_COMPACT_WINDOW = "100000"
