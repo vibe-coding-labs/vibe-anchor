@@ -618,7 +618,7 @@ fn tmux_start(
     // - history-limit 很大：能回滚看到超过一屏的内容
     // - mouse on：滚轮滚进 tmux copy-mode、拖选复制
     // - window-size latest：接管时按当前客户端尺寸自适应，退出后回到 200x50
-    for opt in ["mouse on", "window-size latest"] {
+    for opt in ["mouse on", "window-size latest", "prefix2 C-a"] {
         let kv: Vec<&str> = opt.split(' ').collect();
         let _ = ctx.tmux.run(&["set-option", "-g", kv[0], kv[1]]);
     }
@@ -1647,6 +1647,7 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
             .run(&["set-hook", "-g", "client-detached", DETACH_HOOK_CMD]);
         let _ = ctx.tmux.run(&["set-option", "-g", "mouse", "on"]);
         let _ = ctx.tmux.run(&["set-option", "-g", "window-size", "latest"]);
+        let _ = ctx.tmux.run(&["set-option", "-g", "prefix2", "C-a"]);
         for p in ctx.managed_panes() {
             let _ = ctx
                 .tmux

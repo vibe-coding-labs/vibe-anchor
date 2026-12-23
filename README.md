@@ -52,6 +52,8 @@ tmux 的标准分离键，**不要按 Ctrl-C / Ctrl-D**（那会杀 Claude 或�
 先按 Ctrl-b，松开，再按 d
 ```
 
+> 注意：如果你外层本身就在 tmux 里（比如 SSH 登录后进的 tmux），在 `vibe-claude attach` 之后按 `Ctrl-b d` 会先被**内层（va 会话）**接收（Ctrl-b 是内层 prefix），分离后自动切回外层原会话。离开外层 tmux 用 `Ctrl-a d`（va 把 `prefix2` 设为 `C-a`，与外层 `C-b` 不冲突），终端里直接 `exit`。
+
 - 会话继续在后台跑，Claude 回合不会被打断。
 - 退出后 `mode` 自动恢复为进入前（`auto`/`hold`）。
 - 从外面踢掉所有客户端：`vibe-anchor detach <目标>`。
@@ -63,6 +65,7 @@ attach 前会打印一行提示 `进入会话… 离开：先按 Ctrl-b 再按 d
 ### 终端体验（每个锚定会话都按正常终端配置）
 
 - **底部没有 tmux 绿色状态条**（`status off`）：只保留 Claude Code 自己的底栏。
+- **两层 tmux 不打架**：va 自己用 `prefix2 C-a`（`C-b` 仍是默认 prefix），外层是你的 tmux 时相关快捷键不冲突。
 - **能看超过一屏**：`history-limit 100000`；在 attach 里用鼠标滚轮或 PageUp 滚进 copy-mode 回看历史。
 - **鼠标滚轮 / 选择复制**：`mouse on`；拖选自动进 copy-mode，松开即复制（`Ctrl-b ]` 粘贴）。`|` 管道模式下不受影响。
 - **尺寸自适应**：`window-size latest`，attach 时按当前终端尺寸自适应（实测 35×120 客户端 → pane 变 120×35），退出后保持。
