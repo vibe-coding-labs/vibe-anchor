@@ -52,7 +52,7 @@ tmux 的标准分离键，**不要按 Ctrl-C / Ctrl-D**（那会杀 Claude 或�
 先按 Ctrl-b，松开，再按 d
 ```
 
-> 如果你外层本身就在 tmux 里（比如 SSH/mosh 登录后进的 tmux）：`vibe-claude attach` 会在外层 tmux 上开一个**临时 view 会话**接入，并且把 view 会话的 prefix 禁掉（`prefix None` / `prefix2 None`），所有按键直接穿透到内层 va tmux。所以 `Ctrl-b d` 只会分离 va 会话并自动切回你原来的 tmux 窗口；不会把你的外层 tmux / 整个终端一起分离掉。离开外层 tmux 用外层自己的 prefix。
+> 如果你外层本身就在 tmux 里（比如 SSH/mosh 登录后进的 tmux）：`vibe-claude attach` 会在外层 tmux 上开一个**临时 view 会话**接入，并把 view 会话的 prefix 禁掉（`prefix None` / `prefix2 None`），所有按键穿透到内层 va tmux。所以 `Ctrl-b d` 只分离 va 会话并自动切回原来的 tmux 窗口；不会把外层 tmux 一起分离掉。离开外层 tmux 用外层自己的 prefix。
 > 万一 view 会话残留（比如外层客户端被强杀）：下次 attach 会自动清理；`tmux kill-session -t va-view-*` 也可手动清。
 
 ### 终端体验（每个锚定会话都按正常终端配置）
