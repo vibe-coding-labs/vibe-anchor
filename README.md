@@ -8,7 +8,7 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 
 - 平时在 SSH/mosh 里开 Claude Code，终端一断、SSH 一掉，回合就没了。
 - `vibe-anchor` 把每个 Claude Code 会话托管在本机 **独立的 tmux server** 里（默认 socket `va`，不干扰 `default` server 上已有的几十个 session），终端只是一个可随时进出、可随时换的客户端。
-- **隔离键 = 目录的绝对路径**。同一目录只认一个锚定会话；会话名形如 `va-<目录名>-<hash8>`，同一目录永远是同一个 key。
+- **隔离键 = 目录的绝对路径**。同一目录可以绑定**多个**会话（每次 `vc new` 新建一个）；会话名形如 `va-<短slug>-<序号>`（slug ≤12 字符、序号 1,2,3…，方便手敲，如 `va-vibe-anchor-1`）。
 - 启动器直接用你 PATH 上的快捷命令：`claude`、`cc-opencode`、`cc-agent`、`cc-code`、`cc-opencode-001`…（全部 `cc-*` 包装器原样走，等价于你在终端里直接敲它）。
 - 状态机：`auto`（无人值守）与 `hold`（人类接管）。`attach` 进入即 `hold`，离开后自动恢复进入前的模式。
 

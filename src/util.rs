@@ -103,6 +103,27 @@ pub fn slug_for_dir(dir: &str) -> String {
     format!("{slug}-{}", dir_hash(dir))
 }
 
+/// 短会话名用的目录 slug：只保留 [a-z0-9-]，最多 12 个字符（方便手敲）。
+pub fn short_slug_for_dir(dir: &str) -> String {
+    let base = base_name(dir).to_lowercase();
+    let mut slug = String::new();
+    for ch in base.chars() {
+        if ch.is_ascii_alphanumeric() {
+            slug.push(ch);
+        } else if !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    let slug = slug.trim_matches('-').to_string();
+    let slug: String = slug.chars().take(12).collect();
+    let slug = slug.trim_end_matches('-').to_string();
+    if slug.is_empty() {
+        "dir".to_string()
+    } else {
+        slug
+    }
+}
+
 pub fn human_duration(secs: i64) -> String {
     if secs < 0 {
         return "-".into();
@@ -261,6 +282,16 @@ mod tests {
         );
         assert_eq!(normalize_abs("/a/../..").unwrap(), PathBuf::from("/"));
         assert!(normalize_abs("").is_err());
+    }
+
+    #[test]
+    fn short_slug() {
+        assert_eq!(short_slug_for_dir("/home/x/My Proj:1"), "my-proj-1");
+        assert_eq!(
+            short_slug_for_dir("/home/x/very-long-directory-name-here"),
+            "very-long-di"
+        );
+        assert_eq!(short_slug_for_dir("/"), "dir");
     }
 
     #[test]

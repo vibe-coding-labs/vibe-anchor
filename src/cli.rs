@@ -25,9 +25,12 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
-    /// 列出所有锚定会话及其状态（状态基于终端捕获 + hook 事件）
+    /// 列出当前目录绑定的会话（单行表格）；--all 看全部（树形）
     #[command(alias = "ls", alias = "l")]
     List(ListArgs),
+    /// 全局视图：树形列出所有锚定会话（不受当前目录限制）
+    #[command(alias = "g")]
+    Global(GlobalArgs),
     /// 启动一个新锚定会话（或用 --resume/--continue 续跑该目录最近的 Claude 会话）
     Start(StartArgs),
     /// 日常入口：在当前目录用某个快捷启动器起会话；同目录已有会话则直接接管
@@ -103,6 +106,16 @@ pub struct ListArgs {
     /// 树形展示（按目录层级；--all 时默认树形）
     #[arg(long)]
     pub tree: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct GlobalArgs {
+    /// 显示管道友好的 TSV（默认树形）
+    #[arg(long)]
+    pub plain: bool,
+    /// 连同非托管 tmux session 一起列出
+    #[arg(long = "all-tmux")]
+    pub all_tmux: bool,
 }
 
 #[derive(Args, Debug, Clone)]

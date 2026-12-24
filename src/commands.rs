@@ -97,6 +97,7 @@ pub fn dispatch(cli: Cli) -> i32 {
             cmd_tui(&mut ctx, tui)
         }
         Some(Command::List(a)) => with_ctx(json, |ctx| cmd_list(ctx, a)),
+        Some(Command::Global(a)) => with_ctx(json, |ctx| cmd_global(ctx, a)),
         Some(Command::Start(a)) => with_ctx(json, |ctx| cmd_start(ctx, a)),
         Some(Command::New(a)) => with_ctx(json, |ctx| cmd_new(ctx, a)),
         Some(Command::Attach(a)) => with_ctx(json, |ctx| cmd_attach(ctx, a)),
@@ -594,8 +595,8 @@ fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
         }
         return Ok(0);
     }
-    // 默认树形展示（--all 与当前目录都按目录树）；--plain/--json 不受影响；--tree 显式强制。
-    let use_tree = args.tree || !args.plain;
+    // 当前目录（默认）→ 单行表格；全局（--all / --all-tmux）→ 树形；--tree 显式强制树形；--plain/--json 不变。
+    let use_tree = args.tree || ((args.all || args.all_tmux) && !args.plain);
     if use_tree {
         print_list_tree(&rows);
     } else {
@@ -604,9 +605,36 @@ fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
     Ok(0)
 }
 
+fn cmd_global(ctx: &mut Ctx, args: GlobalArgs) -> Result<i32, String> {
+    cmd_list(
+        ctx,
+        ListArgs {
+            dir: None,
+            all: true,
+            all_tmux: args.all_tmux,
+            plain: args.plain,
+            tree: true,
+        },
+    )
+}
+
 // ---------------------------------------------------------------------------
 // start
 // ---------------------------------------------------------------------------
+
+/// 为目录生成短会话名：va-<slug>-<n>，n 从 1 递增到第一个未被占用的名字。
+fn next_session_name(ctx: &Ctx, dir: &str) -> String {
+    let slug = util::short_slug_for_dir(dir);
+    let base = format!("{}{}", tmux::SESSION_PREFIX, slug);
+    let mut n = 1usize;
+    loop {
+        let cand = format!("{base}-{n}");
+        if !ctx.tmux.has_session(&cand) {
+            return cand;
+        }
+        n += 1;
+    }
+}
 
 fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
     let dir_path = util::normalize_abs(&args.dir)?;
@@ -615,46 +643,20 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
     }
     let dir = dir_path.to_string_lossy().to_string();
 
-    // 同目录已有托管会话？
-    let existing: Vec<PaneInfo> = ctx
-        .tmux
-        .list_panes()
-        .into_iter()
-        .filter(|p| p.is_managed() && dir_of(p) == dir)
-        .collect();
-    if !existing.is_empty() {
-        let dead: Vec<&PaneInfo> = existing.iter().filter(|p| p.pane_dead).collect();
-        let alive: Vec<&PaneInfo> = existing.iter().filter(|p| !p.pane_dead).collect();
-        if !dead.is_empty() && args.replace {
-            for p in &dead {
-                let _ = ctx.tmux.kill_session(&p.session);
-                ctx.registry.remove(&p.session);
-            }
-            let _ = ctx.save_registry();
-        } else if !alive.is_empty() && !args.force {
-            let p = alive[0];
-            println!("该目录已有会话：{}（state 见 `list`）", p.session);
-            println!(
-                "  attach：vibe-anchor attach {}   新建：--force   替换已退出：--replace",
-                p.session
-            );
-            return Ok(1);
-        } else if !dead.is_empty() && !args.replace && !args.force {
-            let p = dead[0];
-            println!(
-                "该目录会话已退出：{}（退出码 {:?}）",
-                p.session, p.dead_status
-            );
-            println!(
-                "  restart：vibe-anchor restart {}   替换：--replace",
-                p.session
-            );
-            return Ok(1);
-        } else if !dead.is_empty() {
-            for p in &dead {
-                let _ = ctx.tmux.kill_session(&p.session);
-                ctx.registry.remove(&p.session);
-            }
+    // 同目录允许绑定多个会话（每次 new/start 新建一个）；只有显式 --name 冲突才报错。
+    // 旧参数 --replace：先清掉同目录已退出的死会话。
+    if args.replace {
+        let dead: Vec<PaneInfo> = ctx
+            .tmux
+            .list_panes()
+            .into_iter()
+            .filter(|p| p.is_managed() && dir_of(p) == dir && p.pane_dead)
+            .collect();
+        for p in &dead {
+            let _ = ctx.tmux.kill_session(&p.session);
+            ctx.registry.remove(&p.session);
+        }
+        if !dead.is_empty() {
             let _ = ctx.save_registry();
         }
     }
@@ -685,18 +687,10 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
     }
     extra.extend(args.extra_args.iter().cloned());
 
-    // 会话名
-    let base_slug = slug_for_dir(&dir);
+    // 会话名：va-<短slug>-<序号>（方便手敲）；--name 可覆盖
     let name = match &args.name {
         Some(n) if !n.trim().is_empty() => sanitize_session_name(n),
-        _ => {
-            let base = format!("{}{}", tmux::SESSION_PREFIX, base_slug);
-            if ctx.tmux.has_session(&base) {
-                format!("{base}-{}", ctx.tmux.list_panes().len() + 1)
-            } else {
-                base
-            }
-        }
+        _ => next_session_name(ctx, &dir),
     };
     if ctx.tmux.has_session(&name) {
         return Err(format!("tmux 会话已存在：{name}"));
@@ -944,48 +938,9 @@ fn cmd_new(ctx: &mut Ctx, args: NewArgs) -> Result<i32, String> {
     }
     let dir = dir_path.to_string_lossy().to_string();
 
-    // 同目录已有托管会话：不加 --second 就直接接管它（这就是 daily flow）
-    let existing: Vec<PaneInfo> = ctx
-        .tmux
-        .list_panes()
-        .into_iter()
-        .filter(|p| p.is_managed() && dir_of(p) == dir)
-        .collect();
-    if !args.second && !existing.is_empty() {
-        let alive: Vec<&PaneInfo> = existing.iter().filter(|p| !p.pane_dead).collect();
-        let dead: Vec<&PaneInfo> = existing.iter().filter(|p| p.pane_dead).collect();
-        if !alive.is_empty() {
-            let name = alive[0].session.clone();
-            if !ctx.json {
-                println!("该目录已有会话 {name}，直接接管（新建第二个用 --second）");
-            }
-            if args.no_attach {
-                return Ok(0);
-            }
-            let motion = ctx.tmux.get_opt(&name, tmux::OPT_MODE);
-            let prev = if motion.is_empty() {
-                "auto".to_string()
-            } else {
-                motion
-            };
-            return attach_session(ctx, &name, true, false, Some(prev));
-        }
-        if !dead.is_empty() {
-            // 已退出：按原参数恢复
-            if !ctx.json {
-                println!("该目录会话 {} 已退出，重新拉起", dead[0].session);
-            }
-            if !args.second {
-                return cmd_restart(
-                    ctx,
-                    RestartArgs {
-                        target: dir.clone(),
-                    },
-                );
-            }
-        }
-    }
-
+    // 每次 `vc new` 都在该目录新建一个会话（同目录可绑定多个）；不再复用已有会话。
+    // 若想进入已有会话用 `vc attach <会话名>` 或 `vc a`（单会话时）。
+    let _ = &args.second;
     let launcher_spec = args
         .launcher
         .clone()
@@ -1195,7 +1150,23 @@ fn attach_session(
 fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
     let target = match &args.target {
         Some(t) => t.clone(),
-        None => util::normalize_abs(".")?.to_string_lossy().to_string(),
+        None => {
+            let dir = util::normalize_abs(".")?.to_string_lossy().to_string();
+            let mine: Vec<PaneInfo> = ctx
+                .managed_panes()
+                .into_iter()
+                .filter(|p| dir_of(p) == dir && !p.pane_dead)
+                .collect();
+            if mine.len() > 1 {
+                let names: Vec<String> = mine.iter().map(|p| p.session.clone()).collect();
+                return Err(format!(
+                    "当前目录有 {} 个会话：{}；请指定要进入的会话名（vc attach <会话名>，支持 tab 补全）",
+                    mine.len(),
+                    names.join(", ")
+                ));
+            }
+            dir
+        }
     };
     let r = resolve_target(ctx, &target)?;
     let name = r.pane.session.clone();
