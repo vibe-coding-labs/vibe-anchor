@@ -849,9 +849,18 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
     if std::env::var("VIBE_ANCHOR_NO_HINT").is_ok() {
         return;
     }
-    let _ = ctx;
-    eprintln!("\n  进入会话… 离开：先按 Ctrl-b 再按 d（会话继续在后台跑，恢复进入前的 mode）\n");
     let _ = name;
+    if std::env::var_os("TMUX").is_some() && !ctx.tmux.same_server() {
+        // 在用户的其它 tmux（比如 SSH 登录后默认的 tmux）里：外层会开一个 view 会话，
+        // prefix 已禁用，按键直接穿透到内层 tmux，所以 Ctrl-b d 照样只分离内层。
+        eprintln!(
+            "\n  进入会话（你当前在其它 tmux 里，已自动开 view 窗口接入）…\n  离开本会话：先按 Ctrl-b 再按 d —— 只会分离本会话，回到你原来的 tmux 窗口\n  离开外层 tmux：用外层自己的 prefix（默认 Ctrl-b d）\n"
+        );
+    } else {
+        eprintln!(
+            "\n  进入会话… 离开：先按 Ctrl-b 再按 d（会话继续在后台跑，恢复进入前的 mode）\n"
+        );
+    }
     let _ = std::io::stderr().flush();
 }
 

@@ -193,8 +193,13 @@ impl Tmux {
             }
             if in_pane {
                 // 在用户的 default tmux 客户端里：走临时 view 会话，不嵌套 attach
-                if self.spawn_view_switch(target).is_ok() {
-                    return Ok(AttachMode::SpawnedView);
+                match self.spawn_view_switch(target) {
+                    Ok(()) => return Ok(AttachMode::SpawnedView),
+                    Err(e) => {
+                        if std::env::var("VA_DEBUG_ATTACH").is_ok() {
+                            eprintln!("[va-dbg] spawn_view_switch failed: {e}");
+                        }
+                    }
                 }
                 // view 创建失败（例如 Claude 工具子 shell 里 TMUX 是过期的），
                 // 退回到普通 attach，由调用方决定
@@ -226,7 +231,25 @@ impl Tmux {
         let exe = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
         let view = format!("va-view-{target}");
         let exe_s = exe.to_string_lossy().to_string();
-        // 外层已有同名的 view：直接切
+        // 外层已有同名的 view：如果没有任何客户端连着，说明是上次残留（例如外层客户端被 Ctrl-b d
+        // 整体分离后留下的），直接杀掉重建，避免里面还挂着旧的 inner attach 让 attached 永远为 1。
+        let has = Command::new("tmux")
+            .args(["has-session", "-t", &view])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if has {
+            let attached = Command::new("tmux")
+                .args(["display-message", "-p", "-t", &view, "#{session_attached}"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default();
+            if attached == "0" || attached.is_empty() {
+                let _ = Command::new("tmux")
+                    .args(["kill-session", "-t", &view])
+                    .status();
+            }
+        }
         let has = Command::new("tmux")
             .args(["has-session", "-t", &view])
             .status()
@@ -249,6 +272,18 @@ impl Tmux {
             if !st.success() {
                 return Err("外层 tmux new-session 失败".into());
             }
+            // 关键：view 会话里禁用外层 tmux 的 prefix（prefix/prefix2 都是会话级选项），
+            // 这样所有按键（包括 Ctrl-b d）原样穿透到内层 va tmux，行为与直接在终端里 attach 完全一致。
+            let _ = Command::new("tmux")
+                .args(["set-option", "-t", &view, "prefix", "None"])
+                .status();
+            let _ = Command::new("tmux")
+                .args(["set-option", "-t", &view, "prefix2", "None"])
+                .status();
+            // 顺手关掉状态条，view 里只显示内层画面
+            let _ = Command::new("tmux")
+                .args(["set-option", "-t", &view, "status", "off"])
+                .status();
         }
         let st = Command::new("tmux")
             .args(["switch-client", "-t", &view])
@@ -260,11 +295,16 @@ impl Tmux {
                 .status();
             return Err("外层 tmux switch-client 失败（没有连接的客户端？）".into());
         }
+        // 客户端已切进 view，此时打开 destroy-unattached：客户端离开（分离/断线/切回）后
+        // 自动销毁 view 会话，连带结束里面的 inner attach，避免孤立客户端一直挂着。
+        let _ = Command::new("tmux")
+            .args(["set-option", "-t", &view, "destroy-unattached", "on"])
+            .status();
         Ok(())
     }
 
     /// 给定 $TMUX 的值是否指向本实例驱动的 tmux server。
-    fn same_server(&self) -> bool {
+    pub fn same_server(&self) -> bool {
         self.current_tmux_socket().is_some()
     }
 
