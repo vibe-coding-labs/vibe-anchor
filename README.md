@@ -151,6 +151,14 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
   - `idle` 超过 `--stall-secs`（默认 600）→ 把续跑指令投进会话（`nudged`）；
   - `waiting`（权限确认弹窗）→ `needs-human`，不代答；
   - 每轮输出 JSON（goal/dir/session/cursor/turns/action/note），可挂 cron/systemd。
+  - **`--auto` 自动恢复**（`goal install` 会装 `vibe-anchor-goal-watchdog.timer`，每 2 分钟跑一次）：
+    `dead`/`missing` → 自动重建会话（同 key，`--continue` 续跑）；`idle` 且 transcript 超 rotate 阈值 → 自动 `rotate`；
+    `idle` 超阈值 → 投递续跑指令；动作写入 `~/.local/state/vibe-anchor/goal-watchdog.log`（只记非 ok 条目）。
+- **停滞感知**：continuation prompt 显示「距上次进展 N 轮」；连续 ≥5 轮无新证据加【停滞警告】（换方案/别空转），
+  ≥15 轮加【严重停滞】（本轮必须有可验证推进，否则 block）；剩余 turns ≤3 加【预算将尽】提示先收尾。
+- **交付报告**：goal 达成（achieved）时自动生成 `.vibe-anchor/goal/report.md`（目标/任务/每条验收标准与证据/validate/耗时/过程记录）；
+  `goal report [--print]` 可随时生成/打印。
+- **任务质量校验**：`task-add` 对无 criteria/validate 的任务给出警告；`goal start` 启动时检查并提示弱任务。
 - `vibe-anchor goal uninstall` 可移除斜线命令与 Stop hook（Stop 与 SessionStart 一起清）。
 
 ### 除了 /goal，让 Claude Code 持续工作的其他手段

@@ -229,10 +229,17 @@ pub struct GoalState {
     /// 暂停原因来源：human-attached / auto-stalled / ""（人工 pause）
     #[serde(default)]
     pub paused_by: String,
+    /// 距上次实质进展（evidence/achieve）已经连续 block 了多少轮
+    #[serde(default)]
+    pub turns_since_progress: u32,
 }
 
 /// 连续 block 超过这个数且长时间没有实质进展 → 放行并提示需要人
 pub const MAX_CONSECUTIVE_BLOCKS: u32 = 30;
+/// 连续多少轮没有新证据/进展就加「停滞警告」
+pub const STALL_WARN_TURNS: u32 = 5;
+/// 连续多少轮没有新证据/进展就加「严重停滞」强提示
+pub const STALL_STRONG_TURNS: u32 = 15;
 /// 长时间无进展的定义（秒）
 pub const NO_PROGRESS_SECS: i64 = 45 * 60;
 /// transcript 超过这个体量就建议 rotate（换新会话、重新基线，保住 goal）
@@ -293,6 +300,7 @@ pub fn save_state(dir: &Path, st: &GoalState) -> Result<(), String> {
 /// 有实质进展：清零连续 block 计数并刷新进展时间（防死循环判断用）。
 fn mark_progress(st: &mut GoalState) {
     st.consecutive_blocks = 0;
+    st.turns_since_progress = 0;
     st.last_progress_at = now_secs();
 }
 
@@ -460,6 +468,103 @@ pub fn budget_exhausted(st: &GoalState, now: i64) -> Option<&'static str> {
 // ---------------------------------------------------------------------------
 // 渲染
 // ---------------------------------------------------------------------------
+
+/// 生成交付报告（Markdown）：目标、任务、每条验收标准与证据、validate、耗时、history 摘要。
+pub fn render_report(st: &GoalState, now: i64) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# vibe-goal 交付报告：{}\n\n", st.goal_id));
+    out.push_str(&format!("- 目标：{}\n", st.mission));
+    out.push_str(&format!("- 状态：{}", st.lifecycle));
+    if let Some(r) = &st.ended_reason {
+        out.push_str(&format!("（{r}）"));
+    }
+    out.push('\n');
+    out.push_str(&format!(
+        "- 预算：turns {}/{}, tokens {}/{}, 用时 {:.1} 分钟\n",
+        st.budget.turns_used,
+        if st.budget.turns_max == 0 {
+            "∞".into()
+        } else {
+            st.budget.turns_max.to_string()
+        },
+        st.budget.tokens_used,
+        if st.budget.tokens_max == 0 {
+            "∞".into()
+        } else {
+            st.budget.tokens_max.to_string()
+        },
+        elapsed_secs(st, now) as f64 / 60.0
+    ));
+    let done = st.tasks.iter().filter(|t| t.status == "achieved").count();
+    out.push_str(&format!("- 任务：{}/{} 完成\n\n", done, st.tasks.len()));
+    for (i, t) in st.tasks.iter().enumerate() {
+        let mark = match t.status.as_str() {
+            "achieved" => "✓",
+            "blocked" => "⛔",
+            "active" => "▶",
+            _ => "·",
+        };
+        out.push_str(&format!(
+            "## {} {} {} [{}]\n\n",
+            mark,
+            i + 1,
+            t.title,
+            t.status
+        ));
+        if !t.description.is_empty() {
+            out.push_str(&format!("{}\n\n", t.description));
+        }
+        if !t.validate.is_empty() {
+            out.push_str(&format!(
+                "- validate：`{}`（连续通过 {} 轮）\n",
+                t.validate, t.validate_passes
+            ));
+        }
+        if !t.block_reason.is_empty() {
+            out.push_str(&format!("- 阻塞原因：{}\n", t.block_reason));
+        }
+        if t.criteria.is_empty() {
+            out.push_str("- 验收标准：（无显式标准）\n");
+        } else {
+            out.push_str("- 验收标准与证据：\n");
+            for (ci, c) in t.criteria.iter().enumerate() {
+                let n = ci + 1;
+                let evs: Vec<&Evidence> = t.evidence.iter().filter(|e| e.criterion == n).collect();
+                out.push_str(&format!(
+                    "  - [{}] #{} {}\n",
+                    if evs.is_empty() { " " } else { "x" },
+                    n,
+                    c
+                ));
+                for e in evs {
+                    out.push_str(&format!("    - 证据：{}\n", e.note));
+                }
+            }
+        }
+        out.push('\n');
+    }
+    // history 摘要（最近 30 条）
+    out.push_str("## 过程记录（最近 30 条）\n\n");
+    for h in st.history.iter().rev().take(30).rev() {
+        out.push_str(&format!(
+            "- {} `{}` {}\n",
+            crate::util::fmt_time(h.ts),
+            h.event,
+            h.note
+        ));
+    }
+    out
+}
+
+/// 把报告写到 .vibe-anchor/goal/report.md，返回路径。
+pub fn write_report(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, String> {
+    let p = goal_dir(dir).join("report.md");
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
+    }
+    std::fs::write(&p, render_report(st, now)).map_err(|e| format!("写报告失败：{e}"))?;
+    Ok(p)
+}
 
 pub fn render_status(st: &GoalState, now: i64) -> String {
     let mut out = String::new();
@@ -684,11 +789,12 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         .unwrap_or(0);
     let rotate_hint = transcript_bytes >= ROTATE_BYTES;
     p.push_str(&format!(
-        "上下文：transcript {} MiB（rotate 阈值 {} MiB，block 计数 {}/{}{}）\n",
+        "上下文：transcript {} MiB（rotate 阈值 {} MiB，block 计数 {}/{}，距上次进展 {} 轮{}）\n",
         transcript_bytes / (1024 * 1024),
         ROTATE_BYTES / (1024 * 1024),
         st.consecutive_blocks,
         MAX_CONSECUTIVE_BLOCKS,
+        st.turns_since_progress,
         if rotate_hint {
             "，已超阈值：先把当前任务做完并记录证据，再按 rotate 指引换新会话"
         } else {
@@ -700,6 +806,32 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
             "【上下文将满】先落证据/achieve 当前任务，然后运行 `vibe-anchor goal rotate`\n\
 （会重建当前目录会话并在新会话里继续同一 goal；goal 不会丢）。\n",
         );
+    }
+    // 停滞感知：连续多轮没有新证据/进展 → 升级提示，避免原地打转或偷懒
+    if st.turns_since_progress >= STALL_WARN_TURNS {
+        p.push_str(&format!(
+            "【停滞警告】已经连续 {} 轮没有新的证据/进展。不要再重复同样的尝试：\n\
+- 重新读一遍当前任务的验收标准与已有证据，确认到底还缺什么；\n\
+- 如果卡在同一个报错/设计问题上，换一种方案（查文档/读源码/写最小复现）；\n\
+- 如果确实无法推进，用 `vibe-anchor goal block \"原因\"` 说明，不要空转。\n",
+            st.turns_since_progress
+        ));
+    }
+    if st.turns_since_progress >= STALL_STRONG_TURNS {
+        p.push_str(&format!(
+            "【严重停滞】已连续 {} 轮无进展：本轮必须做出可验证的推进（改代码/跑命令/落证据），\
+否则请 block 或缩小任务范围；不要只输出计划或复述。\n",
+            st.turns_since_progress
+        ));
+    }
+    // 预算收尾提示：剩余轮次/时间不多时提醒先收尾交付
+    if st.budget.turns_max > 0 {
+        let left = st.budget.turns_max.saturating_sub(st.budget.turns_used);
+        if left <= 3 {
+            p.push_str(&format!(
+                "【预算将尽】剩余 turns 仅 {left} 轮：优先把当前任务收尾（落证据/achieve），不要开新的大改动。\n"
+            ));
+        }
     }
     p.push_str(
         "\n【全自动模式 · 完整推进】不要在回复里复述计划、不要询问、不要等用户确认。\n\
@@ -783,6 +915,7 @@ fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
         consecutive_blocks: 0,
         last_progress_at: 0,
         paused_by: String::new(),
+        turns_since_progress: 0,
     };
     let m = st.mission.clone();
     push_history(&mut st, "plan-created", &m);
@@ -868,9 +1001,27 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
         min_validate_rounds: rounds,
         validate_passes: 0,
     });
+    let no_criteria = st
+        .tasks
+        .last()
+        .map(|t| t.criteria.is_empty())
+        .unwrap_or(false);
+    let no_validate = st
+        .tasks
+        .last()
+        .map(|t| t.validate.is_empty())
+        .unwrap_or(false);
     push_history(&mut st, "task-added", &tid);
     save_state(dir, &st)?;
     println!("已添加任务 {tid}（共 {} 个任务）", st.tasks.len());
+    if no_criteria {
+        println!(
+            "⚠ 任务 {tid} 没有验收标准（--criteria）：achieve 时无法逐条核对，建议补上可验证的标准"
+        );
+    }
+    if no_validate {
+        println!("⚠ 任务 {tid} 没有 validate 命令：建议给一个真实的构建/测试命令（如 cargo test）");
+    }
     Ok(0)
 }
 
@@ -988,6 +1139,28 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
         "goal 已开始（pursuing）：cursor={}\n预算：turns≤{} tokens≤{} minutes≤{}\nStop hook 会自动驱动每一轮；状态随时看 `vibe-anchor goal status`。",
         st.cursor, st.budget.turns_max, st.budget.tokens_max, st.budget.minutes_max
     );
+    // 任务质量检查：没有验收标准/validate 的任务很难保证交付质量，启动时明确提示
+    let weak: Vec<String> = st
+        .tasks
+        .iter()
+        .filter(|t| t.criteria.is_empty() || t.validate.is_empty())
+        .map(|t| {
+            let mut miss = Vec::new();
+            if t.criteria.is_empty() {
+                miss.push("无 criteria");
+            }
+            if t.validate.is_empty() {
+                miss.push("无 validate");
+            }
+            format!("{}（{}）", t.id, miss.join("、"))
+        })
+        .collect();
+    if !weak.is_empty() {
+        println!(
+            "⚠ 任务质量检查：{} 缺少验收标准或 validate 命令，交付质量难以保证；建议 `goal task-rm` 后重新 `task-add` 补齐。",
+            weak.join("；")
+        );
+    }
     println!(
         "\n⚡ 立即开工：现在就开始当前任务 {}（调研→方案→实现→编译→测试→自审→交付），不要只复述计划、不要问用户。\n当前任务：{} — {}\n质量要求：完整实现并实际跑通构建/测试；证据写清文件/命令/真实输出（禁止 done/ok/完成 这类敷衍词）；有 validate 的任务 achieve 前必须 validate 通过。",
         st.cursor,
@@ -1166,7 +1339,11 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
         st.ended_reason = Some("all tasks achieved".into());
         push_history(&mut st, "achieved", "");
         save_state(dir, &st)?;
+        let rp = write_report(dir, &st, now_secs()).ok();
         println!("🎉 全部任务完成，goal 达成（achieved）：{}", st.goal_id);
+        if let Some(p) = rp {
+            println!("交付报告：{}", p.display());
+        }
         return Ok(0);
     }
     save_state(dir, &st)?;
@@ -1278,37 +1455,22 @@ fn cmd_rotate(dir: &Path, rest: &[String]) -> Result<i32, String> {
     rotate_session(dir, &mut st, &name, &cfg)
 }
 
-fn rotate_session(
-    dir: &Path,
-    st: &mut GoalState,
-    session: &str,
-    cfg: &crate::config::Config,
-) -> Result<i32, String> {
+/// 按 registry 记录重建一个托管会话（kill 旧会话 → 同 key 重建，启动脚本带 --continue）。
+/// rotate 与 watchdog --auto 共用。
+fn rebuild_session(session: &str, cfg: &crate::config::Config) -> Result<(), String> {
     use crate::tmux::Tmux;
     let tmux = Tmux::from_config(cfg);
-    // 1) 先记 rotate，清空 transcript 基线（新会话的 transcript 会是新文件）
-    st.transcript_path.clear();
-    st.transcript_offset = 0;
-    st.session_id.clear();
-    st.consecutive_blocks = 0;
-    let note = format!("rotate session {session}");
-    push_history(st, "rotate", &note);
-    save_state(dir, st)?;
-    // 2) 重建：kill 旧会话 → 先重建 tmux 会话（立刻活着），再按启动脚本重建 pane
-    //    （--continue 恢复磁盘对话历史；保证 vc 列表里这个会话始终在）
     let reg = crate::store::Registry::load();
     let rec = reg.get(session).cloned();
     tmux.kill_session(session).ok();
     std::thread::sleep(std::time::Duration::from_millis(200));
     if let Some(rec) = rec {
         let launcher = cfg.resolve_launcher(&rec.command)?;
-        // 3) 先建一个占位会话，确保 tmux session 存在（工具/列表立即可见）
         let stub = vec![
             ("PATH".to_string(), crate::launch::anchored_path()),
             ("LANG".to_string(), crate::launch::anchored_lang()),
             ("TERM".to_string(), "tmux-256color".into()),
         ];
-        // 启动脚本按当前记录重建（目录改名后 rec.dir 已更新）
         let script_path = crate::launch::run_script_path(&rec.session);
         let script = crate::launch::render_script(
             cfg,
@@ -1319,7 +1481,7 @@ fn rotate_session(
             &rec.args,
         );
         crate::launch::write_script(&script_path, &script)?;
-        match crate::commands::tmux_start_with_cfg(
+        crate::commands::tmux_start_with_cfg(
             cfg,
             &rec.session,
             &rec.dir,
@@ -1331,16 +1493,44 @@ fn rotate_session(
             &rec.args,
             rec.mode == "hold",
             &script_path,
-        ) {
-            Ok(_) => {}
-            Err(e) => return Err(format!("rotate 重建会话失败：{e}")),
-        }
-        // 新建的会话里 claude 已经按启动脚本跑起来（脚本含 --continue）
+        )?;
     }
-    println!(
-        "goal {} 已 rotate：会话 {session} 重建完成，上下文从新文件重新计数，任务进度保留。",
-        st.goal_id
-    );
+    Ok(())
+}
+
+fn rotate_session(
+    dir: &Path,
+    st: &mut GoalState,
+    session: &str,
+    cfg: &crate::config::Config,
+) -> Result<i32, String> {
+    rotate_session_quiet(dir, st, session, cfg, false)
+}
+
+/// `quiet=true` 时不打印（watchdog 的 stdout 要留给 JSON）。
+fn rotate_session_quiet(
+    dir: &Path,
+    st: &mut GoalState,
+    session: &str,
+    cfg: &crate::config::Config,
+    quiet: bool,
+) -> Result<i32, String> {
+    // 1) 先记 rotate，清空 transcript 基线（新会话的 transcript 会是新文件）
+    st.transcript_path.clear();
+    st.transcript_offset = 0;
+    st.session_id.clear();
+    st.consecutive_blocks = 0;
+    let note = format!("rotate session {session}");
+    push_history(st, "rotate", &note);
+    save_state(dir, st)?;
+    // 2) 重建：kill 旧会话 → 按启动脚本同 key 重建（--continue 恢复磁盘对话历史）
+    rebuild_session(session, cfg).map_err(|e| format!("rotate 重建会话失败：{e}"))?;
+    if !quiet {
+        println!(
+            "goal {} 已 rotate：会话 {session} 重建完成，上下文从新文件重新计数，任务进度保留。",
+            st.goal_id
+        );
+    }
     Ok(0)
 }
 
@@ -1378,7 +1568,7 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let stall = arg_value(rest, "--stall-secs")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(600);
-    let once = rest.iter().any(|a| a == "--once") || !rest.iter().any(|a| a == "--loop");
+    let auto = rest.iter().any(|a| a == "--auto");
     let loop_mode = rest.iter().any(|a| a == "--loop");
     let max_iters = if loop_mode {
         arg_value(rest, "--iterations")
@@ -1387,15 +1577,14 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
     } else {
         1
     };
-    let _ = once;
     let cfg = crate::config::Config::load()?;
     let tmux = crate::tmux::Tmux::from_config(&cfg);
-    let reg = crate::store::Registry::load();
     let mut iter = 0u32;
     loop {
         iter += 1;
         let now = now_secs();
         let panes = tmux.list_panes();
+        let reg = crate::store::Registry::load();
         let mut out: Vec<serde_json::Value> = Vec::new();
         let mut seen_dirs: Vec<String> = Vec::new();
         // 同一个目录可能有多条 registry 记录（历史遗留 / 多会话）：优先取活着的那个，
@@ -1420,11 +1609,28 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                 continue;
             }
             seen_dirs.push(rec.dir.clone());
+            let dir_p = std::path::Path::new(&rec.dir);
+            let transcript_bytes = std::fs::metadata(&g.transcript_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+            let need_rotate = transcript_bytes >= ROTATE_BYTES;
             let (action, note) = match pane {
-                Some(p) if p.pane_dead => (
-                    "dead",
-                    "会话已死：请用 `vibe-anchor ensure` 重启；goal 状态保留".to_string(),
-                ),
+                Some(p) if p.pane_dead => {
+                    if auto {
+                        match rebuild_session(&rec.session, &cfg) {
+                            Ok(_) => (
+                                "rebuilt",
+                                "会话已死：已自动重建（同 key，--continue 续跑）".to_string(),
+                            ),
+                            Err(e) => ("dead", format!("会话已死且自动重建失败：{e}")),
+                        }
+                    } else {
+                        (
+                            "dead",
+                            "会话已死：请用 `vibe-anchor ensure` 重启；goal 状态保留".to_string(),
+                        )
+                    }
+                }
                 Some(p) => {
                     let screen = tmux.capture(&rec.session).unwrap_or_default();
                     let st = crate::status::classify(p, &screen);
@@ -1433,8 +1639,22 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                         crate::status::State::Waiting => {
                             ("needs-human", "有确认弹窗，不自动回答".to_string())
                         }
+                        crate::status::State::Idle if need_rotate && auto => {
+                            // 上下文超阈值且会话空闲：自动 rotate（换新会话继续同一 goal）
+                            let mut g2 = g.clone();
+                            match rotate_session_quiet(dir_p, &mut g2, &rec.session, &cfg, true) {
+                                Ok(_) => (
+                                    "rotated",
+                                    format!(
+                                        "transcript {} MiB 超阈值且 idle {age}s：已自动 rotate",
+                                        transcript_bytes / (1024 * 1024)
+                                    ),
+                                ),
+                                Err(e) => ("rotate-failed", format!("自动 rotate 失败：{e}")),
+                            }
+                        }
                         crate::status::State::Idle if age >= stall => {
-                            if let Some(prompt) = watchdog_prompt(std::path::Path::new(&rec.dir)) {
+                            if let Some(prompt) = watchdog_prompt(dir_p) {
                                 let _ = tmux.send_text(&rec.session, &prompt);
                                 std::thread::sleep(std::time::Duration::from_millis(150));
                                 let _ = tmux.send_enter(&rec.session);
@@ -1446,10 +1666,23 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                         _ => ("ok", format!("{}（age {age}s）", st.state.label())),
                     }
                 }
-                None => (
-                    "missing",
-                    "tmux 里没有这个会话（ensure 会重建）".to_string(),
-                ),
+                None => {
+                    if auto {
+                        match rebuild_session(&rec.session, &cfg) {
+                            Ok(_) => (
+                                "rebuilt",
+                                "tmux 里没有这个会话：已自动重建（同 key，--continue 续跑）"
+                                    .to_string(),
+                            ),
+                            Err(e) => ("missing", format!("会话缺失且自动重建失败：{e}")),
+                        }
+                    } else {
+                        (
+                            "missing",
+                            "tmux 里没有这个会话（ensure 会重建）".to_string(),
+                        )
+                    }
+                }
             };
             out.push(serde_json::json!({
                 "goal": g.goal_id,
@@ -1461,18 +1694,55 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                 "note": note,
             }));
         }
-        if out.is_empty() {
-            println!(
-                "{}",
-                serde_json::json!({"ok": true, "watchdog": "没有 pursuing 的 goal"})
-            );
-            return Ok(0);
+        let text = if out.is_empty() {
+            serde_json::json!({"ok": true, "watchdog": "没有 pursuing 的 goal"}).to_string()
+        } else {
+            serde_json::to_string_pretty(&out).unwrap()
+        };
+        println!("{text}");
+        // 日志：--auto（定时器）时追加到 ~/.local/state/vibe-anchor/goal-watchdog.log
+        if auto {
+            append_watchdog_log(now, &out);
         }
-        println!("{}", serde_json::to_string_pretty(&out).unwrap());
         if max_iters != 0 && iter >= max_iters {
             return Ok(0);
         }
         std::thread::sleep(std::time::Duration::from_secs(30));
+    }
+}
+
+/// watchdog 日志：只记有动作的条目（rebuilt/rotated/nudged/needs-human/dead/missing/失败），
+/// 避免每 2 分钟写一堆 ok 把日志刷爆。
+fn append_watchdog_log(now: i64, out: &[serde_json::Value]) {
+    use std::io::Write as _;
+    let interesting: Vec<&serde_json::Value> = out
+        .iter()
+        .filter(|v| v.get("action").and_then(|a| a.as_str()) != Some("ok"))
+        .collect();
+    if interesting.is_empty() {
+        return;
+    }
+    let path = crate::launch::state_dir().join("goal-watchdog.log");
+    if let Some(p) = path.parent() {
+        let _ = std::fs::create_dir_all(p);
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let ts = crate::util::fmt_time(now);
+        for v in interesting {
+            let _ = writeln!(
+                f,
+                "[{ts}] {} {} {} {} — {}",
+                v.get("dir").and_then(|x| x.as_str()).unwrap_or(""),
+                v.get("session").and_then(|x| x.as_str()).unwrap_or(""),
+                v.get("action").and_then(|x| x.as_str()).unwrap_or(""),
+                v.get("cursor").and_then(|x| x.as_str()).unwrap_or(""),
+                v.get("note").and_then(|x| x.as_str()).unwrap_or("")
+            );
+        }
     }
 }
 
@@ -1882,6 +2152,7 @@ fn cmd_hook() -> Result<i32, String> {
                     st.ended_at = Some(now);
                     st.ended_reason = Some("all tasks achieved".into());
                     push_history(&mut st, "achieved", "");
+                    let _ = write_report(&dir, &st, now);
                 }
             }
         }
@@ -1899,6 +2170,7 @@ fn cmd_hook() -> Result<i32, String> {
                         st.ended_at = Some(now);
                         st.ended_reason = Some("all tasks achieved".into());
                         push_history(&mut st, "achieved", "");
+                        let _ = write_report(&dir, &st, now);
                     }
                 } else {
                     notes.push(format!("任务 {tid} 声称已完成，但验收标准还没有逐条证据，未通过；请用 `vibe-anchor goal evidence --criterion N` 补证据。"));
@@ -1966,6 +2238,7 @@ fn cmd_hook() -> Result<i32, String> {
     // 4.5) 死循环保护：连续 block 太多且长时间没有实质进展 → 放行，交给人处理。
     // （典型场景：会话卡在同一个报错上反复重试，再 block 下去只是烧 token）
     st.consecutive_blocks = st.consecutive_blocks.saturating_add(1);
+    st.turns_since_progress = st.turns_since_progress.saturating_add(1);
     let stalled = st.consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS
         && st.last_progress_at > 0
         && now - st.last_progress_at >= NO_PROGRESS_SECS;
@@ -2246,7 +2519,50 @@ fn cmd_install_slash() -> Result<i32, String> {
         settings.display(),
         ss_cmd
     );
+    // 兜底驱动定时器：每 2 分钟跑一次 watchdog --auto（会话死了/卡住/上下文满自动拉回来）
+    install_watchdog_timer(&bin)?;
     Ok(0)
+}
+
+/// 安装/更新用户级 systemd timer：vibe-anchor-goal-watchdog.timer（每 2 分钟一次 --auto）。
+fn install_watchdog_timer(bin: &str) -> Result<(), String> {
+    let unit_dir = PathBuf::from(home_dir()).join(".config/systemd/user");
+    std::fs::create_dir_all(&unit_dir)
+        .map_err(|e| format!("创建 {} 失败：{e}", unit_dir.display()))?;
+    let svc = format!(
+        "[Unit]\nDescription=vibe-anchor goal watchdog (auto recover pursuing goals)\nAfter=default.target\n\n[Service]\nType=oneshot\nExecStart={} goal watchdog --once --auto\nEnvironment=PATH={}/.local/bin:{}/bin:{}/.cargo/bin:/usr/local/bin:/usr/bin:/bin\n",
+        crate::util::sh_quote(bin),
+        home_dir(),
+        home_dir(),
+        home_dir()
+    );
+    let timer = "[Unit]\nDescription=vibe-anchor goal watchdog timer (every 2 minutes)\n\n[Timer]\nOnBootSec=60s\nOnUnitActiveSec=120s\nAccuracySec=10s\nUnit=vibe-anchor-goal-watchdog.service\n\n[Install]\nWantedBy=timers.target\n";
+    std::fs::write(unit_dir.join("vibe-anchor-goal-watchdog.service"), svc)
+        .map_err(|e| format!("写 watchdog service 失败：{e}"))?;
+    std::fs::write(unit_dir.join("vibe-anchor-goal-watchdog.timer"), timer)
+        .map_err(|e| format!("写 watchdog timer 失败：{e}"))?;
+    let _ = std::process::Command::new("systemctl")
+        .args(["--user", "daemon-reload"])
+        .status();
+    match std::process::Command::new("systemctl")
+        .args([
+            "--user",
+            "enable",
+            "--now",
+            "vibe-anchor-goal-watchdog.timer",
+        ])
+        .status()
+    {
+        Ok(s) if s.success() => println!(
+            "watchdog timer 已启用：vibe-anchor-goal-watchdog.timer（每 2 分钟 --auto；日志 ~/.local/state/vibe-anchor/goal-watchdog.log）"
+        ),
+        Ok(s) => println!(
+            "启用 watchdog timer 失败（退出码 {:?}），可手动：systemctl --user enable --now vibe-anchor-goal-watchdog.timer",
+            s.code()
+        ),
+        Err(e) => println!("systemctl 不可用（{e}），跳过启用 watchdog timer"),
+    }
+    Ok(())
 }
 
 fn cmd_uninstall_slash() -> Result<i32, String> {
@@ -2286,7 +2602,8 @@ fn help_text() -> &'static str {
   /vibe-goal abandon [原因]     放弃（unmet）
   /vibe-goal clear              清除当前目录的 goal 状态
   /vibe-goal rotate             上下文将满：换新会话继续同一个 goal（先落证据/achieve）
-  /vibe-goal watchdog [--loop]  兜底驱动：会话死了/卡住/空闲太久就拉回来继续跑
+  /vibe-goal watchdog [--loop] [--auto]  兜底驱动：会话死了/卡住/空闲太久/上下文满自动拉回来继续跑
+  /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/report.md）
   /vibe-goal help               本说明
 
 命令行（等价，可直接在终端用）：
@@ -2308,7 +2625,10 @@ fn help_text() -> &'static str {
   连续 block 超过 30 轮且 45 分钟无进展会自动暂停（交给人），不会无限烧 token。
 人类接管：`vc attach` 会把该目录 pursuing 的 goal 暂停（history human-attached），最后一个客户端脱离后自动恢复 pursuing。
 上下文自愈：continuation prompt 带 transcript 体量与 rotate 阈值（40 MiB）；超阈值先落证据/achieve 再 `goal rotate`。
-兜底驱动：`goal watchdog [--loop]` 定期扫 pursuing goal 的会话：dead→提示 ensure、idle 超阈值→投递续跑、waiting→needs-human。
+兜底驱动：`goal watchdog [--loop] [--auto]` 定期扫 pursuing goal 的会话：dead/missing→（--auto 自动重建）、
+  idle 超阈值→投递续跑、transcript 超阈值→（--auto 自动 rotate）、waiting→needs-human；goal install 会装每 2 分钟的 watchdog timer。
+停滞感知：continuation prompt 显示距上次进展轮数，≥5 轮加【停滞警告】、≥15 轮加【严重停滞】；剩余 turns≤3 提示收尾。
+交付报告：goal 达成自动写 .vibe-anchor/goal/report.md；`goal report [--print]` 随时生成/打印。
 "#
 }
 
@@ -2378,6 +2698,16 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
         }
         "install" => cmd_install_slash(),
         "uninstall" => cmd_uninstall_slash(),
+        "report" => {
+            let st = load_state(dir).ok_or("当前目录没有 goal")?;
+            let p = write_report(dir, &st, now_secs())?;
+            if rest.iter().any(|a| a == "--print") {
+                print!("{}", render_report(&st, now_secs()));
+            } else {
+                println!("交付报告已生成：{}", p.display());
+            }
+            Ok(0)
+        }
         "json" => {
             let st = load_state(dir).ok_or("当前目录没有 goal")?;
             println!("{}", serde_json::to_string_pretty(&st).unwrap());
@@ -2440,6 +2770,7 @@ mod tests {
             consecutive_blocks: 0,
             last_progress_at: 0,
             paused_by: String::new(),
+            turns_since_progress: 0,
         }
     }
 
@@ -2527,6 +2858,7 @@ mod tests {
             consecutive_blocks: 0,
             last_progress_at: 0,
             paused_by: String::new(),
+            turns_since_progress: 0,
         };
         assert_eq!(budget_exhausted(&st, 1000), None);
         st.budget.turns_used = 2;
@@ -2549,6 +2881,57 @@ mod tests {
         assert_eq!(v[1].1, "manual");
         let v2 = parse_evidence_tags(r#"<evidence criterion="1" file="x.rs" line="3"/>"#);
         assert_eq!(v2[0].1, "x.rs:3");
+    }
+
+    #[test]
+    fn report_contains_goal_tasks_evidence() {
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.mission = "把 X 做完".into();
+        st.tasks[0].title = "实现 X".into();
+        st.tasks[0].validate = "cargo test".into();
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/x.rs:10 实现，cargo test 通过".into(),
+        });
+        st.tasks[0].status = "achieved".into();
+        st.lifecycle = L_ACHIEVED.into();
+        let r = render_report(&st, 100);
+        assert!(r.contains("# vibe-goal 交付报告"));
+        assert!(r.contains("把 X 做完"));
+        assert!(r.contains("实现 X"));
+        assert!(r.contains("cargo test"));
+        assert!(r.contains("src/x.rs:10 实现，cargo test 通过"));
+        assert!(r.contains("[x] #1"));
+        assert!(r.contains("[ ] #2"));
+        assert!(r.contains("1/1 完成"));
+    }
+
+    #[test]
+    fn stall_warning_escalates() {
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.turns_since_progress = 0;
+        let p0 = continuation_prompt(&st, 0);
+        assert!(p0.contains("距上次进展 0 轮"));
+        assert!(!p0.contains("停滞警告"));
+        st.turns_since_progress = STALL_WARN_TURNS;
+        let p1 = continuation_prompt(&st, 0);
+        assert!(p1.contains("【停滞警告】"), ">=5 轮应出现警告");
+        assert!(!p1.contains("【严重停滞】"));
+        st.turns_since_progress = STALL_STRONG_TURNS;
+        let p2 = continuation_prompt(&st, 0);
+        assert!(p2.contains("【严重停滞】"), ">=15 轮应出现强提示");
+        // 预算将尽提示
+        st.budget.turns_max = 10;
+        st.budget.turns_used = 8;
+        let p3 = continuation_prompt(&st, 0);
+        assert!(p3.contains("【预算将尽】"));
+        // mark_progress 清零
+        st.turns_since_progress = 7;
+        st.consecutive_blocks = 9;
+        mark_progress(&mut st);
+        assert_eq!(st.turns_since_progress, 0);
+        assert_eq!(st.consecutive_blocks, 0);
     }
 
     #[test]
