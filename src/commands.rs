@@ -117,6 +117,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Recover) => with_ctx(json, |ctx| cmd_recover(ctx)),
         Some(Command::Reconcile(a)) => with_ctx(json, |ctx| cmd_reconcile(ctx, a)),
         Some(Command::Keep(a)) => with_ctx(json, |ctx| cmd_keep(ctx, a)),
+        Some(Command::Prune(a)) => with_ctx(json, |ctx| cmd_prune(ctx, a)),
         Some(Command::Goal(a)) => cmd_goal(a),
         Some(Command::Doctor(a)) => with_ctx(json, |ctx| cmd_doctor(ctx, a)),
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
@@ -626,7 +627,16 @@ fn cmd_global(ctx: &mut Ctx, args: GlobalArgs) -> Result<i32, String> {
 fn next_session_name(ctx: &Ctx, dir: &str) -> String {
     let slug = util::short_slug_for_dir(dir);
     let base = format!("{}{}", tmux::SESSION_PREFIX, slug);
-    let mut n = 1usize;
+    // 用「已存在的最大序号 + 1」，不复用被删除的序号（避免旧脚本/日志/补全缓存指向新会话）
+    let mut max_n = 0usize;
+    for p in ctx.tmux.list_panes() {
+        if let Some(rest) = p.session.strip_prefix(&format!("{base}-")) {
+            if let Ok(n) = rest.parse::<usize>() {
+                max_n = max_n.max(n);
+            }
+        }
+    }
+    let mut n = max_n + 1;
     loop {
         let cand = format!("{base}-{n}");
         if !ctx.tmux.has_session(&cand) {
@@ -658,6 +668,43 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
         }
         if !dead.is_empty() {
             let _ = ctx.save_registry();
+        }
+    }
+
+    // 数量上限检查（[limits]）：先尝试自动清理可清理的 idle/dead，再判断是否仍超限
+    {
+        let lim = ctx.cfg.limits.clone();
+        let alive_all: Vec<PaneInfo> = ctx
+            .tmux
+            .list_panes()
+            .into_iter()
+            .filter(|p| p.is_managed() && !p.pane_dead)
+            .collect();
+        let alive_dir = alive_all.iter().filter(|p| dir_of(p) == dir).count();
+        let over_dir = lim.max_per_dir > 0 && alive_dir >= lim.max_per_dir;
+        let over_all = lim.max_sessions > 0 && alive_all.len() >= lim.max_sessions;
+        if over_dir || over_all {
+            let _ = run_prune(ctx, false);
+            let alive_all2: Vec<PaneInfo> = ctx
+                .tmux
+                .list_panes()
+                .into_iter()
+                .filter(|p| p.is_managed() && !p.pane_dead)
+                .collect();
+            let alive_dir2 = alive_all2.iter().filter(|p| dir_of(p) == dir).count();
+            if lim.max_per_dir > 0 && alive_dir2 >= lim.max_per_dir {
+                return Err(format!(
+                    "目录 {} 已有 {} 个活会话，达到上限 max_per_dir={}；先 `vibe-anchor kill <会话名>` 或调大 ~/.config/vibe-anchor/config.toml 的 [limits] max_per_dir",
+                    dir, alive_dir2, lim.max_per_dir
+                ));
+            }
+            if lim.max_sessions > 0 && alive_all2.len() >= lim.max_sessions {
+                return Err(format!(
+                    "全局已有 {} 个活会话，达到上限 max_sessions={}；先 `vibe-anchor prune` / `kill` 或调大 [limits] max_sessions",
+                    alive_all2.len(),
+                    lim.max_sessions
+                ));
+            }
         }
     }
 
@@ -975,11 +1022,20 @@ fn cmd_prompt(ctx: &mut Ctx, args: PromptArgs) -> Result<i32, String> {
         return Err(format!("目录不存在：{}", dir_path.display()));
     }
     let dir = dir_path.to_string_lossy().to_string();
-    let target: Option<String> = ctx
+    let mine: Vec<PaneInfo> = ctx
         .managed_panes()
         .into_iter()
-        .find(|p| dir_of(p) == dir && !p.pane_dead)
-        .map(|p| p.session);
+        .filter(|p| dir_of(p) == dir && !p.pane_dead)
+        .collect();
+    if mine.len() > 1 {
+        let names: Vec<String> = mine.iter().map(|p| p.session.clone()).collect();
+        return Err(format!(
+            "当前目录有 {} 个会话：{}；请用 `vibe-anchor send <会话名> <文本>` 指定目标（支持 tab 补全）",
+            mine.len(),
+            names.join(", ")
+        ));
+    }
+    let target: Option<String> = mine.first().map(|p| p.session.clone());
     let name = match target {
         Some(n) => n,
         None => {
@@ -1562,6 +1618,7 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
         return Ok(1);
     }
     let _ = ctx.tmux.kill_session(&name);
+    let _ = std::fs::remove_file(launch::run_script_path(&name));
     ctx.registry.remove(&name);
     ctx.save_registry()?;
     if ctx.json {
@@ -1690,6 +1747,274 @@ fn cmd_keep(ctx: &mut Ctx, args: KeepArgs) -> Result<i32, String> {
 }
 
 // ---------------------------------------------------------------------------
+// prune（会话数量与内存管控）
+// ---------------------------------------------------------------------------
+
+/// 托管会话的 RSS 总和（MB）：遍历 va tmux server 里每个 pane 的进程树。
+fn managed_memory_mb(ctx: &Ctx) -> u64 {
+    let mut total_kb = 0u64;
+    for p in ctx.managed_panes() {
+        if p.pane_dead || p.pane_pid == 0 {
+            continue;
+        }
+        total_kb += proc_tree_rss_kb(p.pane_pid);
+    }
+    total_kb / 1024
+}
+
+fn proc_rss_kb(pid: u32) -> u64 {
+    let statm = match std::fs::read_to_string(format!("/proc/{pid}/statm")) {
+        Ok(s) => s,
+        Err(_) => return 0,
+    };
+    let pages: u64 = statm
+        .split_whitespace()
+        .nth(1)
+        .and_then(|x| x.parse().ok())
+        .unwrap_or(0);
+    pages * 4 // 4KB 页
+}
+
+fn proc_children(pid: u32) -> Vec<u32> {
+    let mut out = Vec::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(p) = name.parse::<u32>() else { continue };
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{p}/stat")) {
+                if let Some(rest) = stat.rsplit_once(") ") {
+                    let ppid: u32 = rest
+                        .1
+                        .split_whitespace()
+                        .next()
+                        .and_then(|x| x.parse().ok())
+                        .unwrap_or(0);
+                    if ppid == pid {
+                        out.push(p);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn proc_tree_rss_kb(pid: u32) -> u64 {
+    let mut total = proc_rss_kb(pid);
+    for c in proc_children(pid) {
+        total += proc_tree_rss_kb(c);
+    }
+    total
+}
+
+/// 执行清理：返回 (被清理的会话名, 原因) 列表。dry_run 时只报告不执行。
+fn run_prune(ctx: &mut Ctx, dry_run: bool) -> Vec<(String, String)> {
+    let lim = ctx.cfg.limits.clone();
+    let now = now_secs();
+    let panes = ctx.managed_panes();
+    let mut victims: Vec<(String, String)> = Vec::new();
+    let mut killed: std::collections::HashSet<String> = std::collections::HashSet::new();
+
+    // 1) 已退出（dead）超过 dead_ttl_secs
+    if lim.dead_ttl_secs > 0 {
+        for p in &panes {
+            if p.pane_dead && now - p.activity.max(p.created) >= lim.dead_ttl_secs {
+                victims.push((
+                    p.session.clone(),
+                    format!("dead 超过 {}s", lim.dead_ttl_secs),
+                ));
+                killed.insert(p.session.clone());
+            }
+        }
+    }
+    // 2) idle 且 detached 超过 idle_ttl_secs（不碰 working / waiting / attached / hold 人工接管）
+    if lim.idle_ttl_secs > 0 {
+        for p in &panes {
+            if killed.contains(&p.session) || p.pane_dead || p.attached_count > 0 {
+                continue;
+            }
+            if p.va_mode == "hold" {
+                continue;
+            }
+            let screen = ctx.tmux.capture(&p.session).unwrap_or_default();
+            let st = status::classify(p, &screen);
+            if matches!(st.state, State::Idle)
+                && now - p.activity.max(p.va_hook_at) >= lim.idle_ttl_secs
+            {
+                victims.push((
+                    p.session.clone(),
+                    format!("idle 超过 {}s", lim.idle_ttl_secs),
+                ));
+                killed.insert(p.session.clone());
+            }
+        }
+    }
+    // 3) 内存超限：按最老（activity 最小）的 idle/detached 会话清理，直到低于上限
+    if lim.max_memory_mb > 0 {
+        let mut mem = managed_memory_mb(ctx);
+        if mem > lim.max_memory_mb {
+            let mut cands: Vec<&PaneInfo> = panes
+                .iter()
+                .filter(|p| {
+                    !killed.contains(&p.session)
+                        && !p.pane_dead
+                        && p.attached_count == 0
+                        && p.va_mode != "hold"
+                })
+                .collect();
+            cands.sort_by_key(|p| p.activity);
+            for p in cands {
+                if mem <= lim.max_memory_mb {
+                    break;
+                }
+                let screen = ctx.tmux.capture(&p.session).unwrap_or_default();
+                let st = status::classify(p, &screen);
+                if matches!(st.state, State::Idle) {
+                    let rss = proc_tree_rss_kb(p.pane_pid) / 1024;
+                    victims.push((
+                        p.session.clone(),
+                        format!(
+                            "内存 {}MB > 上限 {}MB（该会话约 {}MB）",
+                            mem, lim.max_memory_mb, rss
+                        ),
+                    ));
+                    killed.insert(p.session.clone());
+                    mem = mem.saturating_sub(rss);
+                }
+            }
+        }
+    }
+    // 4) 单目录超过 max_per_dir：清理该目录最老的 idle/detached 会话
+    if lim.max_per_dir > 0 {
+        let mut by_dir: std::collections::BTreeMap<String, Vec<&PaneInfo>> = Default::default();
+        for p in &panes {
+            if p.pane_dead || killed.contains(&p.session) {
+                continue;
+            }
+            by_dir.entry(dir_of(p)).or_default().push(p);
+        }
+        for (dir, mut list) in by_dir {
+            if list.len() <= lim.max_per_dir {
+                continue;
+            }
+            list.sort_by_key(|p| p.activity);
+            let mut excess = list.len() - lim.max_per_dir;
+            for p in list {
+                if excess == 0 {
+                    break;
+                }
+                if p.attached_count > 0 || p.va_mode == "hold" {
+                    continue;
+                }
+                let screen = ctx.tmux.capture(&p.session).unwrap_or_default();
+                let st = status::classify(p, &screen);
+                if matches!(st.state, State::Idle) {
+                    victims.push((
+                        p.session.clone(),
+                        format!("目录 {} 超过 {} 个会话", dir, lim.max_per_dir),
+                    ));
+                    killed.insert(p.session.clone());
+                    excess -= 1;
+                }
+            }
+        }
+    }
+    // 5) 全局超过 max_sessions：清理最老的 idle/detached 会话
+    if lim.max_sessions > 0 {
+        let alive: Vec<&PaneInfo> = panes
+            .iter()
+            .filter(|p| !p.pane_dead && !killed.contains(&p.session))
+            .collect();
+        if alive.len() > lim.max_sessions {
+            let mut cands = alive.clone();
+            cands.sort_by_key(|p| p.activity);
+            let mut excess = alive.len() - lim.max_sessions;
+            for p in cands {
+                if excess == 0 {
+                    break;
+                }
+                if p.attached_count > 0 || p.va_mode == "hold" {
+                    continue;
+                }
+                let screen = ctx.tmux.capture(&p.session).unwrap_or_default();
+                let st = status::classify(p, &screen);
+                if matches!(st.state, State::Idle) {
+                    victims.push((
+                        p.session.clone(),
+                        format!("全局超过 {} 个会话", lim.max_sessions),
+                    ));
+                    killed.insert(p.session.clone());
+                    excess -= 1;
+                }
+            }
+        }
+    }
+
+    if !dry_run {
+        for (name, _) in &victims {
+            let _ = ctx.tmux.kill_session(name);
+            let _ = std::fs::remove_file(launch::run_script_path(name));
+            ctx.registry.remove(name);
+        }
+        if !victims.is_empty() {
+            let _ = ctx.save_registry();
+        }
+    }
+    victims
+}
+
+fn cmd_prune(ctx: &mut Ctx, args: PruneArgs) -> Result<i32, String> {
+    let victims = run_prune(ctx, args.dry_run);
+    let mem = managed_memory_mb(ctx);
+    let alive = ctx.managed_panes().iter().filter(|p| !p.pane_dead).count();
+    if ctx.json {
+        let v: Vec<_> = victims
+            .iter()
+            .map(|(s, r)| json!({"session": s, "reason": r}))
+            .collect();
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&json!({
+                "dry_run": args.dry_run,
+                "alive": alive,
+                "memory_mb": mem,
+                "limits": ctx.cfg.limits,
+                "victims": v,
+            }))
+            .unwrap()
+        );
+        return Ok(0);
+    }
+    println!(
+        "托管会话：{} 个存活，内存约 {} MB；limits: max_per_dir={} max_sessions={} dead_ttl={}s idle_ttl={}s max_memory={}MB",
+        alive,
+        mem,
+        ctx.cfg.limits.max_per_dir,
+        ctx.cfg.limits.max_sessions,
+        ctx.cfg.limits.dead_ttl_secs,
+        ctx.cfg.limits.idle_ttl_secs,
+        ctx.cfg.limits.max_memory_mb
+    );
+    if victims.is_empty() {
+        println!("无需清理。");
+    } else {
+        for (s, r) in &victims {
+            println!(
+                "{} {}（{}）",
+                if args.dry_run {
+                    "[dry-run]"
+                } else {
+                    "已清理"
+                },
+                s,
+                r
+            );
+        }
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
 // ensure（systemd timer / 手动修复）
 // ---------------------------------------------------------------------------
 
@@ -1698,6 +2023,16 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
     ctx.reload_registry();
     let mut report = Vec::new();
     let mut started = 0;
+    // 先按 [limits] 清理（dead TTL / idle TTL / 内存 / 数量上限），再拉起缺失会话
+    for (s, r) in run_prune(ctx, args.dry_run) {
+        report.push(format!(
+            "{}prune {}（{}）",
+            if args.dry_run { "[dry-run] " } else { "" },
+            s,
+            r
+        ));
+    }
+    ctx.reload_registry();
     let reg_snapshot = ctx.registry.sessions.clone();
     for rec in &reg_snapshot {
         if ctx.tmux.has_session(&rec.session) {

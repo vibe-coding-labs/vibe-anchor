@@ -78,6 +78,8 @@ pub enum Command {
     Reconcile(ReconcileArgs),
     /// 保活：检测会话是否停摆（/goal paused、长时间无输出）并重新发提示继续跑
     Keep(KeepArgs),
+    /// 清理：按 [limits] 配置清理已退出/空闲过久/超内存的会话（ensure 也会自动执行）
+    Prune(PruneArgs),
     /// 内置 goal 模式：plan/approve/start/status/evidence/achieve/block/pause/resume/extend/abandon/clear/hook/install
     Goal(GoalArgs),
     /// 环境体检：tmux、claude、快捷启动器、systemd linger、Pillow 等
@@ -366,6 +368,13 @@ pub struct GoalArgs {
     /// 子命令与参数（原样透传给 goal 引擎，如 plan "目标" / start --turns 100 --tokens 5m --minutes 240）
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct PruneArgs {
+    /// 只报告将清理的会话，不实际执行
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug, Clone)]

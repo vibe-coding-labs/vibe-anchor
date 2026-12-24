@@ -12,6 +12,13 @@
 //! rows = 50
 //! window = "default"         # 仅 default socket 时用于认领已有 session 的 window；"" = 关闭
 //!
+//! [limits]
+//! max_per_dir = 5            # 单目录最多活会话数（0=不限）
+//! max_sessions = 40          # 全局最多活会话数（0=不限）
+//! dead_ttl_secs = 3600       # 已退出会话保留秒数（0=不按时间清理）
+//! idle_ttl_secs = 0          # 空闲且 detached 会话保留秒数（0=不清理）
+//! memory_mb = 0              # 托管 claude 进程 RSS 总和上限 MB（0=不限）
+//!
 //! [launchers]
 //! # 名字 = PATH 上的命令，或绝对路径
 //! cc-opencode = "cc-opencode"
@@ -31,6 +38,35 @@ pub struct Config {
     pub launchers: BTreeMap<String, String>,
     /// 写进启动脚本的环境变量（[env] 表）
     pub env: HashMap<String, String>,
+    /// 会话数量与内存管控（[limits] 表）
+    pub limits: Limits,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    /// 单个目录最多保留的活会话数（0 = 不限）；超过时 start 拒绝
+    pub max_per_dir: usize,
+    /// 全局最多保留的活会话数（0 = 不限）；超过时 start 拒绝
+    pub max_sessions: usize,
+    /// 已退出（dead）会话保留多少秒后自动清理（0 = 不按时间清理）
+    pub dead_ttl_secs: i64,
+    /// 空闲（idle 且 detached）会话保留多少秒后自动清理（0 = 不清理）
+    pub idle_ttl_secs: i64,
+    /// 所有托管 claude 进程 RSS 总和上限 MB（0 = 不限）；超过时 prune 清理最老的 idle 会话
+    pub max_memory_mb: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            max_per_dir: 5,
+            max_sessions: 40,
+            dead_ttl_secs: 3600,
+            idle_ttl_secs: 0,
+            max_memory_mb: 0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -69,6 +105,7 @@ impl Default for Config {
             },
             launchers: BTreeMap::new(),
             env: HashMap::new(),
+            limits: Limits::default(),
         }
     }
 }

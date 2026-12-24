@@ -213,6 +213,25 @@ Claude Code 的 Bash 工具是非交互子 shell，且继承了父会话的 `TMU
   之后所有 `cc-agent-*` 启动的会话自动压缩窗口为 200k（`/autocompact` 显示 `200k tokens (from settings)`）。
 - 临时调整：会话里 `/autocompact 300k`；或 `vibe-claude start --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000`；或 `client-detached` 之外的 `--autocompact 200000` 参数。
 
+## 会话数量与内存管控（[limits] + prune）
+
+长期运行会话会越积越多（每个 Claude 进程约 150~250MB RSS）。`~/.config/vibe-anchor/config.toml` 新增 `[limits]`：
+
+```toml
+[limits]
+max_per_dir = 5          # 单目录最多活会话数（0=不限）；start/new 超限会先自动 prune 再拒绝
+max_sessions = 40        # 全局最多活会话数（0=不限）
+dead_ttl_secs = 3600     # 已退出(dead)会话保留秒数，超时自动清理（0=不按时间清理）
+idle_ttl_secs = 0        # idle 且 detached 的会话保留秒数（0=不清理；默认关，避免误杀）
+max_memory_mb = 0        # 托管 claude 进程树 RSS 总和上限 MB（0=不限）；超限时清理最老的 idle 会话
+```
+
+- `vibe-anchor prune [--dry-run]`：按上述规则清理并打印报告（存活数、内存、limits、被清理会话及原因）。
+- `vibe-anchor ensure`（systemd timer 每分钟）开头自动执行 prune，再拉起缺失会话。
+- **保护规则**：`attached`（有人连着）、`mode=hold`（人工接管）、`working`/`waiting` 的会话不会被自动清理；只清 `dead` 超时、`idle+detached` 超时、超内存/超数量时最老的 `idle+detached`。
+- 清理同时删除 `~/.local/state/vibe-anchor/run/<session>.sh` 与 registry 记录。
+- 同目录多会话：`vc new` 每次新建 `va-<短slug>-<n>`（n = 已有最大序号+1，不复用）；`vc attach`/`vc prompt` 在多会话时提示列出会话名，不再静默选第一个。
+
 ## 非目标 / 已知边界
 
 - **不替 Claude 做自动决策**（不自动填权限弹窗）；`hold/auto` 是给外部自动化（vibe-focus、脚本、hook）看的模式标记。
