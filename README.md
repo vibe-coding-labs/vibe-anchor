@@ -44,6 +44,32 @@ vibe-anchor attach va-foo-1a2b3c4d
 vibe-anchor attach ~/github/foo
 ```
 
+### 更短的写法（日常）
+
+```bash
+cd ~/github/foo
+vibe-claude            # 当前目录只绑定了 1 个会话 → 直接接管；否则进 TUI
+vibe-claude a / ls     # 子命令简写：a=attach ls=list n=new r=release d=detach p=prompt c=capture
+vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话（list/ensure 每次也会自动静默对账）
+```
+
+### 多个 SSH / mosh 同时 attach 同一会话？
+
+**可以共享，不需要额外操作。** 同一个 tmux 会话可以被任意多个客户端 attach（`tmux` 原生能力）：
+
+- 所有客户端看到的是**同一个屏幕**；任何一方打字，其他方都能看到结果（包括你输入的内容）。
+- 每个客户端的尺寸取 min（不同终端大小会取较小者，尽量保持一致）。
+- 离开只分离你自己（`Ctrl-b d` 或 `vibe-claude d`），不影响其它客户端；`list` 的 ATTACHED 列会显示 `yes(2)` 表示 2 个客户端。
+- 模式语义：第一个客户端进入时 `auto→hold` 并记下 `prev=auto`；只要还有客户端连着就保持 `hold`；最后一个客户端离开时才恢复 `auto`（`client-detached` hook 兜底，SSH 断线/强杀同样生效）。
+- 想强制踢掉所有客户端：`vibe-claude detach <目标>`；想交还自动：`vibe-claude release <目标>`。
+
+### 目录改名 / 移动了怎么办？
+
+- **活着时改名/移动**：进程的 cwd 会跟随 inode 变化。`vibe-claude list` / `ensure` / `reconcile` 会自动发现「`@va_dir` 旧路径已不存在、进程 cwd 已是新路径」，把 `@va_dir` 和 registry 里的目录更新为新路径（会话名 `va-<旧目录名>-<hash>` 保持不变，因为 key 是旧的 hash）。
+- **改名后进程挂了**：`ensure` 用更新后的目录重新生成启动脚本并在新目录重建会话（旧脚本里的 `cd 旧路径` 不会再用到）。
+- **死会话**：tmux 会话里 pane 已退出（`dead`，带退出码）会一直保留，`list` 可见、`ensure` 自动 respawn；`reconcile` 会列出「目录不存在」的死会话与「registry 无记录」的孤儿会话（tmux 的 `@va_*` 元数据可自愈回 registry）。
+- 清理：`vibe-claude reconcile --prune-dead`。
+
 ### 怎么退出 attach？（安全退出）
 
 tmux 的标准分离键，**不要按 Ctrl-C / Ctrl-D**（那会杀 Claude 或退到 tmux 外）：
@@ -117,6 +143,16 @@ Claude Code 的 Bash 工具是非交互子 shell，且继承了父会话的 `TMU
 4. tmux server 挂全局 `client-detached` hook：任何客户端脱离时，若 `@va_mode=hold` 且已无客户端连着，自动恢复 `@va_prev_mode`。
 5. `va autostart <target>` 额外装一个 `vibe-anchor-attach-<session>.service`：机器重启后由 systemd 以 detached 客户端把会话重新挂回。
 6. `va start` / `va new` 默认在**该目录已有历史对话**时自动带 `--continue`（检查 `~/.claude/projects/<slug>/*.jsonl`，没有就不带，避免 `No conversation found to continue` 直接退出）；`--fresh` 强制不续跑。
+
+## 上下文压缩（auto-compact）
+
+- Claude Code 对未识别的第三方模型（如 `example-model`）默认按 1M 窗口假设；`cc-opencode*` 启动器会设 `CLAUDE_CODE_AUTO_COMPACT_WINDOW=100000/200000`，但 `cc-agent*` 之前没设，长 loop 会一直涨到上游 1048568 tokens 上限后报 `Input is too long` 而卡住（gateway 日志里 3289 次这类错误，集中在 agent-004 / 008）。
+- 已修：在 `~/.claude/settings.json` 加
+  ```json
+  "modelSettings": { "example-model": { "autoCompactWindow": 200000 } }
+  ```
+  之后所有 `cc-agent-*` 启动的会话自动压缩窗口为 200k（`/autocompact` 显示 `200k tokens (from settings)`）。
+- 临时调整：会话里 `/autocompact 300k`；或 `vibe-claude start --env CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000`；或 `client-detached` 之外的 `--autocompact 200000` 参数。
 
 ## 非目标 / 已知边界
 

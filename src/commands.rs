@@ -61,7 +61,9 @@ pub fn dispatch(cli: Cli) -> i32 {
     let cmd = cli.command.clone();
     match cmd {
         None => {
-            // 默认进入交互 TUI
+            // 默认行为：
+            //   - 当前目录只绑定 1 个会话 → 直接接管它（`vibe-claude` 即可，不用写 attach xxx）
+            //   - 否则 → 交互 TUI（非 tty 退化为 list）
             let mut ctx = match Ctx::load() {
                 Ok(c) => c,
                 Err(e) => {
@@ -70,6 +72,28 @@ pub fn dispatch(cli: Cli) -> i32 {
                 }
             };
             ctx.json = json;
+            if !tui && !json {
+                if let Ok(dir) = util::normalize_abs(".") {
+                    let d = dir.to_string_lossy().to_string();
+                    let mine: Vec<PaneInfo> = ctx
+                        .managed_panes()
+                        .into_iter()
+                        .filter(|p| dir_of(p) == d && !p.pane_dead)
+                        .collect();
+                    if mine.len() == 1 {
+                        let name = mine[0].session.clone();
+                        return with_ctx(json, |c| {
+                            let cur = c.tmux.get_opt(&name, tmux::OPT_MODE);
+                            let prev = if cur.is_empty() {
+                                "auto".to_string()
+                            } else {
+                                cur
+                            };
+                            attach_session(c, &name, true, false, Some(prev))
+                        });
+                    }
+                }
+            }
             cmd_tui(&mut ctx, tui)
         }
         Some(Command::List(a)) => with_ctx(json, |ctx| cmd_list(ctx, a)),
@@ -90,6 +114,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Install(a)) => with_ctx(json, |ctx| cmd_install(ctx, a)),
         Some(Command::Autostart(a)) => with_ctx(json, |ctx| cmd_autostart(ctx, a)),
         Some(Command::Recover) => with_ctx(json, |ctx| cmd_recover(ctx)),
+        Some(Command::Reconcile(a)) => with_ctx(json, |ctx| cmd_reconcile(ctx, a)),
         Some(Command::Doctor(a)) => with_ctx(json, |ctx| cmd_doctor(ctx, a)),
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
         Some(Command::View(a)) => with_ctx(json, |ctx| cmd_view(ctx, a)),
@@ -192,15 +217,79 @@ fn resolve_target(ctx: &Ctx, target: &str) -> Result<Resolved, String> {
 }
 
 pub(crate) fn dir_of(p: &PaneInfo) -> String {
+    // 目录被重命名/移动时，进程的 cwd 会跟随 inode 改变，但 @va_dir（旧路径）不变。
+    // 只有当旧 @va_dir 已经不存在、而进程实际 cwd 变了时，才以实际 cwd 为准；
+    // 否则仍以 @va_dir 为准（进程在子目录里 cd 也不该改 key）。
     if !p.va_dir.is_empty() {
-        p.va_dir.clone()
-    } else {
-        p.current_path.clone()
+        if !p.current_path.is_empty()
+            && p.current_path != p.va_dir
+            && !std::path::Path::new(&p.va_dir).is_dir()
+        {
+            return p.current_path.clone();
+        }
+        return p.va_dir.clone();
     }
+    p.current_path.clone()
 }
 
 fn is_auto(p: &PaneInfo) -> bool {
     p.va_mode.is_empty() || p.va_mode == "auto"
+}
+
+/// 顺手对账（静默）：目录被改名后认领会话，更新 @va_dir / registry。开销很小（只做一次 list-panes）。
+fn auto_reconcile(ctx: &Ctx) {
+    let panes = ctx.tmux.list_panes();
+    let mut reg = Registry::load();
+    let mut changed = false;
+    for p in panes.iter().filter(|p| p.is_managed()) {
+        // 1) 目录改名认领
+        let real = if !p.current_path.is_empty() {
+            &p.current_path
+        } else {
+            &p.va_dir
+        };
+        if !p.va_dir.is_empty()
+            && !real.is_empty()
+            && p.va_dir != *real
+            && !std::path::Path::new(&p.va_dir).is_dir()
+        {
+            let _ = ctx.tmux.set_opt(&p.session, tmux::OPT_DIR, real);
+            if let Some(rec) = reg.get_mut(&p.session) {
+                rec.dir = real.clone();
+                changed = true;
+            }
+        }
+        // 2) registry 丢记录时从 tmux @va_* 元数据自愈（并发写/手工 rm 后仍能 ensure 回来）
+        if reg.get(&p.session).is_none() && !p.va_dir.is_empty() {
+            reg.upsert(SessionRec {
+                session: p.session.clone(),
+                dir: p.va_dir.clone(),
+                launcher: p.va_launcher.clone(),
+                command: if p.va_launcher_cmd.is_empty() {
+                    p.va_launcher.clone()
+                } else {
+                    p.va_launcher_cmd.clone()
+                },
+                args: vec![],
+                mode: if p.va_mode.is_empty() {
+                    "auto".into()
+                } else {
+                    p.va_mode.clone()
+                },
+                created_at: if p.va_created > 0 {
+                    p.va_created
+                } else {
+                    p.created
+                },
+                last_activity: String::new(),
+                last_attached_at: 0,
+            });
+            changed = true;
+        }
+    }
+    if changed {
+        let _ = reg.save();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -218,7 +307,9 @@ fn print_list_human(rows: &[ListRow]) {
             r.detail.clone(),
             r.launcher.clone(),
             r.mode.clone(),
-            if r.attached {
+            if r.attached_count > 1 {
+                format!("yes({})", r.attached_count)
+            } else if r.attached {
                 "yes".into()
             } else {
                 "no".into()
@@ -247,7 +338,9 @@ fn print_list_human(rows: &[ListRow]) {
             r.detail.clone(),
             r.launcher.clone(),
             r.mode.clone(),
-            if r.attached {
+            if r.attached_count > 1 {
+                format!("yes({})", r.attached_count)
+            } else if r.attached {
                 "yes".into()
             } else {
                 "no".into()
@@ -269,6 +362,7 @@ pub(crate) struct ListRow {
     pub(crate) launcher: String,
     pub(crate) mode: String,
     pub(crate) attached: bool,
+    pub(crate) attached_count: u32,
     pub(crate) age: String,
     pub(crate) session: String,
     pub(crate) dir: String,
@@ -299,6 +393,7 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
             launcher,
             mode: st.mode,
             attached: p.attached,
+            attached_count: p.attached_count,
             age,
             session: p.session.clone(),
             dir,
@@ -313,6 +408,7 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
 }
 
 fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
+    auto_reconcile(ctx);
     let all_panes = ctx.tmux.list_panes();
     let (panes, scoped_dir): (Vec<PaneInfo>, Option<String>) = if args.all_tmux {
         (all_panes, None)
@@ -344,6 +440,7 @@ fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
                     "launcher": r.launcher,
                     "mode": r.mode,
                     "attached": r.attached,
+                    "attached_count": r.attached_count,
                     "age": r.age,
                     "status_line": r.status_line,
                     "pane_dead": r.pane_dead,
@@ -371,13 +468,14 @@ fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
     if args.plain {
         for r in &rows {
             println!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 r.session,
                 r.state.label(),
                 r.detail,
                 r.launcher,
                 r.mode,
                 r.attached,
+                r.attached_count,
                 r.age,
                 r.dir
             );
@@ -849,7 +947,14 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
     if std::env::var("VIBE_ANCHOR_NO_HINT").is_ok() {
         return;
     }
-    let _ = name;
+    if let Some(p) = ctx.tmux.find_session(name) {
+        if p.attached_count > 0 {
+            eprintln!(
+                "\n  该会话当前已有 {} 个终端连接：多个客户端共享同一会话（看到同一屏幕），\n  你输入的内容所有客户端都能看到；离开只分离你自己。\n",
+                p.attached_count
+            );
+        }
+    }
     if std::env::var_os("TMUX").is_some() && !ctx.tmux.same_server() {
         // 在用户的其它 tmux（比如 SSH 登录后默认的 tmux）里：外层会开一个 view 会话，
         // prefix 已禁用，按键直接穿透到内层 tmux，所以 Ctrl-b d 照样只分离内层。
@@ -903,8 +1008,11 @@ fn attach_session(
             rec.last_attached_at = now_secs();
             let _ = ctx.save_registry();
         }
-        // 记下进入前的模式，供 detached 客户端（autostart unit）退出时恢复
-        let _ = ctx.tmux.set_opt(name, tmux::OPT_PREV_MODE, &prev);
+        // 记下进入前的模式，供 detached 客户端（autostart unit）退出时恢复。
+        // 多客户端同时 attach 时只保留第一个进入前的值，避免第二个客户端把 prev 覆盖成 hold。
+        if ctx.tmux.get_opt(name, tmux::OPT_PREV_MODE).is_empty() {
+            let _ = ctx.tmux.set_opt(name, tmux::OPT_PREV_MODE, &prev);
+        }
     }
     install_detach_hook(ctx, name);
     print_attach_hint(ctx, name);
@@ -914,7 +1022,21 @@ fn attach_session(
         // 这里不能立刻改回，否则刚进入就变回 auto 了。
         return Ok(0);
     }
-    // Attached：用户分离后返回，这里恢复模式
+    // Attached：用户分离后返回。
+    // 如果还有别的客户端连着（多 SSH 会话共享同一个 session），保持 hold，由
+    // client-detached hook 在最后一个客户端离开时恢复进入前的模式。
+    let still = ctx
+        .tmux
+        .find_session(name)
+        .map(|p| p.attached_count > 0)
+        .unwrap_or(false);
+    if still && !release_on_exit {
+        if let Some(rec) = ctx.registry.get_mut(name) {
+            rec.mode = "hold".into();
+            let _ = ctx.save_registry();
+        }
+        return Ok(0);
+    }
     let resume = ctx.tmux.get_opt(name, tmux::OPT_PREV_MODE);
     let new_mode = if release_on_exit {
         "auto".to_string()
@@ -985,7 +1107,9 @@ fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
                 cur_mode
             };
             let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, "hold");
-            let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, &prev);
+            if ctx.tmux.get_opt(&name, tmux::OPT_PREV_MODE).is_empty() {
+                let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, &prev);
+            }
         }
         let _ = ctx.tmux.attach_session_raw(&name);
         if !args.no_hold {
@@ -1344,6 +1468,7 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
 // ---------------------------------------------------------------------------
 
 fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
+    auto_reconcile(ctx);
     ctx.reload_registry();
     let mut report = Vec::new();
     let mut started = 0;
@@ -1365,18 +1490,16 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
             }
             let launcher = ctx.cfg.resolve_launcher(&rec.command)?;
             let script_path = launch::run_script_path(&rec.session);
-            // 若 script 丢失则重建
-            if !script_path.exists() {
-                let script = launch::render_script(
-                    &ctx.cfg,
-                    &rec.session,
-                    &rec.dir,
-                    &rec.launcher,
-                    &launcher.command,
-                    &rec.args,
-                );
-                launch::write_script(&script_path, &script)?;
-            }
+            // 按当前记录重建脚本（目录改名后 rec.dir 已更新，旧脚本里的 cd 路径会失效）
+            let script = launch::render_script(
+                &ctx.cfg,
+                &rec.session,
+                &rec.dir,
+                &rec.launcher,
+                &launcher.command,
+                &rec.args,
+            );
+            launch::write_script(&script_path, &script)?;
             // pane_dead 且 remain-on-exit：respawn-pane 不会回到脚本的第一行，
             // 所以 kill-session 后按同 key 重建更稳妥
             let _ = ctx.tmux.kill_session(&rec.session);
@@ -1629,22 +1752,136 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
         cur
     };
     let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, "hold");
-    let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, &prev);
+    if ctx.tmux.get_opt(&name, tmux::OPT_PREV_MODE).is_empty() {
+        let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, &prev);
+    }
     ctx.tmux.attach_session_raw(&name)?;
-    // 用户分离了：恢复进入前的模式
-    let resume = ctx.tmux.get_opt(&name, tmux::OPT_PREV_MODE);
-    let new_mode = if resume.is_empty() { prev } else { resume };
-    let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, &new_mode);
-    let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, "");
-    if let Some(rec) = ctx.registry.get_mut(&name) {
-        rec.mode = new_mode;
-        let _ = ctx.save_registry();
+    // 用户分离了：若还有别的客户端连着（多客户端共享），保持 hold，由 hook 在最后
+    // 一个客户端离开时恢复；否则恢复进入前的模式。
+    let still = ctx
+        .tmux
+        .find_session(&name)
+        .map(|p| p.attached_count > 0)
+        .unwrap_or(false);
+    if !still {
+        let resume = ctx.tmux.get_opt(&name, tmux::OPT_PREV_MODE);
+        let new_mode = if resume.is_empty() { prev } else { resume };
+        let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, &new_mode);
+        let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, "");
+        if let Some(rec) = ctx.registry.get_mut(&name) {
+            rec.mode = new_mode;
+            let _ = ctx.save_registry();
+        }
     }
     // 把外层 tmux 客户端切回原来的会话；随后本 pane 退出，临时 view 会话自动销毁
     if !args.outer_session.is_empty() {
         let _ = std::process::Command::new("tmux")
             .args(["switch-client", "-t", &args.outer_session])
             .status();
+    }
+    Ok(0)
+}
+
+/// 目录改名/移动后的对账：
+/// - @va_dir 与进程当前 cwd 不一致且旧目录已不存在 → 认领为改名，更新 @va_dir / registry.session.dir
+/// - registry 里有记录但 tmux 里没有对应会话（或 pane dead 且目录不存在）→ 报告，可选 --prune-dead 清理
+/// - tmux 里的 va-* 会话不在 registry → 报告（孤儿）
+fn cmd_reconcile(ctx: &mut Ctx, args: ReconcileArgs) -> Result<i32, String> {
+    let panes = ctx.tmux.list_panes();
+    let mut report: Vec<String> = Vec::new();
+    let mut renamed = 0;
+    let mut changed_reg = false;
+    let mut reg = Registry::load();
+    for p in panes.iter().filter(|p| p.is_managed()) {
+        let real = if !p.current_path.is_empty() {
+            p.current_path.clone()
+        } else {
+            p.va_dir.clone()
+        };
+        if p.va_dir.is_empty() || real.is_empty() || p.va_dir == real {
+            continue;
+        }
+        let old_exists = std::path::Path::new(&p.va_dir).is_dir();
+        if old_exists {
+            continue; // 旧目录还在（比如会话里 cd 去了别处 / --add-dir），不认为是改名
+        }
+        renamed += 1;
+        let line = format!("认领改名：{}  {} -> {}", p.session, p.va_dir, real);
+        if !args.dry_run {
+            let _ = ctx.tmux.set_opt(&p.session, tmux::OPT_DIR, &real);
+            if let Some(rec) = reg.get_mut(&p.session) {
+                rec.dir = real.clone();
+                changed_reg = true;
+            }
+        }
+        report.push(line);
+    }
+    if changed_reg && !args.dry_run {
+        let _ = reg.save();
+    }
+    // registry 中记录但 tmux 无会话 / pane dead
+    let live_names: Vec<String> = panes.iter().map(|p| p.session.clone()).collect();
+    for rec in &ctx.registry.sessions {
+        if !live_names.contains(&rec.session) {
+            if !std::path::Path::new(&rec.dir).is_dir() {
+                report.push(format!(
+                    "死会话（目录已不存在）：{}  {}",
+                    rec.session, rec.dir
+                ));
+            } else {
+                report.push(format!(
+                    "游离记录（tmux 无此会话，ensure 会重建）：{}  {}",
+                    rec.session, rec.dir
+                ));
+            }
+        }
+    }
+    // 孤儿：tmux 有、registry 无
+    for p in panes.iter().filter(|p| p.is_managed()) {
+        if !ctx.registry.sessions.iter().any(|r| r.session == p.session) {
+            report.push(format!(
+                "孤儿会话（registry 无记录）：{}  {}",
+                p.session,
+                dir_of(p)
+            ));
+        }
+    }
+    // --prune-dead：目录不存在的死会话直接 kill 并移除记录
+    if args.prune_dead {
+        let to_prune: Vec<String> = panes
+            .iter()
+            .filter(|p| {
+                p.is_managed()
+                    && p.pane_dead
+                    && !p.va_dir.is_empty()
+                    && !std::path::Path::new(&p.va_dir).is_dir()
+                    && p.current_path.is_empty()
+            })
+            .map(|p| p.session.clone())
+            .collect();
+        for name in to_prune {
+            if !args.dry_run {
+                let _ = ctx.tmux.kill_session(&name);
+                ctx.registry.remove(&name);
+                let _ = ctx.save_registry();
+            }
+            report.push(format!("已清理死会话：{name}"));
+        }
+    }
+    if ctx.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(
+                &json!({"ok": true, "renamed": renamed, "report": report})
+            )
+            .unwrap()
+        );
+    } else if report.is_empty() {
+        println!("对账通过：没有改名/游离/孤儿会话");
+    } else {
+        for l in &report {
+            println!("{l}");
+        }
     }
     Ok(0)
 }

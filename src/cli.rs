@@ -8,7 +8,7 @@ use clap::{Args, Parser, Subcommand};
     version,
     about = "把 Claude Code 会话锚在 tmux 里——SSH 断了照常 7x24 跑，随时列出、接管、交还",
     long_about = "vibe-anchor 管理「锚定」在 tmux 中的 Claude Code 会话。\n\n\
-日常流程：\n  vibe-anchor new cc-opencode     # 在当前目录用 cc-opencode 起会话并进入\n  Ctrl-b d 离开（会话继续在后台跑，mode 自动恢复）\n  vibe-anchor list                # 当前目录绑定的会话（--all 全部）\n  vibe-anchor attach <目标>       # 人类接管（进入即 hold，离开恢复）；或直接 vibe-anchor attach 当前目录\n  vibe-anchor prompt <文本>       # 不动终端，直接在当前目录的会话里投一句话\n\n约定：\n  • 隔离键是目录的绝对路径（同一目录只允许一个锚定会话，除非 --force）。\n  • 启动器直接用你 PATH 上的命令：claude、cc-opencode、cc-agent、cc-code…\n  • 会话名形如 va-<目录名>-<hash8>，断开终端不影响运行。\n  • 在 Claude Code 子会话里用 `va` 会自动清 TMUX 并进交互 TUI（见 `va install`）。"
+日常流程：\n  vibe-anchor new cc-opencode     # 在当前目录用 cc-opencode 起会话并进入\n  Ctrl-b d 离开（会话继续在后台跑，mode 自动恢复）\n  vibe-anchor                    # 当前目录只绑定了 1 个会话时直接接管；否则进 TUI\n  vibe-anchor list                # 当前目录绑定的会话（--all 全部）\n  vibe-anchor attach <目标>       # 人类接管（进入即 hold，离开恢复）；或直接 vibe-anchor attach 当前目录\n  vibe-anchor prompt <文本>       # 不动终端，直接在当前目录的会话里投一句话\n  vibe-anchor reconcile           # 目录改名后认领会话、报告孤儿会话（自动在每次命令前执行）\n\n约定：\n  • 隔离键是目录的绝对路径（同一目录只允许一个锚定会话，除非 --force）。\n  • 启动器直接用你 PATH 上的命令：claude、cc-opencode、cc-agent、cc-code…\n  • 会话名形如 va-<目录名>-<hash8>，断开终端不影响运行。\n  • 在 Claude Code 子会话里用 `va` 会自动清 TMUX 并进交互 TUI（见 `va install`）。"
 )]
 pub struct Cli {
     /// 输出 JSON（适合脚本；交互模式本身不可用）
@@ -26,21 +26,27 @@ pub struct Cli {
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
     /// 列出所有锚定会话及其状态（状态基于终端捕获 + hook 事件）
+    #[command(alias = "ls")]
     List(ListArgs),
     /// 启动一个新锚定会话（或用 --resume/--continue 续跑该目录最近的 Claude 会话）
     Start(StartArgs),
     /// 日常入口：在当前目录用某个快捷启动器起会话；同目录已有会话则直接接管
     /// 例：vibe-anchor new cc-opencode-001
+    #[command(alias = "n")]
     New(NewArgs),
     /// 接管 / 进入某个会话：自动切到「人工接管」hold，退出后可选交还自动
+    #[command(alias = "a")]
     Attach(AttachArgs),
     /// 把会话切回自动模式（交给外部驱动/继续无人值守）
+    #[command(alias = "r")]
     Release(ReleaseArgs),
     /// 从外面把所有已连接的客户端踢出该会话（等价于在 attach 里按 Ctrl-b d）
+    #[command(alias = "d")]
     Detach(DetachArgs),
     /// 向会话发送文本（自动回车；默认短延迟）
     Send(SendArgs),
     /// 查看会话最近 N 行输出（不进入）
+    #[command(alias = "c")]
     Capture(CaptureArgs),
     /// 把会话当前屏幕渲染成 PNG 并打印路径
     Anchor(AnchorArgs),
@@ -51,6 +57,7 @@ pub enum Command {
     /// 关闭并移除某个锚定会话
     Kill(KillArgs),
     /// 在当前目录的会话里直接投入一句话（目录无会话则用启动器新建）
+    #[command(alias = "p")]
     Prompt(PromptArgs),
     /// 确保每个有 registry 记录的目录都有会话活着（systemd timer 调用；幂等）
     Ensure(EnsureArgs),
@@ -62,6 +69,8 @@ pub enum Command {
     Autostart(AutostartArgs),
     /// 查看重启后的现场：registry 中记录 vs tmux 中实际存活
     Recover,
+    /// 对账：目录改名后自动认领会话（@va_dir 更新为进程实际 cwd）；报告/清理孤儿会话
+    Reconcile(ReconcileArgs),
     /// 环境体检：tmux、claude、快捷启动器、systemd linger、Pillow 等
     Doctor(DoctorArgs),
     /// 打印当前生效的配置路径与内容
@@ -301,6 +310,16 @@ pub struct InstallArgs {
 pub struct ViewArgs {
     pub target: String,
     pub outer_session: String,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct ReconcileArgs {
+    /// 只打印将要做的修正，不落盘
+    #[arg(long)]
+    pub dry_run: bool,
+    /// 清理目录已不存在且进程已退出的死会话（默认保留并报告）
+    #[arg(long)]
+    pub prune_dead: bool,
 }
 
 #[derive(Args, Debug, Clone)]

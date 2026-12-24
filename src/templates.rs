@@ -60,7 +60,8 @@ if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" || -n "${CLAUDECODE:-}" ]]; then
     [[ -t 0 && -t 1 ]] && is_tty=1
     if [[ $# -eq 0 ]]; then
       if [[ $is_tty -eq 1 ]]; then
-        env -u TMUX -u TMUX_PANE "$bin" -t
+        # 不带 -t：让程序自己决定（当前目录只有 1 个会话就直接接管，否则进 TUI）
+        env -u TMUX -u TMUX_PANE "$bin"
       else
         env -u TMUX -u TMUX_PANE "$bin" --help
       fi
