@@ -242,6 +242,7 @@ unsafe extern "C" {
 }
 
 /// 按显示宽度换行（用于需要完整展示绝对路径的表格单元格）。不限列数，不会截断。
+/// 路径优先在 `/` 之后断行，避免把目录名从中间劈开；单个路径段超宽时才硬折。
 pub fn wrap_width(s: &str, max: usize) -> Vec<String> {
     if max == 0 {
         return vec![s.to_string()];
@@ -252,14 +253,33 @@ pub fn wrap_width(s: &str, max: usize) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut w = 0usize;
+    // 记录当前行最后一个可断点（'/' 之后）的字节位置与宽度
+    let mut last_break: Option<(usize, usize)> = None;
     for c in s.chars() {
         let cw = char_width(c);
         if w + cw > max && !cur.is_empty() {
-            out.push(std::mem::take(&mut cur));
-            w = 0;
+            if let Some((bi, bw)) = last_break {
+                if bi > 0 && bi < cur.len() {
+                    let rest = cur.split_off(bi);
+                    out.push(std::mem::take(&mut cur));
+                    cur = rest;
+                    w -= bw;
+                    last_break = None;
+                } else {
+                    out.push(std::mem::take(&mut cur));
+                    w = 0;
+                    last_break = None;
+                }
+            } else {
+                out.push(std::mem::take(&mut cur));
+                w = 0;
+            }
         }
         cur.push(c);
         w += cw;
+        if c == '/' {
+            last_break = Some((cur.len(), w));
+        }
     }
     if !cur.is_empty() {
         out.push(cur);
@@ -314,6 +334,10 @@ mod tests {
         let w = wrap_width("/home/u/github/a/b", 10);
         assert!(w.len() > 1);
         assert_eq!(w.concat(), "/home/u/github/a/b");
+        // 优先在 / 后断行
+        let w2 = wrap_width("/home/u/github/foo/bar", 24);
+        assert_eq!(w2[0], "/home/u/github/");
+        assert_eq!(w2.concat(), "/home/u/github/foo/bar");
     }
 
     #[test]

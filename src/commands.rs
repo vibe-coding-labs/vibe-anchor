@@ -304,10 +304,12 @@ fn print_list_human(rows: &[ListRow]) {
     let headers = [
         "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "AGE", "SESSION", "DIR",
     ];
-    // 绝对路径完整展示：表格里 DIR 列按终端宽折行（不截断），任何宽度下路径都能看全。
+    // 带边框的表格：DIR 列按终端宽折行（不截断），绝对路径完整可见。
     let term_w = term_columns().max(120);
-    let fixed_w: usize = 8 + 16 + 18 + 6 + 8 + 8 + 36 + 7;
-    let dir_w = term_w.saturating_sub(fixed_w).max(30);
+    // 边框与内边距：9 列 * (2 空格 + 1 竖线) + 1 = 9*3+1 = 28
+    let overhead = 28usize;
+    let fixed_w: usize = 8 + 16 + 18 + 6 + 8 + 8 + 36;
+    let dir_w = term_w.saturating_sub(overhead + fixed_w).max(30);
     let cap = [10usize, 18, 18, 6, 8, 8, 40, dir_w];
     let mut widths: Vec<usize> = headers.iter().map(|h| util::display_width(h)).collect();
     for r in rows {
@@ -317,10 +319,34 @@ fn print_list_human(rows: &[ListRow]) {
         }
     }
     widths[7] = dir_w;
-    for (i, h) in headers.iter().enumerate() {
-        print!("{} ", util::pad_width(h, widths[i]));
-    }
-    println!();
+
+    let border = |left: &str, mid: &str, right: &str| -> String {
+        let mut b = String::new();
+        b.push_str(left);
+        for (i, w) in widths.iter().enumerate() {
+            if i > 0 {
+                b.push_str(mid);
+            }
+            b.push_str(&"─".repeat(w + 2));
+        }
+        b.push_str(right);
+        b
+    };
+    let row_line = |cells: &[String]| -> String {
+        let mut line = String::new();
+        line.push('│');
+        for (i, c) in cells.iter().enumerate() {
+            line.push(' ');
+            line.push_str(&util::pad_width(c, widths[i]));
+            line.push(' ');
+            line.push('│');
+        }
+        line
+    };
+
+    println!("{}", border("┌", "┬", "┐"));
+    println!("{}", row_line(&headers.iter().map(|h| h.to_string()).collect::<Vec<_>>()));
+    println!("{}", border("├", "┼", "┤"));
     for r in rows {
         let vals = row_cells(r);
         let wrapped: Vec<Vec<String>> = vals
@@ -336,13 +362,14 @@ fn print_list_human(rows: &[ListRow]) {
             .collect();
         let n = wrapped.iter().map(|c| c.len()).max().unwrap_or(1);
         for line in 0..n {
-            for (i, col) in wrapped.iter().enumerate() {
-                let cell = col.get(line).map(String::as_str).unwrap_or("");
-                print!("{} ", util::pad_width(cell, widths[i]));
-            }
-            println!();
+            let cells: Vec<String> = wrapped
+                .iter()
+                .map(|col| col.get(line).cloned().unwrap_or_default())
+                .collect();
+            println!("{}", row_line(&cells));
         }
     }
+    println!("{}", border("└", "┴", "┘"));
 }
 
 /// 树形展示：按目录层级组织会话（根为 `/`，目录节点按路径分量嵌套，叶子为会话）。
