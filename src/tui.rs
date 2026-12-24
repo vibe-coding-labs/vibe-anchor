@@ -206,31 +206,58 @@ fn draw(rows: &[ListRow], selected: usize, message: &str) -> Result<(), String> 
     if rows.is_empty() {
         buf.push_str("  还没有锚定会话。按 a 新建一个。\r\n");
     }
-    let max_rows = h.saturating_sub(5);
-    for (i, r) in rows.iter().take(max_rows).enumerate() {
+    // 行预算：表头 2 行 + 底部状态 1 行；每个会话占 1 行头 + 若干行 DIR（完整路径按整行宽度折行）。
+    let avail = h.saturating_sub(4);
+    let mut used = 0usize;
+    let dir_width = w.saturating_sub(6).max(24);
+    for (i, r) in rows.iter().enumerate() {
+        let dir_lines = util::wrap_width(&r.dir, dir_width);
+        let remain_rows = avail.saturating_sub(used);
+        if i != selected && remain_rows <= 0 {
+            break;
+        }
+        // 非选中项最多展示 2 行目录，避免窄屏挤掉其它会话；选中项永远展示完整路径
+        let show_dir: Vec<String> = if i == selected {
+            dir_lines
+        } else {
+            dir_lines
+                .into_iter()
+                .take(remain_rows.max(1).min(2))
+                .collect()
+        };
         let marker = if i == selected { "▌" } else { " " };
         let state_s = r.state.label();
-        let line = format!(
-            "{marker} {state_s:7} {}  {:<12} {:<5} {:<4} {:<10} {}",
-            util::truncate_width(&r.detail, 10),
-            util::truncate_width(&r.launcher, 12),
+        let head = format!(
+            "{marker} {state_s:7} {}  {:<14} {:<5} {:<4} {}",
+            util::truncate_width(&r.detail, 12),
+            util::truncate_width(&r.launcher, 14),
             r.mode,
             if r.attached { "AT" } else { "--" },
-            util::truncate_width(&r.dir, 34),
-            util::truncate_width(&r.session, 26),
+            util::truncate_width(&r.session, 36),
         );
-        let line = util::truncate_width(&line, w.saturating_sub(1));
+        let color = match r.state {
+            State::Working => "\x1b[33m",
+            State::Idle => "\x1b[32m",
+            State::Waiting => "\x1b[35m",
+            State::Dead => "\x1b[31m",
+            State::Unknown => "\x1b[90m",
+        };
+        let head = util::truncate_width(&head, w.saturating_sub(1));
         if i == selected {
-            buf.push_str(&format!("\x1b[7m{}\x1b[0m\r\n", line));
+            buf.push_str(&format!("\x1b[7m{}\x1b[0m\r\n", head));
         } else {
-            let color = match r.state {
-                State::Working => "\x1b[33m",
-                State::Idle => "\x1b[32m",
-                State::Waiting => "\x1b[35m",
-                State::Dead => "\x1b[31m",
-                State::Unknown => "\x1b[90m",
-            };
-            buf.push_str(&format!("{color}{}\x1b[0m\r\n", line));
+            buf.push_str(&format!("{color}{}\x1b[0m\r\n", head));
+        }
+        used += 1;
+        for dl in &show_dir {
+            let line = format!("    {}", dl);
+            let line = util::truncate_width(&line, w.saturating_sub(1));
+            if i == selected {
+                buf.push_str(&format!("\x1b[7m{}\x1b[0m\r\n", line));
+            } else {
+                buf.push_str(&format!("{color}{}\x1b[0m\r\n", line));
+            }
+            used += 1;
         }
     }
     let status = if message.is_empty() {

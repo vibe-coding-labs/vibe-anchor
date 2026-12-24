@@ -115,6 +115,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Autostart(a)) => with_ctx(json, |ctx| cmd_autostart(ctx, a)),
         Some(Command::Recover) => with_ctx(json, |ctx| cmd_recover(ctx)),
         Some(Command::Reconcile(a)) => with_ctx(json, |ctx| cmd_reconcile(ctx, a)),
+        Some(Command::Keep(a)) => with_ctx(json, |ctx| cmd_keep(ctx, a)),
         Some(Command::Doctor(a)) => with_ctx(json, |ctx| cmd_doctor(ctx, a)),
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
         Some(Command::View(a)) => with_ctx(json, |ctx| cmd_view(ctx, a)),
@@ -300,60 +301,77 @@ fn print_list_human(rows: &[ListRow]) {
     let headers = [
         "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "AGE", "SESSION", "DIR",
     ];
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    // 绝对路径完整展示：表格里 DIR 列按终端宽折行（不截断），任何宽度下路径都能看全。
+    let term_w = term_columns().max(120);
+    let fixed_w: usize = 8 + 16 + 18 + 6 + 8 + 8 + 36 + 7;
+    let dir_w = term_w.saturating_sub(fixed_w).max(30);
+    let cap = [10usize, 18, 18, 6, 8, 8, 40, dir_w];
+    let mut widths: Vec<usize> = headers.iter().map(|h| util::display_width(h)).collect();
     for r in rows {
-        let vals = [
-            r.state.label().to_string(),
-            r.detail.clone(),
-            r.launcher.clone(),
-            r.mode.clone(),
-            if r.attached_count > 1 {
-                format!("yes({})", r.attached_count)
-            } else if r.attached {
-                "yes".into()
-            } else {
-                "no".into()
-            },
-            r.age.clone(),
-            r.session.clone(),
-            r.dir.clone(),
-        ];
-        for (i, v) in vals.iter().enumerate() {
-            widths[i] = widths[i].max(util::display_width(v));
+        let vals = row_cells(r);
+        for (i, v) in vals.iter().enumerate().take(7) {
+            widths[i] = widths[i].max(util::display_width(v)).min(cap[i]);
         }
     }
-    let cap = [10usize, 18, 18, 6, 8, 8, 36, 52];
-    let w: Vec<usize> = widths
-        .iter()
-        .zip(cap.iter())
-        .map(|(a, b)| (*a).min(*b))
-        .collect();
+    widths[7] = dir_w;
     for (i, h) in headers.iter().enumerate() {
-        print!("{} ", util::pad_width(h, w[i]));
+        print!("{} ", util::pad_width(h, widths[i]));
     }
     println!();
     for r in rows {
-        let vals = [
-            r.state.label().to_string(),
-            r.detail.clone(),
-            r.launcher.clone(),
-            r.mode.clone(),
-            if r.attached_count > 1 {
-                format!("yes({})", r.attached_count)
-            } else if r.attached {
-                "yes".into()
-            } else {
-                "no".into()
-            },
-            r.age.clone(),
-            r.session.clone(),
-            r.dir.clone(),
-        ];
-        for (i, v) in vals.iter().enumerate() {
-            print!("{} ", util::pad_width(v, w[i]));
+        let vals = row_cells(r);
+        let wrapped: Vec<Vec<String>> = vals
+            .iter()
+            .enumerate()
+            .map(|(i, v)| {
+                if i == 7 {
+                    util::wrap_width(v, widths[i])
+                } else {
+                    vec![util::truncate_width(v, widths[i])]
+                }
+            })
+            .collect();
+        let n = wrapped.iter().map(|c| c.len()).max().unwrap_or(1);
+        for line in 0..n {
+            for (i, col) in wrapped.iter().enumerate() {
+                let cell = col.get(line).map(String::as_str).unwrap_or("");
+                print!("{} ", util::pad_width(cell, widths[i]));
+            }
+            println!();
         }
-        println!();
     }
+}
+
+fn row_cells(r: &ListRow) -> Vec<String> {
+    vec![
+        r.state.label().to_string(),
+        r.detail.clone(),
+        r.launcher.clone(),
+        r.mode.clone(),
+        if r.attached_count > 1 {
+            format!("yes({})", r.attached_count)
+        } else if r.attached {
+            "yes".into()
+        } else {
+            "no".into()
+        },
+        r.age.clone(),
+        r.session.clone(),
+        r.dir.clone(),
+    ]
+}
+
+/// 当前终端列数（非 tty 时返回一个足够大的值，避免把路径折行）。
+fn term_columns() -> usize {
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0 && ws.ws_col > 0
+    {
+        return ws.ws_col as usize;
+    }
+    let w = std::env::var("COLUMNS")
+        .ok()
+        .and_then(|x| x.parse::<usize>().ok());
+    w.unwrap_or(200)
 }
 
 pub(crate) struct ListRow {
@@ -1470,6 +1488,123 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
         println!("{}", json!({"ok": true, "killed": name}));
     } else {
         println!("已关闭：{name}");
+    }
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// keep（保活：在 /goal 之外，这是面向「持续工作」的兜底手段）
+// ---------------------------------------------------------------------------
+//
+// 一个会话停摆的常见原因：
+//   1. /goal paused（goal 检查超时 / 达到暂停）——屏幕底部有 "Goal paused ... send a message to continue"
+//   2. waiting（权限确认弹窗）——不自动填，人工处理，只报告
+//   3. idle 超过阈值——发一句 "continue" 推进
+//   4. working 但屏幕 over stall_secs 无变化（API 卡死/重试循环）——必要时发 Esc 再 continue
+//
+// 设计：纯命令行触发，不挂 hook 不自动注入，避免替用户做决定；可配 cron/systemd timer 定时跑。
+fn cmd_keep(ctx: &mut Ctx, args: KeepArgs) -> Result<i32, String> {
+    let now = now_secs();
+    let panes: Vec<PaneInfo> = if args.all {
+        ctx.managed_panes()
+    } else {
+        let t = match &args.target {
+            Some(t) => t.clone(),
+            None => util::normalize_abs(".")?.to_string_lossy().to_string(),
+        };
+        vec![resolve_target(ctx, &t)?.pane]
+    };
+    let mut actions: Vec<(String, String, String)> = Vec::new(); // (session, state, action)
+    for p in &panes {
+        let name = p.session.clone();
+        if p.pane_dead {
+            actions.push((name, "dead".into(), "skip（先 restart/ensure）".into()));
+            continue;
+        }
+        let screen = ctx.tmux.capture(&name).unwrap_or_default();
+        let st = status::classify(p, &screen);
+        let age = now - p.activity.max(p.va_hook_at);
+        let last_low = screen
+            .lines()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .join("\n")
+            .to_lowercase();
+        // 1) /goal paused：底部明确提示 send a message to continue
+        if last_low.contains("goal paused") {
+            let act = if args.dry_run {
+                "would send: continue（goal paused）"
+            } else {
+                let _ = ctx.tmux.send_text(&name, "continue");
+                sleep_ms(120);
+                let _ = ctx.tmux.send_enter(&name);
+                "sent: continue（goal paused）"
+            };
+            actions.push((name, "goal-paused".into(), act.into()));
+            continue;
+        }
+        // 2) 等待确认：不代答，交给人
+        if matches!(st.state, State::Waiting) {
+            actions.push((
+                name,
+                "waiting".into(),
+                "needs-human（确认弹窗，不自动回答）".into(),
+            ));
+            continue;
+        }
+        // 3) idle 超过阈值：发 continue
+        if matches!(st.state, State::Idle) && age >= args.stall_secs as i64 {
+            let act = if args.dry_run {
+                format!("would send: continue（idle {}s）", age)
+            } else {
+                let _ = ctx.tmux.send_text(&name, "continue");
+                sleep_ms(120);
+                let _ = ctx.tmux.send_enter(&name);
+                format!("sent: continue（idle {}s）", age)
+            };
+            actions.push((name, "idle".into(), act));
+            continue;
+        }
+        // 4) working 但屏幕长时间没动（activity 不更新 = 没有输出）
+        if matches!(st.state, State::Working) && age >= args.stall_secs as i64 {
+            let act = if args.dry_run {
+                format!(
+                    "would interrupt + continue（working but screen frozen {}s）",
+                    age
+                )
+            } else {
+                let _ = ctx.tmux.send_key(&name, "Escape");
+                sleep_ms(300);
+                let _ = ctx.tmux.send_text(&name, "continue");
+                sleep_ms(120);
+                let _ = ctx.tmux.send_enter(&name);
+                format!("interrupted + sent continue（frozen {}s）", age)
+            };
+            actions.push((name, "stuck".into(), act));
+            continue;
+        }
+        actions.push((
+            name,
+            st.state.label().into(),
+            format!("ok（age {}s，阈值 {}s）", age, args.stall_secs),
+        ));
+    }
+    if ctx.json {
+        let v: Vec<_> = actions
+            .iter()
+            .map(|(s, st, a)| json!({"session": s, "state": st, "action": a}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+    } else {
+        for (s, st, a) in &actions {
+            println!(
+                "{}  {}  {}",
+                util::pad_width(s, 36),
+                util::pad_width(st, 12),
+                a
+            );
+        }
     }
     Ok(0)
 }

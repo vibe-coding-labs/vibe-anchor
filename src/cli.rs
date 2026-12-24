@@ -71,6 +71,8 @@ pub enum Command {
     Recover,
     /// 对账：目录改名后自动认领会话（@va_dir 更新为进程实际 cwd）；报告/清理孤儿会话
     Reconcile(ReconcileArgs),
+    /// 保活：检测会话是否停摆（/goal paused、长时间无输出）并重新发提示继续跑
+    Keep(KeepArgs),
     /// 环境体检：tmux、claude、快捷启动器、systemd linger、Pillow 等
     Doctor(DoctorArgs),
     /// 打印当前生效的配置路径与内容
@@ -283,6 +285,21 @@ pub struct KillArgs {
 #[derive(Args, Debug, Clone)]
 pub struct EnsureArgs {
     /// 只检查并打印，不启动
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct KeepArgs {
+    /// 会话名 / 目录 / 唯一子串；省略则检查当前目录绑定的会话
+    pub target: Option<String>,
+    /// 检查全部托管会话
+    #[arg(long)]
+    pub all: bool,
+    /// 停摆检测阈值（秒）：空闲或 working 但无屏幕变化超过这个时长就提醒
+    #[arg(long, default_value_t = 600)]
+    pub stall_secs: u64,
+    /// 只报告不停摆，不发提醒
     #[arg(long)]
     pub dry_run: bool,
 }

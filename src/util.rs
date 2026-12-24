@@ -220,6 +220,35 @@ unsafe extern "C" {
     fn localtime_r(timep: *const libc_time_t, result: *mut libc_tm) -> *mut libc_tm;
 }
 
+/// 按显示宽度换行（用于需要完整展示绝对路径的表格单元格）。不限列数，不会截断。
+pub fn wrap_width(s: &str, max: usize) -> Vec<String> {
+    if max == 0 {
+        return vec![s.to_string()];
+    }
+    if display_width(s) <= max {
+        return vec![s.to_string()];
+    }
+    let mut out: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut w = 0usize;
+    for c in s.chars() {
+        let cw = char_width(c);
+        if w + cw > max && !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+            w = 0;
+        }
+        cur.push(c);
+        w += cw;
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +275,14 @@ mod tests {
     #[test]
     fn quote_handles_single() {
         assert_eq!(sh_quote("it's"), "'it'\\''s'");
+    }
+
+    #[test]
+    fn wrap_paths() {
+        assert_eq!(wrap_width("/home/a/b", 20), vec!["/home/a/b".to_string()]);
+        let w = wrap_width("/home/u/github/a/b", 10);
+        assert!(w.len() > 1);
+        assert_eq!(w.concat(), "/home/u/github/a/b");
     }
 
     #[test]
