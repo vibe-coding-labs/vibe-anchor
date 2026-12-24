@@ -711,6 +711,7 @@ fn tmux_start(
     let _ = ctx
         .tmux
         .run(&["set-option", "-w", "-t", name, "remain-on-exit", "on"]);
+    install_ctrl_z_detach(ctx);
     // 像个正常终端（全局 + 会话级都设，新老会话都覆盖）：
     // - status off：底部不要绿色状态条（只保留 Claude 自己的底栏）
     // - history-limit 很大：能回滚看到超过一屏的内容
@@ -959,11 +960,11 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
         // 在用户的其它 tmux（比如 SSH 登录后默认的 tmux）里：外层会开一个 view 会话，
         // prefix 已禁用，按键直接穿透到内层 tmux，所以 Ctrl-b d 照样只分离内层。
         eprintln!(
-            "\n  进入会话（你当前在其它 tmux 里，已自动开 view 窗口接入）…\n  离开本会话：先按 Ctrl-b 再按 d —— 只会分离本会话，回到你原来的 tmux 窗口\n  离开外层 tmux：用外层自己的 prefix（默认 Ctrl-b d）\n"
+            "\n  进入会话（你当前在其它 tmux 里，已自动开 view 窗口接入）…\n  离开本会话：按 Ctrl-z（推荐，只分离你自己并回到原来的 tmux 窗口）；Ctrl-b d 也可以\n"
         );
     } else {
         eprintln!(
-            "\n  进入会话… 离开：先按 Ctrl-b 再按 d（会话继续在后台跑，恢复进入前的 mode）\n"
+            "\n  进入会话… 离开：按 Ctrl-z（推荐）或 Ctrl-b d（会话继续在后台跑，恢复进入前的 mode）\n"
         );
     }
     let _ = std::io::stderr().flush();
@@ -971,10 +972,20 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
 
 const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux display-message -p -t "$s" "#{session_attached}"); m=$(tmux show-options -t "$s" -q -v @va_mode); if [ "$a" = 0 ] && [ "$m" = hold ]; then p=$(tmux show-options -t "$s" -q -v @va_prev_mode); [ -z "$p" ] && p=auto; tmux set-option -t "$s" @va_mode "$p"; tmux set-option -t "$s" @va_prev_mode ""; fi'"##;
 
+/// 在 va 自己的 tmux server 上把 root 表的 C-z 绑成 detach-client：
+/// attach 里按 Ctrl-z 只分离自己这个客户端（会话继续跑，mode 由 hook 恢复）。
+/// 只作用于 va 的独立 server，不影响用户 default server 的键位。
+fn install_ctrl_z_detach(ctx: &Ctx) {
+    let _ = ctx
+        .tmux
+        .run(&["bind-key", "-T", "root", "C-z", "detach-client"]);
+}
+
 /// 在 tmux server 上挂全局 client-detached hook：任何客户端脱离会话时，
 /// 若该会话 @va_mode=hold 且记着 @va_prev_mode，就自动恢复成进入前的模式。
 /// 这样 Ctrl-b d、断网、kill 客户端、多客户端混合脱离都能兜住。
 fn install_detach_hook(ctx: &Ctx, _name: &str) {
+    install_ctrl_z_detach(ctx);
     let cur = ctx.tmux.run(&["show-options", "-g", "client-detached"]);
     if let Ok(c) = &cur {
         if c.contains("va_mode") {
@@ -1773,11 +1784,19 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
             let _ = ctx.save_registry();
         }
     }
-    // 把外层 tmux 客户端切回原来的会话；随后本 pane 退出，临时 view 会话自动销毁
+    // 把发起本次 attach 的那个外层客户端切回它原来的会话；随后本 pane 退出，
+    // 临时 view 会话自动销毁。必须带 -c <client_tty>：不带的话 tmux 会切最近活跃的
+    // 客户端（多 SSH/mosh 时会切错别人的窗口）。
     if !args.outer_session.is_empty() {
-        let _ = std::process::Command::new("tmux")
-            .args(["switch-client", "-t", &args.outer_session])
-            .status();
+        let mut cmd = std::process::Command::new("tmux");
+        cmd.args(["switch-client"]);
+        if let Some(tty) = &args.client_tty {
+            if !tty.is_empty() {
+                cmd.args(["-c", tty]);
+            }
+        }
+        cmd.args(["-t", &args.outer_session]);
+        let _ = cmd.status();
     }
     Ok(0)
 }
@@ -1891,6 +1910,7 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
         let _ = ctx
             .tmux
             .run(&["set-hook", "-g", "client-detached", DETACH_HOOK_CMD]);
+        install_ctrl_z_detach(ctx);
         let _ = ctx.tmux.run(&["set-option", "-g", "mouse", "on"]);
         let _ = ctx.tmux.run(&["set-option", "-g", "window-size", "latest"]);
         let _ = ctx.tmux.run(&["set-option", "-g", "prefix2", "C-a"]);

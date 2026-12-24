@@ -224,17 +224,41 @@ impl Tmux {
         }
     }
 
-    /// 在外层 tmux server（由 $TMUX 指向的 default server）上开 view 会话并切过去。
+    /// 在外层 tmux server（由 $TMUX 指向的 default server）上开一个「每个客户端独立」的
+    /// view 会话并只把当前客户端切过去。
+    ///
+    /// 关键点：
+    /// - 用 -c <client_tty> 精确切换「发起本次 attach 的那个客户端」；不指定的 switch-client
+    ///   会切到 server 上最近活跃的客户端，在多 mosh 客户端时会把别人的窗口切走；
+    /// - view 会话名按 client tty 区分（va-view-<target>-<hash>）：多个客户端同时 attach 同一
+    ///   会话时各走各的 view/内层 attach，互不干扰，退出时各回各的外层会话；
+    /// - view 里禁用外层 prefix（prefix/prefix2 None），按键原样穿透到内层 va tmux。
     fn spawn_view_switch(&self, target: &str) -> Result<(), String> {
         let outer_sess = outer_display("#{session_name}")?;
         if outer_sess.is_empty() {
             return Err("外层 tmux 没有当前会话".into());
         }
+        let client_tty = outer_display("#{client_tty}")?;
+        if client_tty.is_empty() {
+            return Err("找不到当前客户端 tty".into());
+        }
         let exe = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
-        let view = format!("va-view-{target}");
+        let tty_hash: String = client_tty
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let tty_hash: String = tty_hash
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<String>()
+            .chars()
+            .rev()
+            .collect();
+        let view = format!("va-view-{target}-{tty_hash}");
         let exe_s = exe.to_string_lossy().to_string();
-        // 外层已有同名的 view：如果没有任何客户端连着，说明是上次残留（例如外层客户端被 Ctrl-b d
-        // 整体分离后留下的），直接杀掉重建，避免里面还挂着旧的 inner attach 让 attached 永远为 1。
+        // 残留的同名 view（无客户端连着）先清掉
         let has = Command::new("tmux")
             .args(["has-session", "-t", &view])
             .status()
@@ -258,7 +282,10 @@ impl Tmux {
             .map(|s| s.success())
             .unwrap_or(false);
         if !has {
-            let cmdline = format!("exec {} _view {} {}", exe_s, target, outer_sess);
+            let cmdline = format!(
+                "exec {} _view {} {} {}",
+                exe_s, target, outer_sess, client_tty
+            );
             let st = Command::new("tmux")
                 .args([
                     "new-session",
@@ -288,17 +315,17 @@ impl Tmux {
                 .status();
         }
         let st = Command::new("tmux")
-            .args(["switch-client", "-t", &view])
+            .args(["switch-client", "-c", &client_tty, "-t", &view])
             .status()
             .map_err(|e| format!("外层 tmux switch-client 失败：{e}"))?;
         if !st.success() {
             let _ = Command::new("tmux")
                 .args(["kill-session", "-t", &view])
                 .status();
-            return Err("外层 tmux switch-client 失败（没有连接的客户端？）".into());
+            return Err("外层 tmux switch-client 失败（客户端已断开？）".into());
         }
         // 客户端已切进 view，此时打开 destroy-unattached：客户端离开（分离/断线/切回）后
-        // 自动销毁 view 会话，连带结束里面的 inner attach，避免孤立客户端一直挂着。
+        // 自动销毁 view 会话，连带结束里面的 inner attach。
         let _ = Command::new("tmux")
             .args(["set-option", "-t", &view, "destroy-unattached", "on"])
             .status();

@@ -72,13 +72,14 @@ vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话
 
 ### 怎么退出 attach？（安全退出）
 
-tmux 的标准分离键，**不要按 Ctrl-C / Ctrl-D**（那会杀 Claude 或退到 tmux 外）：
+**直接按 `Ctrl-z`**（推荐；`vibe-claude` 的 va tmux 已把 `root` 表的 `C-z` 绑成 `detach-client`）：
+只分离你自己这个客户端，回到你进入前的终端/外层 tmux 会话；Claude 继续在后台跑，`mode` 按原逻辑恢复。
+`Ctrl-b d` 也可以，但不要按 `Ctrl-C` / `Ctrl-D`（那会打断/交出 Claude 输入）。
 
-```
-先按 Ctrl-b，松开，再按 d
-```
-
-> 如果你外层本身就在 tmux 里（比如 SSH/mosh 登录后进的 tmux）：`vibe-claude attach` 会在外层 tmux 上开一个**临时 view 会话**接入，并把 view 会话的 prefix 禁掉（`prefix None` / `prefix2 None`），所有按键穿透到内层 va tmux。所以 `Ctrl-b d` 只分离 va 会话并自动切回原来的 tmux 窗口；不会把外层 tmux 一起分离掉。离开外层 tmux 用外层自己的 prefix。
+> 如果你外层本身就在 tmux 里（比如 SSH/mosh 登录后进的 tmux）：`vibe-claude attach` 会为**发起 attach 的那个客户端**单独开一个 view 会话（`va-view-<target>-<ttyhash>`），只把该客户端 `switch-client -c <client_tty>` 切过去；view 里禁用外层 prefix（`prefix None` / `prefix2 None`），按键穿透到内层 va tmux。
+> - 多个 mosh 客户端同时 attach 同一会话：各自独立 view + 独立内层 client，按 `Ctrl-z` 只退出自己，回到自己原来的外层会话，**不会** `switch-client` 切错到别的最 近活跃客户端上（之前没带 `-c`，会导致别人的 iTerm2 整条链路回退）。
+> - view 的 `destroy-unattached on`：客户端离开/断线后自动清理；下次 attach 也清理无客户端的残留 view。
+> - 离开外层 tmux 用外层自己的 prefix。
 > 万一 view 会话残留（比如外层客户端被强杀）：下次 attach 会自动清理；`tmux kill-session -t va-view-*` 也可手动清。
 
 ### 终端体验（每个锚定会话都按正常终端配置）

@@ -310,6 +310,8 @@ pub struct InstallArgs {
 pub struct ViewArgs {
     pub target: String,
     pub outer_session: String,
+    /// 发起本次 attach 的外层客户端 tty（/dev/pts/N），退出时只切回它
+    pub client_tty: Option<String>,
 }
 
 #[derive(Args, Debug, Clone)]
