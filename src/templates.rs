@@ -160,6 +160,28 @@ pub fn install(
             std::os::unix::fs::PermissionsExt::from_mode(0o644),
         );
         msg.push(format!("写入补全脚本 {}", comp_path.display()));
+        // 同时装到 bash-completion 的懒加载目录：已经开着的旧 shell 里
+        // `complete -D -F _completion_loader` 会在第一次按 Tab 时按命令名加载这里，
+        // 不需要重开 shell 也能生效。
+        let xdg = std::env::var("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from(home_dir()).join(".local/share"));
+        let lazy_dir = xdg.join("bash-completion").join("completions");
+        if std::fs::create_dir_all(&lazy_dir).is_ok() {
+            for name in ["vc", "va", "vibe-claude", "vibe-anchor"] {
+                let p = lazy_dir.join(name);
+                if write_file(&p, include_str!("completion.bash")).is_ok() {
+                    let _ = std::fs::set_permissions(
+                        &p,
+                        std::os::unix::fs::PermissionsExt::from_mode(0o644),
+                    );
+                }
+            }
+            msg.push(format!(
+                "写入 bash-completion 懒加载补全：{}/{{vc,va,vibe-claude,vibe-anchor}}",
+                lazy_dir.display()
+            ));
+        }
     }
 
     if install_systemd {

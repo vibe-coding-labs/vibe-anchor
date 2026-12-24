@@ -343,6 +343,99 @@ fn print_list_human(rows: &[ListRow]) {
     }
 }
 
+/// 树形展示：按目录层级组织会话（根为 `/`，目录节点按路径分量嵌套，叶子为会话）。
+/// 绝对路径完整可见（从 `/` 逐级展开），每个会话叶子显示状态/启动器/模式/连接数/年龄。
+fn print_list_tree(rows: &[ListRow]) {
+    use std::collections::BTreeMap;
+    struct Node<'a> {
+        children: BTreeMap<String, Node<'a>>,
+        sessions: Vec<&'a ListRow>,
+    }
+    impl<'a> Node<'a> {
+        fn new() -> Self {
+            Node {
+                children: BTreeMap::new(),
+                sessions: Vec::new(),
+            }
+        }
+        fn insert(&mut self, parts: &[&str], row: &'a ListRow) {
+            if parts.is_empty() {
+                self.sessions.push(row);
+                return;
+            }
+            let head = parts[0];
+            let child = self
+                .children
+                .entry(head.to_string())
+                .or_insert_with(Node::new);
+            child.insert(&parts[1..], row);
+        }
+        fn count(&self) -> usize {
+            self.sessions.len() + self.children.values().map(|c| c.count()).sum::<usize>()
+        }
+    }
+    let mut root = Node::new();
+    for r in rows {
+        let parts: Vec<&str> = r
+            .dir
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        root.insert(&parts, r);
+    }
+    // 根节点：/（完整绝对路径的起点）
+    println!("/  ({} 个会话)", rows.len());
+    fn render(node: &Node, prefix: &str, out: &mut String) {
+        let n_children = node.children.len();
+        let n_sessions = node.sessions.len();
+        let total = n_children + n_sessions;
+        let mut idx = 0usize;
+        for (name, child) in &node.children {
+            idx += 1;
+            let last = idx == total;
+            let branch = if last { "└── " } else { "├── " };
+            out.push_str(&format!(
+                "{prefix}{branch}{}/  ({} 个会话)\n",
+                name,
+                child.count()
+            ));
+            let next_prefix = format!("{prefix}{}", if last { "    " } else { "│   " });
+            render(child, &next_prefix, out);
+        }
+        for r in &node.sessions {
+            idx += 1;
+            let last = idx == total;
+            let branch = if last { "└── " } else { "├── " };
+            let att = if r.attached_count > 1 {
+                format!("attached={}", r.attached_count)
+            } else if r.attached {
+                "attached".into()
+            } else {
+                "detached".into()
+            };
+            let detail = if r.detail.is_empty() {
+                String::new()
+            } else {
+                format!("  {}", r.detail)
+            };
+            out.push_str(&format!(
+                "{prefix}{branch}{}  [{}]{}  {}  mode={}  {}  {}\n",
+                r.session,
+                r.state.label(),
+                detail,
+                r.launcher,
+                r.mode,
+                att,
+                r.age
+            ));
+        }
+    }
+    let mut out = String::new();
+    render(&root, "", &mut out);
+    print!("{out}");
+}
+
 fn row_cells(r: &ListRow) -> Vec<String> {
     vec![
         r.state.label().to_string(),
@@ -501,7 +594,13 @@ fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
         }
         return Ok(0);
     }
-    print_list_human(&rows);
+    // 默认树形展示（--all 与当前目录都按目录树）；--plain/--json 不受影响；--tree 显式强制。
+    let use_tree = args.tree || !args.plain;
+    if use_tree {
+        print_list_tree(&rows);
+    } else {
+        print_list_human(&rows);
+    }
     Ok(0)
 }
 
@@ -2371,6 +2470,7 @@ fn cmd_tui(ctx: &mut Ctx, force_tui: bool) -> i32 {
                 all: true,
                 all_tmux: false,
                 plain: false,
+                tree: false,
             },
         );
         return 0;
@@ -2390,6 +2490,7 @@ fn cmd_tui(ctx: &mut Ctx, force_tui: bool) -> i32 {
                         all: true,
                         all_tmux: false,
                         plain: false,
+                        tree: false,
                     },
                 );
                 0

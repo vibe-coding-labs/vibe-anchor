@@ -100,6 +100,9 @@ pub struct ListArgs {
     /// 显示管道友好的 TSV
     #[arg(long)]
     pub plain: bool,
+    /// 树形展示（按目录层级；--all 时默认树形）
+    #[arg(long)]
+    pub tree: bool,
 }
 
 #[derive(Args, Debug, Clone)]
