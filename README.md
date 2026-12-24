@@ -84,10 +84,10 @@ vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话
 
 ### Claude Code 状态栏里的托管标记
 
-`claude-code-status-skills` 的状态栏脚本已扩展：vibe-anchor 启动脚本 export 了 `VIBE_ANCHOR_SESSION=va-...`，状态栏第二段（启动器名）会自动追加 `[va]` 标记：
+`claude-code-status-skills` 的状态栏脚本已扩展：vibe-anchor 启动脚本 export 了 `VIBE_ANCHOR_SESSION=va-...`，状态栏第二段（启动器名）会自动追加 ` [va]` 标记（中间有空格）：
 
 ```
-example-model | cc-agent-003[va] | shop-web | ...
+example-model | cc-agent-003 [va] | shop-web | ...
 ```
 
 非托管会话没有 `[va]`（如 `cc-agent-003 | foo`）。兜底也识别 `TMUX` 指向 `/tmp/tmux-<uid>/va` 的会话；可用 `STATUSBAR_ANCHOR_MARK` 改标记文本。修改在 `~/github/vibe-coding-labs/claude-code-status-skills`（已安装到 `~/.claude/statusbar-git-link.sh`，冒烟测试 15/15）。
@@ -102,11 +102,12 @@ example-model | cc-agent-003[va] | shop-web | ...
    `--dry-run` 只看不动；可挂 cron / systemd timer（如每分钟），JSON 输出 `--json`。
 2. **时间盒 Stop hook `~/.claude/hooks/timebox-guard.sh`**（本机已有，全局 Stop 挂载）：激活后没跑满 N 分钟不许停——
    `printf '60\n目标描述\n' > ~/.claude/timebox-active`（取消 `rm ~/.claude/timebox-active`），自带 `MAX_BLOCKS=60` 防死循环。
-3. **Ralph Loop 插件**（`claude-plugins-official/ralph-loop`，未启用）：Stop hook 在会话退出时把同一 prompt 喂回，直到输出 completion promise 或达到 `--max-iterations`；用 `/ralph-loop "任务" --completion-promise DONE --max-iterations 50`，`/cancel-ralph` 取消。
-4. **Claude Code 内置后台会话**：`claude --bg` + `claude agents` / `claude attach <id>` / `claude logs <id>` / `claude respawn <id>`，可 `--resume` 续跑。
-5. **`vibe-anchor run <目标> --compact "任务"`**：等空闲（或 `/compact` 后）投递任务，适合脚本/定时批量推进。
-6. **`/loop`（内置技能，若当前版本提供）**：在会话内定期重发命令；注意长 loop 要配 `autoCompactWindow`（见上）否则会撞上下文上限。
-7. **会话级 webhook/自动驱动**：vibe-focus / AreYouWorking 已挂的 hook（Stop/UserPromptSubmit/SessionStart）可做外部编排，但不会替 Claude 继续跑。
+3. **goal-mode 插件（已安装启用，`/goal-mode:*` 斜线命令）**：来自 `lokafinnsw/claude-code-goal-mode`（Better Goal，v3.0.9）。提供 `/goal-mode:goal-plan "任务"` → `goal-approve-plan` → `goal-start --max-iter N --token-budget N --time-budget 8h`，由 Stop hook 驱动多轮执行直到验收标准全部有证据或预算耗尽；状态存项目 `.claude/goals/active/`（可跨 `/clear`/压缩/重开会话）；还有 `goal-status`、`goal-pause`/`goal-resume`、`goal-abandon`、`goal-clear`、`goal-help`。无 active goal 时 Stop hook 为空操作，不影响普通会话。新开会话/`/reload-plugins` 后斜线列表可见。与内置 `/goal` 可共存（它是插件命名空间命令，不会与 `/goal` 冲突）。
+4. **Ralph Loop 插件**（`claude-plugins-official/ralph-loop`，未启用）：Stop hook 在会话退出时把同一 prompt 喂回，直到输出 completion promise 或达到 `--max-iterations`；用 `/ralph-loop "任务" --completion-promise DONE --max-iterations 50`，`/cancel-ralph` 取消。
+5. **Claude Code 内置后台会话**：`claude --bg` + `claude agents` / `claude attach <id>` / `claude logs <id>` / `claude respawn <id>`，可 `--resume` 续跑。
+6. **`vibe-anchor run <目标> --compact "任务"`**：等空闲（或 `/compact` 后）投递任务，适合脚本/定时批量推进。
+7. **`/loop`（内置技能，若当前版本提供）**：在会话内定期重发命令；注意长 loop 要配 `autoCompactWindow`（见上）否则会撞上下文上限。
+8. **会话级 webhook/自动驱动**：vibe-focus / AreYouWorking 已挂的 hook（Stop/UserPromptSubmit/SessionStart）可做外部编排，但不会替 Claude 继续跑。
 
 ### 终端体验（每个锚定会话都按正常终端配置）
 
