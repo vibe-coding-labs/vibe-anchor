@@ -48,7 +48,7 @@ impl Drop for RawMode {
     }
 }
 
-/// 非阻塞读一个按键；超时返回 None。方向键返回 "\x1b[A" 等。
+/// 非阻塞读一个按键；超时返回 None。方向键/翻页键返回完整转义序列（如 "\x1b[A"、"\x1b[5~"）。
 pub fn read_key(tty: &mut File, timeout_ms: u64) -> Result<Option<String>, String> {
     let mut buf = [0u8; 1];
     let start = std::time::Instant::now();
@@ -63,17 +63,56 @@ pub fn read_key(tty: &mut File, timeout_ms: u64) -> Result<Option<String>, Strin
             Ok(_) => {
                 let b = buf[0];
                 if b == 0x1b {
-                    // 可能是方向键，等后续字节（30ms 内没有就当作单独 Esc）
+                    // 可能是 CSI/SS3 序列，等后续字节（30ms 内没有就当作单独 Esc）
                     let mut seq = vec![b];
                     let more = std::time::Instant::now();
-                    while seq.len() < 3 && more.elapsed() < Duration::from_millis(30) {
+                    while more.elapsed() < Duration::from_millis(30) {
                         let mut b2 = [0u8; 1];
                         match tty.read(&mut b2) {
-                            Ok(n) if n > 0 => seq.push(b2[0]),
+                            Ok(n) if n > 0 => {
+                                seq.push(b2[0]);
+                                let last = *seq.last().unwrap();
+                                if seq.len() >= 2 {
+                                    let second = seq[1];
+                                    if second == b'[' {
+                                        // CSI：直到 final byte 0x40..=0x7e
+                                        if (0x40..=0x7e).contains(&last) && seq.len() >= 3 {
+                                            break;
+                                        }
+                                    } else if second == b'O' {
+                                        if seq.len() >= 3 {
+                                            break;
+                                        }
+                                    } else {
+                                        break;
+                                    }
+                                }
+                            }
                             _ => {}
                         }
                     }
                     return Ok(Some(String::from_utf8_lossy(&seq).into_owned()));
+                }
+                if b >= 0x80 {
+                    // UTF-8 多字节字符：按首字节确定长度
+                    let need = if b >= 0xf0 {
+                        4
+                    } else if b >= 0xe0 {
+                        3
+                    } else {
+                        2
+                    };
+                    let mut bytes = vec![b];
+                    let more = std::time::Instant::now();
+                    while bytes.len() < need && more.elapsed() < Duration::from_millis(30) {
+                        let mut b2 = [0u8; 1];
+                        if let Ok(n) = tty.read(&mut b2) {
+                            if n > 0 {
+                                bytes.push(b2[0]);
+                            }
+                        }
+                    }
+                    return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
                 }
                 return Ok(Some((b as char).to_string()));
             }
