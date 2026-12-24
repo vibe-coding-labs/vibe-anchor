@@ -287,6 +287,9 @@ fn auto_reconcile(ctx: &Ctx) {
                 },
                 last_activity: String::new(),
                 last_attached_at: 0,
+                active_secs: 0,
+                last_sample_at: 0,
+                last_state: String::new(),
             });
             changed = true;
         }
@@ -302,23 +305,24 @@ fn auto_reconcile(ctx: &Ctx) {
 
 fn print_list_human(rows: &[ListRow]) {
     let headers = [
-        "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "AGE", "SESSION", "DIR",
+        "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "AGE", "DURATION", "ACTIVE", "LAST",
+        "SESSION", "DIR",
     ];
     // 带边框的表格：DIR 列按终端宽折行（不截断），绝对路径完整可见。
     let term_w = term_columns().max(120);
-    // 边框与内边距：9 列 * (2 空格 + 1 竖线) + 1 = 9*3+1 = 28
-    let overhead = 28usize;
-    let fixed_w: usize = 8 + 16 + 18 + 6 + 8 + 8 + 36;
-    let dir_w = term_w.saturating_sub(overhead + fixed_w).max(30);
-    let cap = [10usize, 18, 18, 6, 8, 8, 40, dir_w];
+    // 边框与内边距：11 列 * (2 空格 + 1 竖线) + 1 = 34
+    let overhead = 34usize;
+    let fixed_w: usize = 8 + 10 + 18 + 6 + 8 + 7 + 9 + 9 + 19 + 36;
+    let dir_w = term_w.saturating_sub(overhead + fixed_w).max(36);
+    let cap = [8usize, 10, 18, 6, 8, 7, 9, 9, 19, 36, dir_w];
     let mut widths: Vec<usize> = headers.iter().map(|h| util::display_width(h)).collect();
     for r in rows {
         let vals = row_cells(r);
-        for (i, v) in vals.iter().enumerate().take(7) {
+        for (i, v) in vals.iter().enumerate().take(10) {
             widths[i] = widths[i].max(util::display_width(v)).min(cap[i]);
         }
     }
-    widths[7] = dir_w;
+    widths[10] = dir_w;
 
     let border = |left: &str, mid: &str, right: &str| -> String {
         let mut b = String::new();
@@ -345,7 +349,10 @@ fn print_list_human(rows: &[ListRow]) {
     };
 
     println!("{}", border("┌", "┬", "┐"));
-    println!("{}", row_line(&headers.iter().map(|h| h.to_string()).collect::<Vec<_>>()));
+    println!(
+        "{}",
+        row_line(&headers.iter().map(|h| h.to_string()).collect::<Vec<_>>())
+    );
     println!("{}", border("├", "┼", "┤"));
     for r in rows {
         let vals = row_cells(r);
@@ -353,7 +360,7 @@ fn print_list_human(rows: &[ListRow]) {
             .iter()
             .enumerate()
             .map(|(i, v)| {
-                if i == 7 {
+                if i == 10 {
                     util::wrap_width(v, widths[i])
                 } else {
                     vec![util::truncate_width(v, widths[i])]
@@ -449,14 +456,17 @@ fn print_list_tree(rows: &[ListRow]) {
                 format!("  {}", r.detail)
             };
             out.push_str(&format!(
-                "{prefix}{branch}{}  [{}]{}  {}  mode={}  {}  {}\n",
+                "{prefix}{branch}{}  [{}]{}  {}  mode={}  {}  age={}  dur={}  active={}  last={}\n",
                 r.session,
                 r.state.label(),
                 detail,
                 r.launcher,
                 r.mode,
                 att,
-                r.age
+                r.age,
+                r.duration,
+                r.active,
+                r.last_active
             ));
         }
     }
@@ -479,6 +489,9 @@ fn row_cells(r: &ListRow) -> Vec<String> {
             "no".into()
         },
         r.age.clone(),
+        r.duration.clone(),
+        r.active.clone(),
+        r.last_active.clone(),
         r.session.clone(),
         r.dir.clone(),
     ]
@@ -505,6 +518,12 @@ pub(crate) struct ListRow {
     pub(crate) attached: bool,
     pub(crate) attached_count: u32,
     pub(crate) age: String,
+    /// 会话持续时间（从创建到现在）
+    pub(crate) duration: String,
+    /// 累计活跃时间（working 状态累计）
+    pub(crate) active: String,
+    /// 最后活跃北京时间（YYYY-MM-DD HH:MM:SS）
+    pub(crate) last_active: String,
     pub(crate) session: String,
     pub(crate) dir: String,
     pub(crate) status_line: String,
@@ -524,10 +543,36 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
         } else {
             p.current_command.clone()
         };
+        let now = now_secs();
         let age = match st.idle_since {
-            Some(t) => util::human_duration(now_secs() - t),
-            None => util::human_duration(now_secs() - p.created),
+            Some(t) => util::human_duration(now - t),
+            None => util::human_duration(now - p.created),
         };
+        let duration = util::human_duration(now - p.created);
+        // 累计活跃时间：从 registry 读，按「上次采样到现在的间隔」在 working 时累加
+        let mut reg = Registry::load();
+        let (active_secs, last_active) = {
+            let rec = reg.get_mut(&p.session);
+            let mut active = 0i64;
+            let mut last = p.activity;
+            if let Some(rec) = rec {
+                active = rec.active_secs;
+                if rec.last_sample_at > 0 && rec.last_state == "working" {
+                    let delta = (now - rec.last_sample_at).max(0);
+                    active += delta;
+                }
+                rec.active_secs = active;
+                rec.last_sample_at = now;
+                rec.last_state = st.state.label().to_string();
+                if rec.last_attached_at > last {
+                    last = rec.last_attached_at;
+                }
+            }
+            (active, last)
+        };
+        let _ = reg.save();
+        let active = util::human_duration(active_secs);
+        let last_active = util::fmt_time(last_active);
         rows.push(ListRow {
             state: st.state,
             detail: st.detail,
@@ -536,6 +581,9 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
             attached: p.attached,
             attached_count: p.attached_count,
             age,
+            duration,
+            active,
+            last_active,
             session: p.session.clone(),
             dir,
             status_line: st.status_line,
@@ -583,6 +631,9 @@ fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
                     "attached": r.attached,
                     "attached_count": r.attached_count,
                     "age": r.age,
+                    "duration": r.duration,
+                    "active": r.active,
+                    "last_active": r.last_active,
                     "status_line": r.status_line,
                     "pane_dead": r.pane_dead,
                     "dead_status": r.dead_status,
@@ -609,7 +660,7 @@ fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
     if args.plain {
         for r in &rows {
             println!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
                 r.session,
                 r.state.label(),
                 r.detail,
@@ -618,7 +669,10 @@ fn cmd_list(ctx: &mut Ctx, args: ListArgs) -> Result<i32, String> {
                 r.attached,
                 r.attached_count,
                 r.age,
-                r.dir
+                r.dir,
+                r.duration,
+                r.active,
+                r.last_active
             );
         }
         return Ok(0);
@@ -936,6 +990,9 @@ fn tmux_start(
         created_at: now_secs(),
         last_activity: String::new(),
         last_attached_at: 0,
+        active_secs: 0,
+        last_sample_at: 0,
+        last_state: String::new(),
     });
     reg.save()?;
     ctx.tmux.session_pid(name)

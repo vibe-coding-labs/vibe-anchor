@@ -20,6 +20,15 @@ pub struct SessionRec {
     pub last_activity: String,
     #[serde(default)]
     pub last_attached_at: i64,
+    /// 累计活跃秒数（working 状态期间累加）
+    #[serde(default)]
+    pub active_secs: i64,
+    /// 上次采样时间（用于计算两次 list/ensure 之间的活跃增量）
+    #[serde(default)]
+    pub last_sample_at: i64,
+    /// 上次采样时的状态（working / idle / ...）
+    #[serde(default)]
+    pub last_state: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
