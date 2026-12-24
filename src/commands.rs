@@ -2753,18 +2753,19 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
         true,
         launch::state_dir().display().to_string(),
     ));
-    let hook_installed = ctx
+    // 老版本只装过「恢复 mode」的 hook；新版还要在最后一个客户端离开时恢复 goal，缺 human-detach 视为过期。
+    let hook_cmd = ctx
         .tmux
         .run(&["show-options", "-g", "client-detached"])
-        .map(|h| h.contains("va_mode"))
-        .unwrap_or(false);
+        .unwrap_or_default();
+    let hook_installed = hook_cmd.contains("va_mode") && hook_cmd.contains("human-detach");
     lines.push((
         "client-detached-hook".into(),
         hook_installed,
         if hook_installed {
-            "已安装：脱离 attach 时自动恢复 mode".into()
+            "已安装：脱离 attach 时自动恢复 mode 与 goal".into()
         } else {
-            "未安装：运行 va doctor --fix 或任意 attach 后自动安装".into()
+            "未安装/已过期：运行 va doctor --fix 或任意 attach 后自动安装".into()
         },
     ));
     let builtins = ["claude", "cc-opencode", "cc-agent", "cc-code"];
