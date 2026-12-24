@@ -207,7 +207,13 @@ vibe-anchor doctor [--fix]      # 体检：tmux、claude、61 个 cc-* 启动器
 vibe-anchor config              # 当前生效配置
 ```
 
-直接敲 `va`（无参数，交互终端）进入 TUI：`↑↓/jk` 选择、`Enter` 接管、`n` 新建（填 `目录 启动器`）、`s` 发 `continue`、`h` 切 hold/auto、`p` 出 PNG、`r` 刷新、`q` 退出。
+直接敲 `va`（无参数，交互终端）进入 TUI：
+
+- **两种视图**：`v` 切换 **行视图**（平铺表格：STATE/DETAIL/LAUNCHER/MODE/ATT/AGE/DUR/ACTIVE/LAST/SESSION）与 **树形视图**（按目录层级分组：`▾ / → ▾ tmp/ → ▾ va5proj/ → ▾ sub/ → · va-xxx`，目录节点显示该目录下会话数）。
+- **树形视图折叠/展开**：`←` 折叠当前目录（已折叠则跳到父目录）、`→` 展开（已展开则进第一个子项）、`Space` 或 `Enter` 在目录上切换折叠/展开（在会话上 `Enter` 接管、`Space` 也接管）、`z` 全部折叠/全部展开。
+- **翻页与滚动**：`↑↓/jk` 选择、`PgUp/PgDn` 按可见行数翻页、`g/G` 首尾；标题右侧显示位置 `[start-end/total]`（如 `[276-304/304]`）。几百个会话时自动放慢刷新（>150 个 2.5s、>60 个 1.5s、否则 700ms），抓屏并发化。
+- **过滤**：`/` 输入关键字（匹配 session/dir/launcher/state），两种视图都生效；`Esc` 清除。
+- 其他：`Enter` 接管、`s` 发 `continue`、`h` 切 hold/auto、`d` 分离、`x` 关闭（`y` 确认）、`p` 出 PNG、`n` 新建（填 `目录 启动器`）、`r` 刷新、`q` 退出。
 
 ## 在 Claude Code 子会话里用 `va`
 

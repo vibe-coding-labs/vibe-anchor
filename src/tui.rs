@@ -1,8 +1,11 @@
 //! 交互 TUI：/dev/tty 原始模式 + ANSI 绘制。
+//! 两种视图：行视图（平铺表格）与树形视图（按目录层级分组，目录可折叠/展开），`v` 切换。
 //! 表格化列表（表头/对齐列/滚动/过滤）+ 选中会话预览 + 顶部状态统计 + 底部提示栏。
-//! 按键：↑↓/jk 选择 · PgUp/PgDn 翻页 · g/G 首尾 · Enter 接管 · s 发 continue · h 切 hold/auto
-//!       d 分离 · x 关闭(确认) · p 截图 · n 新建 · / 过滤 · Esc 清除过滤 · r 刷新 · q 退出
+//! 按键：↑↓/jk 选择 · PgUp/PgDn 翻页 · g/G 首尾 · v 切换行/树视图 · ←→/Space 折叠展开（树）· z 全部折叠/展开
+//!       Enter 接管 · s 发 continue · h 切 hold/auto · d 分离 · x 关闭(确认) · p 截图 · n 新建
+//!       / 过滤 · Esc 清除过滤 · r 刷新 · q 退出
 
+use std::collections::{BTreeMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::process::Command;
@@ -54,7 +57,47 @@ enum Action {
     New(String, String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ViewMode {
+    Row,
+    Tree,
+}
+
+impl ViewMode {
+    fn label(self) -> &'static str {
+        match self {
+            ViewMode::Row => "行视图",
+            ViewMode::Tree => "树形视图",
+        }
+    }
+}
+
+/// 当前视图里的一行可选条目。
+#[derive(Clone)]
+enum Item {
+    /// 会话（`row` 是 ui.rows 的下标）
+    Session { row: usize, depth: usize },
+    /// 目录节点（树形视图）
+    Dir {
+        path: String,
+        name: String,
+        depth: usize,
+        count: usize,
+        collapsed: bool,
+    },
+}
+
+impl Item {
+    fn key(&self, rows: &[ListRow]) -> String {
+        match self {
+            Item::Session { row, .. } => format!("s:{}", rows[*row].session),
+            Item::Dir { path, .. } => format!("d:{path}"),
+        }
+    }
+}
+
 struct UiState {
+    view: ViewMode,
     selected: usize,
     offset: usize,
     filter: String,
@@ -65,11 +108,18 @@ struct UiState {
     preview: Vec<String>,
     preview_for: String,
     preview_at: Option<Instant>,
+    /// 树形视图里折叠的目录（完整路径）
+    collapsed: HashSet<String>,
+    /// 刷新后按 key 恢复选中项（避免 700ms 刷新时选中项跳走）
+    sel_key: Option<String>,
+    /// 本轮刚刷新过数据：需要按 sel_key 恢复选中项
+    pending_restore: bool,
 }
 
 impl UiState {
     fn new() -> Self {
         UiState {
+            view: ViewMode::Row,
             selected: 0,
             offset: 0,
             filter: String::new(),
@@ -80,6 +130,9 @@ impl UiState {
             preview: Vec::new(),
             preview_for: String::new(),
             preview_at: None,
+            collapsed: HashSet::new(),
+            sel_key: None,
+            pending_restore: false,
         }
     }
 }
@@ -95,13 +148,112 @@ fn matches_filter(r: &ListRow, f: &str) -> bool {
         || r.state.label().contains(&f)
 }
 
+// ---------------------------------------------------------------------------
+// 树形视图：按目录层级分组
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct TreeNode {
+    children: BTreeMap<String, TreeNode>,
+    /// 该目录直接挂的会话（ui.rows 下标）
+    sessions: Vec<usize>,
+}
+
+impl TreeNode {
+    fn count(&self) -> usize {
+        self.sessions.len() + self.children.values().map(|c| c.count()).sum::<usize>()
+    }
+}
+
+fn build_tree(rows: &[ListRow], filtered: &[usize]) -> TreeNode {
+    let mut root = TreeNode::default();
+    for &i in filtered {
+        let parts: Vec<&str> = rows[i]
+            .dir
+            .trim_start_matches('/')
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let mut cur = &mut root;
+        for p in parts {
+            cur = cur.children.entry(p.to_string()).or_default();
+        }
+        cur.sessions.push(i);
+    }
+    root
+}
+
+fn flatten_tree(
+    node: &TreeNode,
+    path: &str,
+    name: &str,
+    depth: usize,
+    collapsed: &HashSet<String>,
+    out: &mut Vec<Item>,
+) {
+    let is_collapsed = collapsed.contains(path);
+    out.push(Item::Dir {
+        path: path.to_string(),
+        name: name.to_string(),
+        depth,
+        count: node.count(),
+        collapsed: is_collapsed,
+    });
+    if is_collapsed {
+        return;
+    }
+    for (cname, child) in &node.children {
+        let cpath = if path == "/" {
+            format!("/{cname}")
+        } else {
+            format!("{path}/{cname}")
+        };
+        flatten_tree(child, &cpath, cname, depth + 1, collapsed, out);
+    }
+    for &i in &node.sessions {
+        out.push(Item::Session {
+            row: i,
+            depth: depth + 1,
+        });
+    }
+}
+
+fn build_items(ui: &UiState, filtered: &[usize]) -> Vec<Item> {
+    match ui.view {
+        ViewMode::Row => filtered
+            .iter()
+            .map(|&i| Item::Session { row: i, depth: 0 })
+            .collect(),
+        ViewMode::Tree => {
+            let root = build_tree(&ui.rows, filtered);
+            let mut out = Vec::new();
+            flatten_tree(&root, "/", "/", 0, &ui.collapsed, &mut out);
+            out
+        }
+    }
+}
+
+/// 列表可见行数（顶部标题 1 + 表头 1 + 底部提示 1 + 预览面板 8）。
+fn list_height(h: usize, has_rows: bool) -> usize {
+    let preview_h = if has_rows { 8 } else { 0 };
+    h.saturating_sub(1 + 1 + 1 + preview_h).max(1)
+}
+
 fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
     let mut ui = UiState::new();
 
     loop {
+        // 会话多时放慢刷新（每次刷新要抓所有 pane 的屏幕）
+        let refresh_ms = if ui.rows.len() > 150 {
+            2500
+        } else if ui.rows.len() > 60 {
+            1500
+        } else {
+            REFRESH_MS
+        };
         if ui
             .last_refresh
-            .map(|t| t.elapsed() >= Duration::from_millis(REFRESH_MS))
+            .map(|t| t.elapsed() >= Duration::from_millis(refresh_ms))
             .unwrap_or(true)
         {
             ctx.registry = crate::store::Registry::load();
@@ -109,6 +261,7 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
             let managed: Vec<_> = panes.into_iter().filter(|p| p.is_managed()).collect();
             ui.rows = commands::build_rows(ctx, &managed);
             ui.last_refresh = Some(Instant::now());
+            ui.pending_restore = true;
         }
         let filtered: Vec<usize> = ui
             .rows
@@ -117,13 +270,28 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
             .filter(|(_, r)| matches_filter(r, &ui.filter))
             .map(|(i, _)| i)
             .collect();
-        if filtered.is_empty() {
-            ui.selected = 0;
-        } else if ui.selected >= filtered.len() {
-            ui.selected = filtered.len() - 1;
+        let items = build_items(&ui, &filtered);
+        // 刷新后按 key 恢复选中项（会话按 session 名、目录按路径）；只在刚刷新时恢复一次，
+        // 否则用户刚按 PgDn/G 移动的选中项会被旧 key 拉回去。
+        if ui.pending_restore {
+            ui.pending_restore = false;
+            if let Some(k) = &ui.sel_key {
+                if let Some(pos) = items.iter().position(|it| it.key(&ui.rows) == *k) {
+                    ui.selected = pos;
+                }
+            }
         }
+        if items.is_empty() {
+            ui.selected = 0;
+        } else if ui.selected >= items.len() {
+            ui.selected = items.len() - 1;
+        }
+        let sel_item = items.get(ui.selected).cloned();
+        let sel_row: Option<&ListRow> = match &sel_item {
+            Some(Item::Session { row, .. }) => ui.rows.get(*row),
+            _ => None,
+        };
         // 选中会话的预览（最多每 1s 刷新一次）
-        let sel_row = filtered.get(ui.selected).and_then(|i| ui.rows.get(*i));
         if let Some(r) = sel_row {
             let need = ui.preview_for != r.session
                 || ui
@@ -147,7 +315,7 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
             ui.preview_for.clear();
         }
 
-        draw(&ui, &filtered)?;
+        draw(&ui, &items)?;
         let Some(key) = term::read_key(tty, 250)? else {
             continue;
         };
@@ -166,31 +334,137 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
             ui.confirm_kill = None;
             continue;
         }
+        let (_, term_h) = term::size();
+        let page = list_height(term_h, !items.is_empty());
+        // 切换视图/过滤/折叠全部时选中项归零，不能被旧 items 的 sel_key 覆盖
+        let mut reset_sel_key = false;
         match key.as_str() {
             "q" | "\x03" => return Ok(Action::Quit),
+            "v" => {
+                ui.view = match ui.view {
+                    ViewMode::Row => ViewMode::Tree,
+                    ViewMode::Tree => ViewMode::Row,
+                };
+                ui.selected = 0;
+                ui.offset = 0;
+                ui.sel_key = None;
+                ui.pending_restore = false;
+                reset_sel_key = true;
+                ui.message = format!("切换到{}", ui.view.label());
+            }
             "k" | "\x1b[A" => {
                 ui.selected = ui.selected.saturating_sub(1);
             }
             "j" | "\x1b[B" => {
-                if ui.selected + 1 < filtered.len() {
+                if ui.selected + 1 < items.len() {
                     ui.selected += 1;
                 }
             }
             "\x1b[5~" | "\x1b[6~" => {
-                let page = 10usize;
                 if key == "\x1b[5~" {
                     ui.selected = ui.selected.saturating_sub(page);
                 } else {
-                    ui.selected = (ui.selected + page).min(filtered.len().saturating_sub(1));
+                    ui.selected = (ui.selected + page).min(items.len().saturating_sub(1));
                 }
             }
             "g" => ui.selected = 0,
-            "G" => ui.selected = filtered.len().saturating_sub(1),
-            "\r" | "\n" => {
-                if let Some(r) = sel_row {
+            "G" => ui.selected = items.len().saturating_sub(1),
+            // 树形视图：← 折叠（已折叠/会话则跳到父目录），→ 展开（已展开则进第一个子项）
+            "\x1b[D" => {
+                if ui.view == ViewMode::Tree {
+                    if let Some(Item::Dir {
+                        path, collapsed, ..
+                    }) = sel_item.clone()
+                    {
+                        if !collapsed {
+                            ui.collapsed.insert(path);
+                            ui.message = "已折叠".into();
+                        } else if let Some(parent) = parent_path(&path) {
+                            if let Some(pos) = items.iter().position(|it| match it {
+                                Item::Dir { path: p, .. } => *p == parent,
+                                _ => false,
+                            }) {
+                                ui.selected = pos;
+                            }
+                        }
+                    } else if let Some(Item::Session { depth, .. }) = sel_item.clone() {
+                        if depth > 0 {
+                            // 跳到所属目录节点
+                            if let Some(Item::Dir { path, .. }) = items
+                                .iter()
+                                .take(ui.selected)
+                                .rev()
+                                .find(|it| matches!(it, Item::Dir { .. }))
+                            {
+                                let p = path.clone();
+                                if let Some(pos) = items.iter().position(|it| match it {
+                                    Item::Dir { path, .. } => *path == p,
+                                    _ => false,
+                                }) {
+                                    ui.selected = pos;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "\x1b[C" => {
+                if ui.view == ViewMode::Tree {
+                    if let Some(Item::Dir {
+                        path, collapsed, ..
+                    }) = sel_item.clone()
+                    {
+                        if collapsed {
+                            ui.collapsed.remove(&path);
+                            ui.message = "已展开".into();
+                        } else if ui.selected + 1 < items.len() {
+                            // 进第一个子项
+                            ui.selected += 1;
+                        }
+                    }
+                }
+            }
+            " " => {
+                if let Some(Item::Dir { path, .. }) = sel_item.clone() {
+                    if !ui.collapsed.remove(&path) {
+                        ui.collapsed.insert(path);
+                    }
+                } else if let Some(r) = sel_row {
                     return Ok(Action::Attach(r.session.clone()));
                 }
             }
+            "z" => {
+                if ui.view == ViewMode::Tree {
+                    if ui.collapsed.is_empty() {
+                        // 全部折叠：只留根节点展开，折叠所有子目录
+                        let root = build_tree(&ui.rows, &filtered);
+                        for (name, child) in &root.children {
+                            collect_dirs(child, &format!("/{name}"), &mut ui.collapsed);
+                        }
+                        ui.message = "已折叠全部目录".into();
+                    } else {
+                        ui.collapsed.clear();
+                        ui.message = "已展开全部目录".into();
+                    }
+                    ui.selected = 0;
+                    ui.sel_key = None;
+                    ui.pending_restore = false;
+                    reset_sel_key = true;
+                }
+            }
+            "\r" | "\n" => match &sel_item {
+                Some(Item::Dir { path, .. }) => {
+                    if !ui.collapsed.remove(path) {
+                        ui.collapsed.insert(path.clone());
+                    }
+                }
+                Some(Item::Session { .. }) => {
+                    if let Some(r) = sel_row {
+                        return Ok(Action::Attach(r.session.clone()));
+                    }
+                }
+                None => {}
+            },
             "s" => {
                 if let Some(r) = sel_row {
                     let name = r.session.clone();
@@ -225,6 +499,8 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
                 if let Some(r) = sel_row {
                     ui.confirm_kill = Some(r.session.clone());
                     ui.message = format!("确认关闭 {}？按 y 确认，其它键取消", r.session);
+                } else if matches!(sel_item, Some(Item::Dir { .. })) {
+                    ui.message = "目录节点不能直接关闭：选中里面的会话再按 x".into();
                 }
             }
             "p" => {
@@ -265,6 +541,9 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
                 if let Some(l) = line {
                     ui.filter = l.trim().to_string();
                     ui.selected = 0;
+                    ui.sel_key = None;
+                    ui.pending_restore = false;
+                    reset_sel_key = true;
                     ui.message = if ui.filter.is_empty() {
                         "已清除过滤".into()
                     } else {
@@ -276,6 +555,9 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
                 if !ui.filter.is_empty() {
                     ui.filter.clear();
                     ui.selected = 0;
+                    ui.sel_key = None;
+                    ui.pending_restore = false;
+                    reset_sel_key = true;
                     ui.message = "已清除过滤".into();
                 }
             }
@@ -285,6 +567,33 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
             }
             _ => {}
         }
+        // 记录当前选中项，供下一次刷新后恢复（视图/过滤切换时已重置，不覆盖）
+        if !reset_sel_key {
+            ui.sel_key = items.get(ui.selected).map(|it| it.key(&ui.rows));
+        }
+    }
+}
+
+fn parent_path(path: &str) -> Option<String> {
+    if path == "/" {
+        return None;
+    }
+    match path.rfind('/') {
+        Some(0) => Some("/".into()),
+        Some(i) => Some(path[..i].to_string()),
+        None => None,
+    }
+}
+
+fn collect_dirs(node: &TreeNode, path: &str, out: &mut HashSet<String>) {
+    for (name, child) in &node.children {
+        let cpath = if path == "/" {
+            format!("/{name}")
+        } else {
+            format!("{path}/{name}")
+        };
+        out.insert(cpath.clone());
+        collect_dirs(child, &cpath, out);
     }
 }
 
@@ -298,7 +607,7 @@ fn state_color(s: State) -> &'static str {
     }
 }
 
-fn draw(ui: &UiState, filtered: &[usize]) -> Result<(), String> {
+fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
     let mut out = std::io::stdout();
     let (w, h) = term::size();
     let mut buf = String::new();
@@ -315,48 +624,22 @@ fn draw(ui: &UiState, filtered: &[usize]) -> Result<(), String> {
             State::Unknown => cnt[4] += 1,
         }
     }
-    let title = format!(
-        " vibe-anchor  共 {} 个会话  ● working {}  ● idle {}  ● waiting {}  ● dead {}",
+    let mut title_line = format!(
+        " vibe-anchor  共 {} 个会话  ● working {}  ● idle {}  ● waiting {}  ● dead {}  [{}]",
         ui.rows.len(),
         cnt[0],
         cnt[1],
         cnt[2],
-        cnt[3]
+        cnt[3],
+        ui.view.label()
     );
-    let mut title_line = title;
     if !ui.filter.is_empty() {
         title_line.push_str(&format!("  / {}", ui.filter));
     }
-    buf.push_str(&format!(
-        "\x1b[1m{}\x1b[0m\r\n",
-        util::truncate_width(&title_line, w.saturating_sub(1))
-    ));
 
-    // 表格列宽（按终端宽自适应）
-    let cols = [7usize, 10, 16, 4, 3, 7, 7, 7, 19];
-    let fixed: usize = cols.iter().sum::<usize>() + cols.len() + 1;
-    let sess_w = w.saturating_sub(fixed + 2).max(16);
-    let header = format!(
-        " {:<7} {:<10} {:<16} {:<4} {:<3} {:<7} {:<7} {:<7} {:<19} {:<sess_w$}",
-        "STATE",
-        "DETAIL",
-        "LAUNCHER",
-        "MODE",
-        "ATT",
-        "AGE",
-        "DUR",
-        "ACTIVE",
-        "LAST",
-        "SESSION",
-        sess_w = sess_w
-    );
-    buf.push_str(&format!(
-        "\x1b[7m{}\x1b[0m\r\n",
-        util::truncate_width(&header, w.saturating_sub(1))
-    ));
-
-    // 布局：顶部 1 行 + 表头 1 行 + 底部提示 1 行 + 预览面板（有选中时 8 行）
-    let preview_h = if filtered.is_empty() { 0 } else { 8 };
+    // 布局：顶部 1 行 + 表头 1 行 + 底部提示 1 行 + 预览面板（有选中会话时 8 行）
+    let has_sel_session = matches!(items.get(ui.selected), Some(Item::Session { .. }));
+    let preview_h = if has_sel_session { 8 } else { 0 };
     let list_h = h.saturating_sub(1 + 1 + 1 + preview_h).max(1);
 
     // 滚动：保证选中项在可见窗口内
@@ -367,9 +650,50 @@ fn draw(ui: &UiState, filtered: &[usize]) -> Result<(), String> {
     if ui.selected >= offset + list_h {
         offset = ui.selected + 1 - list_h;
     }
-    let offset = offset.min(filtered.len().saturating_sub(list_h));
+    let offset = offset.min(items.len().saturating_sub(list_h));
 
-    if filtered.is_empty() {
+    // 位置指示 [start-end/total]
+    if !items.is_empty() {
+        let end = (offset + list_h).min(items.len());
+        title_line.push_str(&format!("  [{}-{}/{}]", offset + 1, end, items.len()));
+    }
+    buf.push_str(&format!(
+        "\x1b[1m{}\x1b[0m\r\n",
+        util::truncate_width(&title_line, w.saturating_sub(1))
+    ));
+
+    // 表头（行视图：表格列；树形视图：层级说明）
+    if ui.view == ViewMode::Row {
+        let cols = [7usize, 10, 16, 4, 3, 7, 7, 7, 19];
+        let fixed: usize = cols.iter().sum::<usize>() + cols.len() + 1;
+        let sess_w = w.saturating_sub(fixed + 2).max(16);
+        let header = format!(
+            " {:<7} {:<10} {:<16} {:<4} {:<3} {:<7} {:<7} {:<7} {:<19} {:<sess_w$}",
+            "STATE",
+            "DETAIL",
+            "LAUNCHER",
+            "MODE",
+            "ATT",
+            "AGE",
+            "DUR",
+            "ACTIVE",
+            "LAST",
+            "SESSION",
+            sess_w = sess_w
+        );
+        buf.push_str(&format!(
+            "\x1b[7m{}\x1b[0m\r\n",
+            util::truncate_width(&header, w.saturating_sub(1))
+        ));
+    } else {
+        let header = " 目录（←→/Space 折叠展开 · z 全部）  会话（Enter 接管 · x 关闭）";
+        buf.push_str(&format!(
+            "\x1b[7m{}\x1b[0m\r\n",
+            util::truncate_width(header, w.saturating_sub(1))
+        ));
+    }
+
+    if items.is_empty() {
         if ui.rows.is_empty() {
             buf.push_str("  还没有锚定会话。按 n 新建一个。\r\n");
         } else {
@@ -379,41 +703,84 @@ fn draw(ui: &UiState, filtered: &[usize]) -> Result<(), String> {
             ));
         }
     }
-    for (vis, idx) in filtered.iter().enumerate().skip(offset).take(list_h) {
-        let r = &ui.rows[*idx];
+    for (vis, idx) in items.iter().enumerate().skip(offset).take(list_h) {
         let sel = vis == ui.selected;
-        let att = if r.attached_count > 1 {
-            format!("AT{}", r.attached_count)
-        } else if r.attached {
-            "AT".into()
-        } else {
-            "--".into()
+        let line = match idx {
+            Item::Session { row, depth } => {
+                let r = &ui.rows[*row];
+                let att = if r.attached_count > 1 {
+                    format!("AT{}", r.attached_count)
+                } else if r.attached {
+                    "AT".into()
+                } else {
+                    "--".into()
+                };
+                if ui.view == ViewMode::Row {
+                    let cols = [7usize, 10, 16, 4, 3, 7, 7, 7, 19];
+                    let fixed: usize = cols.iter().sum::<usize>() + cols.len() + 1;
+                    let sess_w = w.saturating_sub(fixed + 2).max(16);
+                    format!(
+                        " {:<7} {:<10} {:<16} {:<4} {:<3} {:<7} {:<7} {:<7} {:<19} {:<sess_w$}",
+                        util::truncate_width(r.state.label(), 7),
+                        util::truncate_width(&r.detail, 10),
+                        util::truncate_width(&r.launcher, 16),
+                        util::truncate_width(&r.mode, 4),
+                        util::truncate_width(&att, 3),
+                        util::truncate_width(&r.age, 7),
+                        util::truncate_width(&r.duration, 7),
+                        util::truncate_width(&r.active, 7),
+                        util::truncate_width(&r.last_active, 19),
+                        util::truncate_width(&r.session, sess_w),
+                        sess_w = sess_w
+                    )
+                } else {
+                    let indent = "  ".repeat(*depth);
+                    format!(
+                        " {indent}· {}  [{}]  {}  mode={}  {}  age={}  last={}",
+                        r.session,
+                        r.state.label(),
+                        r.launcher,
+                        r.mode,
+                        att,
+                        r.age,
+                        r.last_active
+                    )
+                }
+            }
+            Item::Dir {
+                name,
+                depth,
+                count,
+                collapsed,
+                ..
+            } => {
+                let indent = "  ".repeat(*depth);
+                let arrow = if *collapsed { "▸" } else { "▾" };
+                let label = if name == "/" {
+                    "/".to_string()
+                } else {
+                    format!("{name}/")
+                };
+                format!(" {indent}{arrow} {label}  ({count} 个会话)")
+            }
         };
-        let line = format!(
-            " {:<7} {:<10} {:<16} {:<4} {:<3} {:<7} {:<7} {:<7} {:<19} {:<sess_w$}",
-            util::truncate_width(r.state.label(), 7),
-            util::truncate_width(&r.detail, 10),
-            util::truncate_width(&r.launcher, 16),
-            util::truncate_width(&r.mode, 4),
-            util::truncate_width(&att, 3),
-            util::truncate_width(&r.age, 7),
-            util::truncate_width(&r.duration, 7),
-            util::truncate_width(&r.active, 7),
-            util::truncate_width(&r.last_active, 19),
-            util::truncate_width(&r.session, sess_w),
-            sess_w = sess_w
-        );
         let line = util::truncate_width(&line, w.saturating_sub(1));
         if sel {
             buf.push_str(&format!("\x1b[7m{}\x1b[0m\r\n", line));
+        } else if let Item::Session { row, .. } = idx {
+            buf.push_str(&format!(
+                "{}{}\x1b[0m\r\n",
+                state_color(ui.rows[*row].state),
+                line
+            ));
         } else {
-            buf.push_str(&format!("{}{}\x1b[0m\r\n", state_color(r.state), line));
+            buf.push_str(&format!("\x1b[36m{}\x1b[0m\r\n", line));
         }
     }
 
     // 预览面板：选中会话的最近几行屏幕 + 完整路径
-    if let Some(idx) = filtered.get(ui.selected) {
-        let r = &ui.rows[*idx];
+    if let Some(Item::Session { row, .. }) = items.get(ui.selected) {
+        let r = &ui.rows[*row];
         buf.push_str(&format!(
             "\x1b[2m{}\x1b[0m\r\n",
             util::truncate_width(
@@ -446,9 +813,12 @@ fn draw(ui: &UiState, filtered: &[usize]) -> Result<(), String> {
     let hint = if let Some(p) = &ui.confirm_kill {
         format!("确认关闭 {p}？y 确认 · 其它键取消")
     } else if !ui.message.is_empty() {
-        format!("{}  ·  q 退出 · / 过滤 · r 刷新", ui.message)
+        format!(
+            "{}  ·  v 视图 · ←→/Space 折叠展开 · PgUp/PgDn 翻页 · q 退出",
+            ui.message
+        )
     } else {
-        "↑↓/jk 选择 · PgUp/PgDn 翻页 · Enter 接管 · s continue · h hold/auto · d 分离 · x 关闭 · p 截图 · n 新建 · / 过滤 · q 退出".to_string()
+        "↑↓/jk 选择 · PgUp/PgDn 翻页 · v 行/树视图 · ←→/Space 折叠展开 · Enter 接管 · s continue · h hold/auto · d 分离 · x 关闭 · p 截图 · n 新建 · / 过滤 · q 退出".to_string()
     };
     buf.push_str(&format!(
         "\x1b[{};1H\x1b[2K\x1b[7m {}\x1b[0m",
@@ -495,9 +865,8 @@ fn prompt_line(tty: &mut File, label: &str, initial: &str) -> Result<Option<Stri
 mod tests {
     use super::*;
 
-    #[test]
-    fn filter_matches() {
-        let r = ListRow {
+    fn row(session: &str, dir: &str) -> ListRow {
+        ListRow {
             state: State::Working,
             detail: "运行中".into(),
             launcher: "cc-opencode-001".into(),
@@ -508,17 +877,61 @@ mod tests {
             duration: "1m".into(),
             active: "1m".into(),
             last_active: "2026-12-24 00:00:00".into(),
-            session: "va-foo-1".into(),
-            dir: "/home/x/foo".into(),
+            session: session.into(),
+            dir: dir.into(),
             status_line: String::new(),
             pane_dead: false,
             dead_status: None,
             activity: 0,
-        };
+        }
+    }
+
+    #[test]
+    fn filter_matches() {
+        let r = row("va-foo-1", "/home/x/foo");
         assert!(matches_filter(&r, ""));
         assert!(matches_filter(&r, "foo"));
         assert!(matches_filter(&r, "OPENCODE"));
         assert!(matches_filter(&r, "working"));
         assert!(!matches_filter(&r, "zzz"));
+    }
+
+    #[test]
+    fn tree_groups_and_collapses() {
+        let rows = vec![
+            row("va-a-1", "/home/x/alpha"),
+            row("va-a-2", "/home/x/alpha"),
+            row("va-b-1", "/home/x/beta"),
+        ];
+        let filtered: Vec<usize> = (0..rows.len()).collect();
+        let root = build_tree(&rows, &filtered);
+        assert_eq!(root.count(), 3);
+        let mut out = Vec::new();
+        flatten_tree(&root, "/", "/", 0, &HashSet::new(), &mut out);
+        // 根 + home + x + alpha + 2 会话 + beta + 1 会话 = 8
+        assert_eq!(out.len(), 8);
+        // 折叠 /home/x：只剩 根 + home + x
+        let mut collapsed = HashSet::new();
+        collapsed.insert("/home/x".to_string());
+        let mut out2 = Vec::new();
+        flatten_tree(&root, "/", "/", 0, &collapsed, &mut out2);
+        assert_eq!(out2.len(), 3);
+        assert!(
+            matches!(&out2[2], Item::Dir { path, collapsed: true, count: 3, .. } if path == "/home/x")
+        );
+    }
+
+    #[test]
+    fn parent_paths() {
+        assert_eq!(parent_path("/home/x/alpha").as_deref(), Some("/home/x"));
+        assert_eq!(parent_path("/home").as_deref(), Some("/"));
+        assert_eq!(parent_path("/"), None);
+    }
+
+    #[test]
+    fn list_height_accounts_for_preview() {
+        assert_eq!(list_height(30, true), 30 - 1 - 1 - 1 - 8);
+        assert_eq!(list_height(30, false), 30 - 3);
+        assert_eq!(list_height(5, true), 1);
     }
 }

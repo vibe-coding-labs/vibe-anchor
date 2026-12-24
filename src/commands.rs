@@ -534,8 +534,14 @@ pub(crate) struct ListRow {
 
 pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
     let mut rows = Vec::new();
+    // 一次并发抓所有 pane 的屏幕（几百个会话时把 N 次串行 tmux RTT 压到 1 个量级）
+    let ids: Vec<String> = pm.iter().map(|p| p.pane_id.clone()).collect();
+    let screens = ctx.tmux.capture_many(&ids);
+    // registry 只读写一次（之前每行 load+save 一次，300 会话 = 600 次文件 IO）
+    let mut reg = Registry::load();
+    let mut reg_dirty = false;
     for p in pm {
-        let screen = ctx.tmux.capture(&p.session).unwrap_or_default();
+        let screen = screens.get(&p.pane_id).cloned().unwrap_or_default();
         let st = status::classify(p, &screen);
         let dir = dir_of(p);
         let launcher = if !p.va_launcher.is_empty() {
@@ -550,7 +556,6 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
         };
         let duration = util::human_duration(now - p.created);
         // 累计活跃时间：从 registry 读，按「上次采样到现在的间隔」在 working 时累加
-        let mut reg = Registry::load();
         let (active_secs, last_active) = {
             let rec = reg.get_mut(&p.session);
             let mut active = 0i64;
@@ -567,10 +572,10 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
                 if rec.last_attached_at > last {
                     last = rec.last_attached_at;
                 }
+                reg_dirty = true;
             }
             (active, last)
         };
-        let _ = reg.save();
         let active = util::human_duration(active_secs);
         let last_active = util::fmt_time(last_active);
         rows.push(ListRow {
@@ -591,6 +596,9 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
             dead_status: p.dead_status,
             activity: p.activity,
         });
+    }
+    if reg_dirty {
+        let _ = reg.save();
     }
     rows.sort_by(|a, b| b.activity.cmp(&a.activity));
     rows
@@ -1254,7 +1262,9 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
         }
     );
     eprintln!("  键盘 copy-mode：C-b [（或 C-a [）进入，y 复制（走 OSC52 进终端剪贴板）");
-    eprintln!("  回看多屏：PageUp / PageDown（或 C-b [ 后 PageUp/PageDown，q 退出）");
+    eprintln!(
+        "  回看多屏：PageUp / PageDown 翻 tmux 历史（滚轮滚的是终端自身回滚缓冲）；C-b [ 进 copy-mode，q 退出"
+    );
     eprintln!("  关闭会话：vc kill <会话> -y（或 TUI 里选中按 x 确认）");
     let _ = std::io::stderr().flush();
 }
@@ -1264,7 +1274,7 @@ const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux disp
 
 /// client-attached：客户端进入会话时在底部显示一条操作提示（几秒后自动消失）。
 /// 解决「进去之后不知道怎么退出 / 怎么杀会话」的问题。
-const ATTACH_HINT_HOOK_CMD: &str = r##"display-message -d 6000 '离开：Ctrl-z 或 Ctrl-b d · 关闭：vc kill <会话> -y · 回看：PageUp/PageDown 或 C-b ['"##;
+const ATTACH_HINT_HOOK_CMD: &str = r##"display-message -d 6000 '离开：Ctrl-z 或 Ctrl-b d · 关闭：vc kill <会话> -y · 回看：PageUp/PageDown（tmux 历史）或 C-b ['"##;
 
 /// detach hook / 其他 tmux run-shell 里需要调用的 vibe-anchor 可执行文件路径。
 fn va_bin_path() -> String {

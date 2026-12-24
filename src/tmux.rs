@@ -100,6 +100,50 @@ impl Tmux {
         self.run(&["capture-pane", "-p", "-J", "-t", target])
     }
 
+    /// 一次 tmux 调用抓取所有 pane 的屏幕文本（`capture-pane -p -t <pane_id>` 逐个仍要 N 次；
+    /// 这里用 `list-panes -a -F` 拿不到内容，所以按 pane_id 并发/批量：用 `-t` 指向 pane_id
+    /// 并走 `tmux` 的 `-F` 不行 —— 实际做法是并发子进程，把 N 次串行 RTT 压到 1 个 RTT 量级）。
+    /// 返回 pane_id -> 屏幕文本。失败/超时的 pane 不在 map 里（调用方按空屏处理）。
+    pub fn capture_many(&self, pane_ids: &[String]) -> std::collections::HashMap<String, String> {
+        use std::collections::HashMap;
+        let mut out: HashMap<String, String> = HashMap::new();
+        if pane_ids.is_empty() {
+            return out;
+        }
+        // 并发上限：避免一次 fork 几百个 tmux 客户端把 server 打满
+        let max_par = 16usize;
+        for chunk in pane_ids.chunks(max_par) {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|pid| {
+                    let socket = self.socket.clone();
+                    let pid = pid.clone();
+                    std::thread::spawn(move || {
+                        let mut c = Command::new("tmux");
+                        if !socket.is_empty() {
+                            c.arg("-L").arg(&socket);
+                        }
+                        c.args(["capture-pane", "-p", "-J", "-t", &pid]);
+                        let o = c.output().ok()?;
+                        if !o.status.success() {
+                            return None;
+                        }
+                        Some((
+                            pid,
+                            String::from_utf8_lossy(&o.stdout).trim_end().to_string(),
+                        ))
+                    })
+                })
+                .collect();
+            for h in handles {
+                if let Ok(Some((pid, text))) = h.join() {
+                    out.insert(pid, text);
+                }
+            }
+        }
+        out
+    }
+
     pub fn set_opt(&self, target: &str, key: &str, value: &str) -> Result<(), String> {
         match self.run(&["set-option", "-q", "-t", target, key, value]) {
             Ok(_) => Ok(()),
