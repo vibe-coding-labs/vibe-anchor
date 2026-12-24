@@ -876,6 +876,21 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
     // 等待 Claude 界面就绪（最多 8 秒），便于紧接着 attach
     let _ = wait_ready(ctx, &name, Duration::from_secs(8));
 
+    // 这个目录有 pursuing 的 goal、并且刚起来的会话里没有别人在推（detached）：
+    // 直接把「立即开工」那一条续跑指令发进去。SessionStart 上下文只在会话启动时注入一次，
+    // 交互式 claude 起来后会停在空提示符等输入，不发这一条就永远不动。
+    // 人类 attach 不会走到这里（attach 会先 pause_for_human），所以不会和人抢输入。
+    if !args.hold && args.no_attach {
+        if let Some(prompt) = crate::goal::kickoff_if_pursuing(std::path::Path::new(&dir)) {
+            let _ = ctx.tmux.send_text(&name, &prompt);
+            std::thread::sleep(Duration::from_millis(150));
+            let _ = ctx.tmux.send_enter(&name);
+            if !ctx.json {
+                println!("  ↪ 已向会话投递 vibe-goal 开工指令（该目录有 pursuing 的 goal）");
+            }
+        }
+    }
+
     if ctx.json {
         println!(
             "{}",
@@ -909,7 +924,42 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn tmux_start(
+/// 仅供 goal rotate 之类没有 Ctx 的地方使用：用一个临时 Ctx（tmux + registry）调用 tmux_start。
+pub(crate) fn tmux_start_with_cfg(
+    cfg: &Config,
+    name: &str,
+    dir: &str,
+    cols: u16,
+    rows: u16,
+    envs: &[(String, String)],
+    launcher_name: &str,
+    launcher_cmd: &str,
+    extra_args: &[String],
+    hold: bool,
+    script_path: &std::path::Path,
+) -> Result<u32, String> {
+    let ctx = Ctx {
+        cfg: cfg.clone(),
+        tmux: Tmux::from_config(cfg),
+        registry: Registry::load(),
+        json: false,
+    };
+    tmux_start(
+        &ctx,
+        name,
+        dir,
+        cols,
+        rows,
+        envs,
+        launcher_name,
+        launcher_cmd,
+        extra_args,
+        hold,
+        script_path,
+    )
+}
+
+pub(crate) fn tmux_start(
     ctx: &Ctx,
     name: &str,
     dir: &str,
@@ -1192,7 +1242,19 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
     let _ = std::io::stderr().flush();
 }
 
-const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux display-message -p -t "$s" "#{session_attached}"); m=$(tmux show-options -t "$s" -q -v @va_mode); if [ "$a" = 0 ] && [ "$m" = hold ]; then p=$(tmux show-options -t "$s" -q -v @va_prev_mode); [ -z "$p" ] && p=auto; tmux set-option -t "$s" @va_mode "$p"; tmux set-option -t "$s" @va_prev_mode ""; fi'"##;
+/// client-detached：最后一个客户端离开后恢复 mode，并在该目录 goal 因人类接管暂停时自动 resume。
+const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux display-message -p -t "$s" "#{session_attached}"); m=$(tmux show-options -t "$s" -q -v @va_mode); if [ "$a" = 0 ]; then if [ "$m" = hold ]; then p=$(tmux show-options -t "$s" -q -v @va_prev_mode); [ -z "$p" ] && p=auto; tmux set-option -t "$s" @va_mode "$p"; tmux set-option -t "$s" @va_prev_mode ""; fi; d=$(tmux show-options -t "$s" -q -v @va_dir); [ -n "$d" ] && "'"__VA_BIN__"'" goal human-detach --dir "$d" >/dev/null 2>&1 || true; fi'"##;
+
+/// detach hook / 其他 tmux run-shell 里需要调用的 vibe-anchor 可执行文件路径。
+fn va_bin_path() -> String {
+    let local = std::path::PathBuf::from(crate::util::home_dir()).join(".local/bin/vibe-anchor");
+    if local.exists() {
+        return local.to_string_lossy().to_string();
+    }
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "vibe-anchor".into())
+}
 
 /// 在 va 自己的 tmux server 上把 root 表的 C-z 绑成 detach-client：
 /// attach 里按 Ctrl-z 只分离自己这个客户端（会话继续跑，mode 由 hook 恢复）。
@@ -1214,9 +1276,12 @@ fn install_detach_hook(ctx: &Ctx, _name: &str) {
             return; // 已安装
         }
     }
-    let _ = ctx
-        .tmux
-        .run(&["set-hook", "-g", "client-detached", DETACH_HOOK_CMD]);
+    let _ = ctx.tmux.run(&[
+        "set-hook",
+        "-g",
+        "client-detached",
+        &DETACH_HOOK_CMD.replace("__VA_BIN__", &va_bin_path()),
+    ]);
 }
 
 fn attach_session(
@@ -1318,6 +1383,20 @@ fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
         }
         let _ = ctx.tmux.attach_session_raw(&name);
         return Ok(0);
+    }
+    // 人类要接管了：先把这个目录里跑了很久的 goal 暂停，避免 Stop hook 和人在同一个终端里抢输入。
+    if args.dry_run {
+        let dir = dir_of(&r.pane);
+        if crate::goal::load_state(std::path::Path::new(&dir))
+            .map(|g| g.lifecycle == crate::goal::L_PURSUING)
+            .unwrap_or(false)
+        {
+            println!("[dry-run] goal pause（human-attached）@ {dir}");
+        }
+    } else if let Some(gid) =
+        crate::goal::pause_for_human(std::path::Path::new(&dir_of(&r.pane)), &name)
+    {
+        eprintln!("⏸ 接管会话 {name}：该目录的 goal（{gid}）已暂停，离开后自动恢复。");
     }
     let cur_mode = ctx.tmux.get_opt(&name, tmux::OPT_MODE);
     if args.dry_run {
@@ -2585,9 +2664,12 @@ fn cmd_reconcile(ctx: &mut Ctx, args: ReconcileArgs) -> Result<i32, String> {
 
 fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
     if args.fix {
-        let _ = ctx
-            .tmux
-            .run(&["set-hook", "-g", "client-detached", DETACH_HOOK_CMD]);
+        let _ = ctx.tmux.run(&[
+            "set-hook",
+            "-g",
+            "client-detached",
+            &DETACH_HOOK_CMD.replace("__VA_BIN__", &va_bin_path()),
+        ]);
         install_ctrl_z_detach(ctx);
         let _ = ctx.tmux.run(&["set-option", "-g", "mouse", "on"]);
         if ctx

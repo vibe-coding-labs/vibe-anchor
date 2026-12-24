@@ -143,9 +143,11 @@ impl Tmux {
         };
         let mut panes = Vec::new();
         for line in out.lines() {
-            let f: Vec<&str> = line.split('\t').collect();
-            if f.len() < 20 {
-                continue;
+            // 末尾的空字段（如未设置 @va_created）会被 run() 的 trim_end 吃掉，
+            // 这里补空串到 20 列，避免半初始化的会话（手工建 / 老版本建的）被整条丢掉。
+            let mut f: Vec<&str> = line.split('\t').collect();
+            while f.len() < 20 {
+                f.push("");
             }
             panes.push(PaneInfo {
                 session: f[0].into(),

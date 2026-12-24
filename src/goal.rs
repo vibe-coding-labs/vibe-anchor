@@ -51,6 +51,62 @@ pub struct Task {
     pub evidence: Vec<Evidence>,
     #[serde(default)]
     pub block_reason: String,
+    /// validate 需要连续通过多少轮，才允许自动记第 1 条验收标准（0 = 用默认值 2）
+    #[serde(default)]
+    pub min_validate_rounds: u32,
+    /// validate 最近连续通过的轮数（失败即清零）
+    #[serde(default)]
+    pub validate_passes: u32,
+}
+
+/// validate 连续通过的默认门槛：至少 2 轮，避免「跑一次测试就当全部验收通过」。
+pub const DEFAULT_MIN_VALIDATE_ROUNDS: u32 = 2;
+
+impl Task {
+    pub fn min_validate_rounds_eff(&self) -> u32 {
+        if self.min_validate_rounds == 0 {
+            DEFAULT_MIN_VALIDATE_ROUNDS
+        } else {
+            self.min_validate_rounds
+        }
+    }
+}
+
+/// 已覆盖的验收标准序号集合。
+pub fn covered_criteria(t: &Task) -> BTreeSet<usize> {
+    t.evidence
+        .iter()
+        .filter(|e| e.criterion >= 1)
+        .map(|e| e.criterion)
+        .collect()
+}
+
+/// 把一次 validate 结果应用到任务上。
+///
+/// 关键约束：validate 通过只说明「构建/测试是绿的」，不能证明每条验收标准都真的做到。
+/// 因此通过只自动记 **criterion 1**（且必须连续通过 `min_validate_rounds_eff()` 轮），
+/// criterion >= 2 必须由 agent 用 `goal evidence --criterion N` 或 `<evidence .../>` 标签逐条给证据。
+pub fn apply_validate(task: &mut Task, ok: Option<String>, now: i64) -> &'static str {
+    match ok {
+        Some(note) => {
+            task.validate_passes = task.validate_passes.saturating_add(1);
+            let need = task.min_validate_rounds_eff();
+            let covered = covered_criteria(task);
+            if task.criteria.is_empty() || covered.contains(&1) || task.validate_passes < need {
+                return "passed";
+            }
+            task.evidence.push(Evidence {
+                ts: now,
+                criterion: 1,
+                note: format!("validate 连续通过 {} 轮：{note}", task.validate_passes),
+            });
+            "recorded-c1"
+        }
+        None => {
+            task.validate_passes = 0;
+            "failed"
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -106,10 +162,41 @@ pub struct GoalState {
     pub history: Vec<HistoryEntry>,
     #[serde(default)]
     pub stop_hook_driver: bool,
+    /// 连续被 Stop hook 顶回来的轮数（有实质进展就清零），用于防死循环
+    #[serde(default)]
+    pub consecutive_blocks: u32,
+    /// 最近一次实质进展（记证据 / 通过 validate / 完成任务）的时间
+    #[serde(default)]
+    pub last_progress_at: i64,
+    /// 暂停原因来源：human-attached / auto-stalled / ""（人工 pause）
+    #[serde(default)]
+    pub paused_by: String,
 }
+
+/// 连续 block 超过这个数且长时间没有实质进展 → 放行并提示需要人
+pub const MAX_CONSECUTIVE_BLOCKS: u32 = 30;
+/// 长时间无进展的定义（秒）
+pub const NO_PROGRESS_SECS: i64 = 45 * 60;
+/// transcript 超过这个体量就建议 rotate（换新会话、重新基线，保住 goal）
+pub const ROTATE_BYTES: u64 = 40 * 1024 * 1024;
 
 fn default_version() -> u32 {
     1
+}
+
+/// `--dir <路径>` 参数（pause/resume/status 等需要在指定项目目录上操作时用）。
+fn take_dir_arg(rest: &[String]) -> Result<PathBuf, String> {
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        if a == "--dir" || a == "-d" {
+            let v = it.next().ok_or("--dir 需要跟路径")?;
+            return Ok(PathBuf::from(v));
+        }
+        if let Some(v) = a.strip_prefix("--dir=") {
+            return Ok(PathBuf::from(v));
+        }
+    }
+    project_dir()
 }
 
 pub fn project_dir() -> Result<PathBuf, String> {
@@ -143,6 +230,12 @@ pub fn save_state(dir: &Path, st: &GoalState) -> Result<(), String> {
     std::fs::write(&tmp, text).map_err(|e| format!("写 goal state 失败：{e}"))?;
     std::fs::rename(&tmp, state_path(dir)).map_err(|e| format!("更新 goal state 失败：{e}"))?;
     Ok(())
+}
+
+/// 有实质进展：清零连续 block 计数并刷新进展时间（防死循环判断用）。
+fn mark_progress(st: &mut GoalState) {
+    st.consecutive_blocks = 0;
+    st.last_progress_at = now_secs();
 }
 
 fn push_history(st: &mut GoalState, event: &str, note: &str) {
@@ -367,7 +460,23 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
             val = val,
         ));
         if !t.criteria.is_empty() {
-            out.push_str(&format!("      验收标准：{}\n", t.criteria.join(" | ")));
+            let covered = covered_criteria(t);
+            let mut parts: Vec<String> = Vec::new();
+            for (i, c) in t.criteria.iter().enumerate() {
+                let n = i + 1;
+                parts.push(format!(
+                    "{}#{n} {c}",
+                    if covered.contains(&n) { "✓" } else { "·" }
+                ));
+            }
+            out.push_str(&format!("      验收标准：{}\n", parts.join(" | ")));
+            if !t.validate.is_empty() {
+                out.push_str(&format!(
+                    "      validate 连续通过：{}/{} 轮\n",
+                    t.validate_passes,
+                    t.min_validate_rounds_eff()
+                ));
+            }
         }
         if !t.evidence.is_empty() {
             out.push_str(&format!("      证据：{} 条\n", t.evidence.len()));
@@ -468,7 +577,13 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         }
     }
     if !t.validate.is_empty() {
-        p.push_str(&format!("验证命令（validate）：{}\n", t.validate));
+        let need = t.min_validate_rounds_eff();
+        p.push_str(&format!(
+            "验证命令（validate）：{}（连续通过 {}/{} 轮才允许自动记 #1；criterion≥2 仍须逐条真证据）\n",
+            t.validate,
+            t.validate_passes.min(need * 10),
+            need
+        ));
     }
     let all_ev: Vec<String> = t
         .evidence
@@ -505,14 +620,39 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
             }
         }
     ));
+    // 上下文体检：transcript 体量是「还剩多少上下文余量」最直接的可观测代理
+    let transcript_bytes = std::fs::metadata(&st.transcript_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let rotate_hint = transcript_bytes >= ROTATE_BYTES;
+    p.push_str(&format!(
+        "上下文：transcript {} MiB（rotate 阈值 {} MiB，block 计数 {}/{}{}）\n",
+        transcript_bytes / (1024 * 1024),
+        ROTATE_BYTES / (1024 * 1024),
+        st.consecutive_blocks,
+        MAX_CONSECUTIVE_BLOCKS,
+        if rotate_hint {
+            "，已超阈值：先把当前任务做完并记录证据，再按 rotate 指引换新会话"
+        } else {
+            ""
+        }
+    ));
+    if rotate_hint {
+        p.push_str(
+            "【上下文将满】先落证据/achieve 当前任务，然后运行 `vibe-anchor goal rotate`\n\
+（会重建当前目录会话并在新会话里继续同一 goal；goal 不会丢）。\n",
+        );
+    }
     p.push_str(
-        "\n【全自动模式】本轮直接推进实质工作（改代码/跑命令/验证），不要只汇报，不要向用户提问或等待确认，\n\
-不要停下来等待用户指示——Stop hook 会在你结束本轮后自动把你带回下一轮，直到目标达成或预算耗尽。\n\
+        "\n【全自动模式 · 立即执行】不要在回复里复述计划、不要询问、不要等用户确认。\n\
+本轮的唯一目标是最小可验证的一步：直接改代码 / 跑命令 / 执行验证。\n\
+Stop hook 会在你结束本轮后自动把你带回下一轮，直到目标达成或预算耗尽。\n\
 结束时：\n\
-1. 对每条验收标准记录证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`（或输出 `<evidence criterion=\"N\" note=\"...\"/>` 标签）；\n\
-2. 若当前任务全部验收通过：`vibe-anchor goal achieve`（引擎会切到下一个任务）；若 validate 命令通过，引擎也会自动记录证据并推进；\n\
-3. 若确实无法推进：`vibe-anchor goal block \"阻塞原因\"`；\n\
-4. 不要输出完成承诺除非所有标准都已验证。\n",
+1. 每完成一条验收标准就立即记证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`；\n\
+  （validate 通过只会自动记 #1，且要连续通过若干轮；#2 及以后必须你自己逐条给证据）\n\
+2. 当前任务每条标准都有证据后：`vibe-anchor goal achieve`；\n\
+3. 确实无法推进：`vibe-anchor goal block \"阻塞原因\"`；\n\
+4. 不要输出完成承诺，除非 status 已显示任务完成。\n",
     );
     p
 }
@@ -571,6 +711,9 @@ fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
         transcript_offset: 0,
         history: vec![],
         stop_hook_driver: true,
+        consecutive_blocks: 0,
+        last_progress_at: 0,
+        paused_by: String::new(),
     };
     let m = st.mission.clone();
     push_history(&mut st, "plan-created", &m);
@@ -595,6 +738,7 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let mut desc = String::new();
     let mut criteria: Vec<String> = Vec::new();
     let mut validate = String::new();
+    let mut rounds: u32 = 0;
     let mut id: Option<String> = None;
     let mut i = 0;
     while i < rest.len() {
@@ -619,6 +763,10 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
             "--validate" | "-v" => {
                 i += 1;
                 validate = rest.get(i).cloned().unwrap_or_default();
+            }
+            "--min-validate-rounds" | "--rounds" => {
+                i += 1;
+                rounds = rest.get(i).and_then(|s| s.trim().parse().ok()).unwrap_or(0);
             }
             "--id" => {
                 i += 1;
@@ -648,6 +796,8 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
         status: "pending".into(),
         evidence: vec![],
         block_reason: String::new(),
+        min_validate_rounds: rounds,
+        validate_passes: 0,
     });
     push_history(&mut st, "task-added", &tid);
     save_state(dir, &st)?;
@@ -747,6 +897,7 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
     for t in &mut st.tasks {
         t.status = "pending".into();
         t.block_reason.clear();
+        t.validate_passes = 0;
     }
     if !advance_cursor(&mut st) {
         return Err("没有 pending 任务".into());
@@ -767,6 +918,14 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
     println!(
         "goal 已开始（pursuing）：cursor={}\n预算：turns≤{} tokens≤{} minutes≤{}\nStop hook 会自动驱动每一轮；状态随时看 `vibe-anchor goal status`。",
         st.cursor, st.budget.turns_max, st.budget.tokens_max, st.budget.minutes_max
+    );
+    println!(
+        "\n⚡ 立即开工：现在就开始当前任务 {} 的第一步（读代码/改代码/跑命令），不要只复述计划、不要问用户。\n当前任务：{} — {}",
+        st.cursor,
+        st.cursor,
+        active_task_index(&st)
+            .map(|i| st.tasks[i].title.clone())
+            .unwrap_or_default()
     );
     println!(
         "提示：若当前会话的 Stop hook 续跑上限默认值过低，请用 vibe-claude 启动的会话（启动脚本已设置 {}={}）。",
@@ -790,6 +949,12 @@ fn transcript_path_for(dir: &Path, session_id: &str) -> Option<PathBuf> {
 
 fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    if st.lifecycle != L_PURSUING {
+        return Err(format!(
+            "goal 当前 lifecycle={}（不是 pursuing），不会记录证据。若刚被你接管过，先 `vibe-anchor goal resume`。",
+            st.lifecycle
+        ));
+    }
     let mut criterion = 0usize;
     let mut note_parts: Vec<String> = Vec::new();
     let mut i = 0;
@@ -824,6 +989,7 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
         note: note.clone(),
     });
     let tid = st.tasks[idx].id.clone();
+    mark_progress(&mut st);
     push_history(&mut st, "evidence", &format!("{tid} c{criterion}: {note}"));
     save_state(dir, &st)?;
     println!(
@@ -837,12 +1003,7 @@ fn task_achieved(st: &mut GoalState, idx: usize) -> bool {
     let t = &mut st.tasks[idx];
     // 验收门槛：有明确验收标准时，每条标准都必须有对应证据（criterion 1..=n）
     if !t.criteria.is_empty() {
-        let covered: BTreeSet<usize> = t
-            .evidence
-            .iter()
-            .filter(|e| e.criterion >= 1)
-            .map(|e| e.criterion)
-            .collect();
+        let covered = covered_criteria(t);
         let all: BTreeSet<usize> = (1..=t.criteria.len()).collect();
         if !all.is_subset(&covered) {
             return false;
@@ -875,17 +1036,29 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
             .filter(|(i, _)| !t.evidence.iter().any(|e| e.criterion == i + 1))
             .map(|(i, c)| format!("#{} {}", i + 1, c))
             .collect();
+        let vnote = if !t.validate.is_empty() && t.validate_passes < t.min_validate_rounds_eff() {
+            format!(
+                "\n另外 validate（`{}`）只连续通过 {}/{} 轮：先跑通并保住它（每轮 Stop hook 会自动执行一次）。",
+                t.validate,
+                t.validate_passes,
+                t.min_validate_rounds_eff()
+            )
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "任务 {} 不能标记完成：还有验收标准没有证据：{}（用 `vibe-anchor goal evidence --criterion N \"...\"` 补充）",
+            "任务 {} 不能标记完成：还有验收标准没有证据：{}（用 `vibe-anchor goal evidence --criterion N \"...\"` 补充）{}",
             t.id,
             if missing.is_empty() {
                 "需要至少一条证据".to_string()
             } else {
                 missing.join("；")
-            }
+            },
+            vnote
         ));
     }
     let done_id = st.tasks[idx].id.clone();
+    mark_progress(&mut st);
     push_history(&mut st, "task-achieved", &done_id);
     let next = advance_cursor(&mut st);
     if !next {
@@ -939,6 +1112,270 @@ fn cmd_block(dir: &Path, rest: &[String]) -> Result<i32, String> {
         id, reason, st.cursor
     );
     Ok(0)
+}
+
+/// 人类接管：把该目录 pursuing 的 goal 暂停（避免 Stop hook 和人抢终端）。
+/// 返回被暂停的 goal_id（本来就没在跑则返回 None）。
+pub fn pause_for_human(dir: &Path, session: &str) -> Option<String> {
+    let mut st = load_state(dir)?;
+    if st.lifecycle != L_PURSUING {
+        return None;
+    }
+    st.lifecycle = L_PAUSED.into();
+    st.budget.paused_at = now_secs();
+    st.paused_by = "human-attached".into();
+    let note = format!("human attach {session}");
+    push_history(&mut st, "human-attached", &note);
+    let _ = save_state(dir, &st);
+    Some(st.goal_id)
+}
+
+/// 最后一个客户端离开：若 goal 是「因为人类接管」而暂停的，自动恢复 pursuing。
+pub fn resume_if_human(dir: &Path) -> bool {
+    let mut st = match load_state(dir) {
+        Some(s) => s,
+        None => return false,
+    };
+    if st.lifecycle != L_PAUSED || st.paused_by != "human-attached" {
+        return false;
+    }
+    if st.budget.paused_at > 0 {
+        st.budget.paused_total_secs += (now_secs() - st.budget.paused_at).max(0);
+        st.budget.paused_at = 0;
+    }
+    st.lifecycle = L_PURSUING.into();
+    st.paused_by.clear();
+    push_history(&mut st, "human-released", "");
+    let _ = save_state(dir, &st);
+    true
+}
+
+/// rotate：上下文快满/会话卡死时，重建当前目录的托管会话，goal 原样继续。
+/// 步骤：清空 transcript 基线 → kill 旧会话 → 同 key 重建（启动脚本带 --continue，
+/// 会从磁盘上的对话历史恢复；goal 状态在 .vibe-anchor 里，不随会话丢失）。
+fn cmd_rotate(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let session = arg_value(rest, "--session");
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    if !matches!(st.lifecycle.as_str(), L_PURSUING | L_PAUSED) {
+        return Err(format!("当前 lifecycle={}，不需要 rotate", st.lifecycle));
+    }
+    if session.is_none() {
+        // 找这个目录当前活动会话（tmux 里 @va_dir 匹配）
+        let cfg = crate::config::Config::load()?;
+        let tmux = crate::tmux::Tmux::from_config(&cfg);
+        let dir_s = dir.to_string_lossy().to_string();
+        if let Some(p) = tmux
+            .list_panes()
+            .into_iter()
+            .find(|p| crate::commands::dir_of(p) == dir_s && p.is_managed() && !p.pane_dead)
+        {
+            return rotate_session(dir, &mut st, &p.session, &cfg);
+        }
+        return Err(
+            "找不到该目录的托管会话；用 `vibe-anchor new` 先建一个，或 --session 指定。".into(),
+        );
+    }
+    let name = session.unwrap();
+    let cfg = crate::config::Config::load()?;
+    rotate_session(dir, &mut st, &name, &cfg)
+}
+
+fn rotate_session(
+    dir: &Path,
+    st: &mut GoalState,
+    session: &str,
+    cfg: &crate::config::Config,
+) -> Result<i32, String> {
+    use crate::tmux::Tmux;
+    let tmux = Tmux::from_config(cfg);
+    // 1) 先记 rotate，清空 transcript 基线（新会话的 transcript 会是新文件）
+    st.transcript_path.clear();
+    st.transcript_offset = 0;
+    st.session_id.clear();
+    st.consecutive_blocks = 0;
+    let note = format!("rotate session {session}");
+    push_history(st, "rotate", &note);
+    save_state(dir, st)?;
+    // 2) 重建：kill 旧会话 → 先重建 tmux 会话（立刻活着），再按启动脚本重建 pane
+    //    （--continue 恢复磁盘对话历史；保证 vc 列表里这个会话始终在）
+    let reg = crate::store::Registry::load();
+    let rec = reg.get(session).cloned();
+    tmux.kill_session(session).ok();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    if let Some(rec) = rec {
+        let launcher = cfg.resolve_launcher(&rec.command)?;
+        // 3) 先建一个占位会话，确保 tmux session 存在（工具/列表立即可见）
+        let stub = vec![
+            ("PATH".to_string(), crate::launch::anchored_path()),
+            ("LANG".to_string(), crate::launch::anchored_lang()),
+            ("TERM".to_string(), "tmux-256color".into()),
+        ];
+        // 启动脚本按当前记录重建（目录改名后 rec.dir 已更新）
+        let script_path = crate::launch::run_script_path(&rec.session);
+        let script = crate::launch::render_script(
+            cfg,
+            &rec.session,
+            &rec.dir,
+            &rec.launcher,
+            &launcher.command,
+            &rec.args,
+        );
+        crate::launch::write_script(&script_path, &script)?;
+        match crate::commands::tmux_start_with_cfg(
+            cfg,
+            &rec.session,
+            &rec.dir,
+            cfg.tmux.cols.max(60),
+            cfg.tmux.rows.max(20),
+            &stub,
+            &rec.launcher,
+            &launcher.command,
+            &rec.args,
+            rec.mode == "hold",
+            &script_path,
+        ) {
+            Ok(_) => {}
+            Err(e) => return Err(format!("rotate 重建会话失败：{e}")),
+        }
+        // 新建的会话里 claude 已经按启动脚本跑起来（脚本含 --continue）
+    }
+    println!(
+        "goal {} 已 rotate：会话 {session} 重建完成，上下文从新文件重新计数，任务进度保留。",
+        st.goal_id
+    );
+    Ok(0)
+}
+
+/// `vibe-anchor start` 建好会话后的「立即开工」指令：目录里有 pursuing 的 goal 就给一条。
+/// 只发短指令（不开新轮次、不记 block），避免和 Stop hook 的续跑计数互相干扰。
+pub fn kickoff_if_pursuing(dir: &Path) -> Option<String> {
+    let st = load_state(dir)?;
+    if st.lifecycle != L_PURSUING || !st.stop_hook_driver {
+        return None;
+    }
+    let t = active_task_index(&st).map(|i| &st.tasks[i])?;
+    Some(format!(
+        "【vibe-goal 立即开工】当前任务 {}：{}。直接开始干活：读代码/改代码/跑命令，\
+不要复述计划、不要询问、不要等确认。完成一条验收标准就 `vibe-anchor goal evidence --criterion N \"…\"`，\
+全部有证据后 `vibe-anchor goal achieve`。",
+        t.id, t.title
+    ))
+}
+
+/// watchdog 用的续跑提示（发进会话里，让 Claude 继续干活）。
+pub fn watchdog_prompt(dir: &Path) -> Option<String> {
+    let st = load_state(dir)?;
+    if st.lifecycle != L_PURSUING || !st.stop_hook_driver {
+        return None;
+    }
+    Some(continuation_prompt(&st, now_secs()))
+}
+
+/// 一轮兜底：扫所有托管会话，找出 pursuing 的 goal 所在目录，按会话状态处理。
+/// - dead pane → 找一个同样跑着该 goal 的存活兄弟会话，标记 handoff；没有就报告（由 `vibe-anchor ensure` 重建）
+/// - idle 超阈值 → 投递续跑指令
+/// - waiting（权限弹窗）→ needs-human，不代答
+fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let _ = dir;
+    let stall = arg_value(rest, "--stall-secs")
+        .and_then(|v| v.parse::<i64>().ok())
+        .unwrap_or(600);
+    let once = rest.iter().any(|a| a == "--once") || !rest.iter().any(|a| a == "--loop");
+    let loop_mode = rest.iter().any(|a| a == "--loop");
+    let max_iters = if loop_mode {
+        arg_value(rest, "--iterations")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(0)
+    } else {
+        1
+    };
+    let _ = once;
+    let cfg = crate::config::Config::load()?;
+    let tmux = crate::tmux::Tmux::from_config(&cfg);
+    let reg = crate::store::Registry::load();
+    let mut iter = 0u32;
+    loop {
+        iter += 1;
+        let now = now_secs();
+        let panes = tmux.list_panes();
+        let mut out: Vec<serde_json::Value> = Vec::new();
+        let mut seen_dirs: Vec<String> = Vec::new();
+        // 同一个目录可能有多条 registry 记录（历史遗留 / 多会话）：优先取活着的那个，
+        // 全部已死才报 dead —— 否则死记录会把正在跑的兄弟会话挡掉。
+        let mut recs: Vec<&crate::store::SessionRec> = reg.sessions.iter().collect();
+        recs.sort_by_key(|r| {
+            let alive = panes
+                .iter()
+                .find(|p| p.session == r.session)
+                .map(|p| !p.pane_dead)
+                .unwrap_or(false);
+            !alive
+        });
+        for rec in recs {
+            let g = match load_state(std::path::Path::new(&rec.dir)) {
+                Some(g) if g.lifecycle == L_PURSUING && g.stop_hook_driver => g,
+                _ => continue,
+            };
+            let pane = panes.iter().find(|p| p.session == rec.session);
+            if seen_dirs.contains(&rec.dir) {
+                // 该目录已经由另一条（更靠前的、活着的）记录处理过了
+                continue;
+            }
+            seen_dirs.push(rec.dir.clone());
+            let (action, note) = match pane {
+                Some(p) if p.pane_dead => (
+                    "dead",
+                    "会话已死：请用 `vibe-anchor ensure` 重启；goal 状态保留".to_string(),
+                ),
+                Some(p) => {
+                    let screen = tmux.capture(&rec.session).unwrap_or_default();
+                    let st = crate::status::classify(p, &screen);
+                    let age = now - p.activity.max(p.va_hook_at);
+                    match st.state {
+                        crate::status::State::Waiting => {
+                            ("needs-human", "有确认弹窗，不自动回答".to_string())
+                        }
+                        crate::status::State::Idle if age >= stall => {
+                            if let Some(prompt) = watchdog_prompt(std::path::Path::new(&rec.dir)) {
+                                let _ = tmux.send_text(&rec.session, &prompt);
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                                let _ = tmux.send_enter(&rec.session);
+                                ("nudged", format!("idle {age}s，已投递续跑指令"))
+                            } else {
+                                ("idle", "没有可投递的目标".to_string())
+                            }
+                        }
+                        _ => ("ok", format!("{}（age {age}s）", st.state.label())),
+                    }
+                }
+                None => (
+                    "missing",
+                    "tmux 里没有这个会话（ensure 会重建）".to_string(),
+                ),
+            };
+            out.push(serde_json::json!({
+                "goal": g.goal_id,
+                "dir": rec.dir,
+                "session": rec.session,
+                "cursor": g.cursor,
+                "turns": format!("{}/{}", g.budget.turns_used, g.budget.turns_max),
+                "action": action,
+                "note": note,
+            }));
+        }
+        if out.is_empty() {
+            println!(
+                "{}",
+                serde_json::json!({"ok": true, "watchdog": "没有 pursuing 的 goal"})
+            );
+            return Ok(0);
+        }
+        println!("{}", serde_json::to_string_pretty(&out).unwrap());
+        if max_iters != 0 && iter >= max_iters {
+            return Ok(0);
+        }
+        std::thread::sleep(std::time::Duration::from_secs(30));
+    }
 }
 
 fn cmd_pause(dir: &Path) -> Result<i32, String> {
@@ -1293,29 +1730,32 @@ fn cmd_hook() -> Result<i32, String> {
             });
             push_history(&mut st, "evidence(tag)", &format!("{tid} c{c}: {note}"));
         }
-        // 自动执行 validate：通过则自动为所有未覆盖的验收标准记证据并尝试 achieve（全自动推进）
+        // 自动执行 validate：通过只自动记 criterion 1（且要连续通过若干轮）；
+        // criterion >= 2 必须由 agent 逐条给真证据，避免「测试绿了就全量验收通过」。
         let validate = st.tasks[idx].validate.clone();
-        if !validate.is_empty() && !st.tasks[idx].criteria.is_empty() {
-            let covered: BTreeSet<usize> = st.tasks[idx]
-                .evidence
-                .iter()
-                .filter(|e| e.criterion >= 1)
-                .map(|e| e.criterion)
-                .collect();
-            let all: BTreeSet<usize> = (1..=st.tasks[idx].criteria.len()).collect();
-            if !all.is_subset(&covered) {
-                if let Some(ok_note) = run_validate(&dir, &validate) {
-                    let n = st.tasks[idx].criteria.len();
-                    for c in 1..=n {
-                        if !covered.contains(&c) {
-                            st.tasks[idx].evidence.push(Evidence {
-                                ts: now,
-                                criterion: c,
-                                note: format!("validate 通过：{ok_note}"),
-                            });
-                        }
-                    }
-                    push_history(&mut st, "validate-passed", &format!("{tid}: {ok_note}"));
+        if !validate.is_empty() {
+            let ok = if st.tasks[idx].criteria.is_empty() {
+                None // 没有验收标准时不跑 validate
+            } else {
+                run_validate(&dir, &validate)
+            };
+            if !st.tasks[idx].criteria.is_empty() {
+                let passes = {
+                    let outcome = apply_validate(&mut st.tasks[idx], ok.clone(), now);
+                    (outcome, st.tasks[idx].validate_passes)
+                };
+                match passes.0 {
+                    "recorded-c1" => push_history(
+                        &mut st,
+                        "validate-passed",
+                        &format!(
+                            "{tid}（连续 {} 轮）自动记 c1：{}",
+                            passes.1,
+                            ok.unwrap_or_default()
+                        ),
+                    ),
+                    "failed" => push_history(&mut st, "validate-failed", &tid),
+                    _ => {}
                 }
             }
         }
@@ -1420,6 +1860,32 @@ fn cmd_hook() -> Result<i32, String> {
         return Ok(0);
     }
 
+    // 4.5) 死循环保护：连续 block 太多且长时间没有实质进展 → 放行，交给人处理。
+    // （典型场景：会话卡在同一个报错上反复重试，再 block 下去只是烧 token）
+    st.consecutive_blocks = st.consecutive_blocks.saturating_add(1);
+    let stalled = st.consecutive_blocks >= MAX_CONSECUTIVE_BLOCKS
+        && st.last_progress_at > 0
+        && now - st.last_progress_at >= NO_PROGRESS_SECS;
+    if stalled {
+        st.lifecycle = L_PAUSED.into();
+        st.budget.paused_at = now;
+        let note = format!(
+            "连续 {} 轮无进展（最后进展 {}s 前），交给人处理",
+            st.consecutive_blocks,
+            now - st.last_progress_at
+        );
+        push_history(&mut st, "auto-paused", &note);
+        save_state(&dir, &st)?;
+        println!(
+            "{}",
+            serde_json::json!({"systemMessage": format!(
+                "⏸ vibe-goal 连续 {} 轮没有实质进展，已自动暂停（goal {}）。检查后 `vibe-anchor goal resume` 继续。",
+                st.consecutive_blocks, st.goal_id
+            )})
+        );
+        return Ok(0);
+    }
+
     // 5) 还有预算：消耗一轮并 block，把当前任务与续跑指示喂回
     st.budget.turns_used += 1;
     save_state(&dir, &st)?;
@@ -1441,9 +1907,38 @@ fn cmd_hook() -> Result<i32, String> {
     Ok(0)
 }
 
-// ---------------------------------------------------------------------------
-// 安装斜线命令与 Stop hook
-// ---------------------------------------------------------------------------
+/// SessionStart hook：目录里有 pursuing goal 时，把目标+当前任务注入上下文。
+/// Claude Code 的 SessionStart 输出约定：`{"hookSpecificOutput":{"hookEventName":"SessionStart","additionalContext":"..."}}`。
+fn cmd_session_start() -> Result<i32, String> {
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
+    let dir = if !input.cwd.is_empty() {
+        PathBuf::from(&input.cwd)
+    } else {
+        project_dir()?
+    };
+    let st = match load_state(&dir) {
+        Some(s) => s,
+        None => return Ok(0),
+    };
+    if st.lifecycle != L_PURSUING || !st.stop_hook_driver {
+        return Ok(0);
+    }
+    let mut ctx = String::new();
+    ctx.push_str("【vibe-goal 进行中，新会话立刻开工】\n");
+    ctx.push_str(&continuation_prompt(&st, now_secs()));
+    println!(
+        "{}",
+        serde_json::json!({
+            "hookSpecificOutput": {
+                "hookEventName": "SessionStart",
+                "additionalContext": ctx
+            }
+        })
+    );
+    Ok(0)
+}
 
 const SLASH_COMMAND: &str = r#"---
 description: "vibe-anchor goal：目标拆解 + 预算(turns/tokens/分钟) + 证据验收 + Stop hook 自动续跑"
@@ -1457,7 +1952,7 @@ allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)
   `vibe-anchor goal task-add --title "标题" --desc "说明" --criteria "验收标准1;;验收标准2" --validate "验证命令"`
   完成后运行 `vibe-anchor goal status` 展示计划。全自动流程：直接运行 `vibe-anchor goal start` 即可（会自动 approve 并开始执行，无需用户再确认）。
 - **approve**：运行 `vibe-anchor goal approve`（可选；`start` 会自动 approve draft）。
-- **start ...**：运行 `vibe-anchor goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数 = 不设上限，尽可能持久运行）。成功后会显示第一个任务；随后 Stop hook 会在每轮结束时自动把你带回循环（不需要用户再说话）。全自动：validate 通过会自动记证据并推进，agent 也可输出 `<evidence criterion="N" note="..."/>` 标签。
+- **start ...**：运行 `vibe-anchor goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数 = 不设上限，尽可能持久运行）。**start 之后立刻在同一条回复里开始干当前任务（读代码/改代码/跑命令），不要只复述计划、不要问用户。** 随后 Stop hook 会在每轮结束时自动把你带回循环。验收门槛：validate 通过只自动记 #1（且需连续通过 2 轮，`--min-validate-rounds` 可调），#2 及以后必须逐条 `goal evidence --criterion N`；也可输出 `<evidence criterion="N" note="..."/>` 标签。
 - **status** / **current** / **pause** / **resume** / **abandon** / **clear**：直接运行 `vibe-anchor goal <子命令> ...` 并复述结果。
 - **evidence <说明> [--criterion N]**：运行 `vibe-anchor goal evidence ...`。
 - **achieve**：运行 `vibe-anchor goal achieve`（有验收标准时必须先用 evidence 逐条记录，否则会被拒绝并告诉你缺哪条）。
@@ -1465,42 +1960,53 @@ allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)
 - **extend ...**：运行 `vibe-anchor goal extend ...`。
 - **help** 或空：运行 `vibe-anchor goal help`。
 
-重要：在 goal 处于 pursuing 时，每一轮结束前都要：对完成的验收标准用 `vibe-anchor goal evidence --criterion N "..."` 记证据；全部通过后 `vibe-anchor goal achieve`；无法推进则 `vibe-anchor goal block "..."`。
+重要：在 goal 处于 pursuing 时（含用户刚发 start 的那一轮）：
+- 立即推进实质工作，不要在回复里只做计划或等待确认；
+- 每完成一条验收标准就用 `vibe-anchor goal evidence --criterion N "..."` 记证据（或输出 `<evidence criterion="N" note="..."/>`）；
+- 全部标准有证据后 `vibe-anchor goal achieve`；
+- 无法推进则 `vibe-anchor goal block "..."`；
+- 上下文快满时先落证据，再 `vibe-anchor goal rotate` 换新会话继续同一个 goal。
+另外 `vibe-anchor goal watchdog` 是兜底驱动：Stop hook 断了（上下文满/退出/卡死）也能靠它把会话拉回来继续跑。
 "#;
 
 fn hook_command(bin: &str) -> String {
     format!("{} goal hook", crate::util::sh_quote(bin))
 }
 
-/// 在 settings.json 的 Stop hooks 里幂等添加我们的 hook。
-fn add_stop_hook(settings_path: &Path, bin: &str) -> Result<bool, String> {
+/// 在 settings.json 里幂等添加某个 hook 事件下的一条命令（用于 Stop / SessionStart 等）。
+fn add_event_hook(
+    settings_path: &Path,
+    event: &str,
+    matcher: &str,
+    command: &str,
+    timeout: u64,
+) -> Result<bool, String> {
     let mut val: serde_json::Value = if settings_path.exists() {
         serde_json::from_str(&std::fs::read_to_string(settings_path).unwrap_or_default())
             .map_err(|e| format!("解析 {} 失败：{e}", settings_path.display()))?
     } else {
         serde_json::json!({})
     };
-    let cmd = hook_command(bin);
     let hooks = val
         .as_object_mut()
         .ok_or("settings.json 不是 JSON 对象")?
         .entry("hooks")
         .or_insert_with(|| serde_json::json!({}));
-    let stop = hooks
+    let arr = hooks
         .as_object_mut()
         .ok_or("settings.hooks 不是对象")?
-        .entry("Stop")
+        .entry(event)
         .or_insert_with(|| serde_json::json!([]));
-    let arr = stop.as_array_mut().ok_or("settings.hooks.Stop 不是数组")?;
-    // 已经存在（任意 group）就返回
-    let exists = arr.iter().any(|g| {
+    let groups = arr.as_array_mut().ok_or("settings.hooks 事件不是数组")?;
+    // 已存在任意 group 里的同一条命令就不动
+    let exists = groups.iter().any(|g| {
         g.get("hooks")
             .and_then(|h| h.as_array())
             .map(|hs| {
                 hs.iter().any(|h| {
                     h.get("command")
                         .and_then(|c| c.as_str())
-                        .map(|c| c.contains("goal hook") && c.contains("vibe-anchor"))
+                        .map(|c| c.trim() == command.trim())
                         .unwrap_or(false)
                 })
             })
@@ -1509,9 +2015,9 @@ fn add_stop_hook(settings_path: &Path, bin: &str) -> Result<bool, String> {
     if exists {
         return Ok(false);
     }
-    arr.push(serde_json::json!({
-        "matcher": "",
-        "hooks": [{"type": "command", "command": cmd, "timeout": 15}]
+    groups.push(serde_json::json!({
+        "matcher": matcher,
+        "hooks": [{"type": "command", "command": command, "timeout": timeout}]
     }));
     if let Some(parent) = settings_path.parent() {
         std::fs::create_dir_all(parent).ok();
@@ -1524,6 +2030,18 @@ fn add_stop_hook(settings_path: &Path, bin: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// 在 settings.json 的 Stop hooks 里幂等添加我们的 hook。
+fn add_stop_hook(settings_path: &Path, bin: &str) -> Result<bool, String> {
+    add_event_hook(settings_path, "Stop", "", &hook_command(bin), 15)
+}
+
+/// SessionStart hook：任何新会话/恢复会话启动时，若目录里有 pursuing goal，
+/// 立刻把目标与当前任务注入上下文，保证「新会话第一轮就知道要干什么」。
+fn add_session_start_hook(settings_path: &Path, bin: &str) -> Result<bool, String> {
+    let cmd = format!("{} goal session-start", crate::util::sh_quote(bin));
+    add_event_hook(settings_path, "SessionStart", "", &cmd, 10)
+}
+
 fn remove_stop_hook(settings_path: &Path) -> Result<bool, String> {
     if !settings_path.exists() {
         return Ok(false);
@@ -1534,31 +2052,33 @@ fn remove_stop_hook(settings_path: &Path) -> Result<bool, String> {
         Err(_) => return Ok(false),
     };
     let mut removed = false;
-    if let Some(arr) = val
-        .get_mut("hooks")
-        .and_then(|h| h.get_mut("Stop"))
-        .and_then(|s| s.as_array_mut())
-    {
-        for g in arr.iter_mut() {
-            if let Some(hs) = g.get_mut("hooks").and_then(|h| h.as_array_mut()) {
-                let before = hs.len();
-                hs.retain(|h| {
-                    !h.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(|c| c.contains("goal hook") && c.contains("vibe-anchor"))
-                        .unwrap_or(false)
-                });
-                if hs.len() != before {
-                    removed = true;
+    for event in ["Stop", "SessionStart"] {
+        if let Some(arr) = val
+            .get_mut("hooks")
+            .and_then(|h| h.get_mut(event))
+            .and_then(|s| s.as_array_mut())
+        {
+            for g in arr.iter_mut() {
+                if let Some(hs) = g.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                    let before = hs.len();
+                    hs.retain(|h| {
+                        !h.get("command")
+                            .and_then(|c| c.as_str())
+                            .map(|c| c.contains("goal hook") && c.contains("vibe-anchor"))
+                            .unwrap_or(false)
+                    });
+                    if hs.len() != before {
+                        removed = true;
+                    }
                 }
             }
+            arr.retain(|g| {
+                g.get("hooks")
+                    .and_then(|h| h.as_array())
+                    .map(|hs| !hs.is_empty())
+                    .unwrap_or(true)
+            });
         }
-        arr.retain(|g| {
-            g.get("hooks")
-                .and_then(|h| h.as_array())
-                .map(|hs| !hs.is_empty())
-                .unwrap_or(true)
-        });
     }
     if removed {
         let text =
@@ -1609,6 +2129,14 @@ fn cmd_install_slash() -> Result<i32, String> {
         settings.display(),
         hook_command(&bin)
     );
+    let added_ss = add_session_start_hook(&settings, &bin)?;
+    let ss_cmd = format!("{} goal session-start", crate::util::sh_quote(&bin));
+    println!(
+        "SessionStart hook {}：{}（命令：{}）",
+        if added_ss { "已添加" } else { "已存在" },
+        settings.display(),
+        ss_cmd
+    );
     Ok(0)
 }
 
@@ -1621,7 +2149,7 @@ fn cmd_uninstall_slash() -> Result<i32, String> {
     }
     let removed = remove_stop_hook(&cdir.join("settings.json"))?;
     println!(
-        "Stop hook {}",
+        "Stop / SessionStart hook {}",
         if removed {
             "已移除"
         } else {
@@ -1639,14 +2167,16 @@ fn help_text() -> &'static str {
   /vibe-goal approve            批准计划（可选；start 会自动 approve draft）
   /vibe-goal start [--turns N] [--tokens N] [--minutes N]
                                  开始执行（pursuing），Stop hook 自动续跑；无参数=不设上限
-  /vibe-goal status | current   查看计划/预算/当前任务/验收标准覆盖
+  /vibe-goal status | current   查看计划/预算/当前任务/验收标准覆盖（带上下文/rotate 体检）
   /vibe-goal evidence --criterion N "说明"   为验收标准记录证据
   /vibe-goal achieve            当前任务验收通过（每条标准都要有证据），切到下一任务
   /vibe-goal block "原因"       当前任务阻塞，切到下一任务或结束
-  /vibe-goal pause | resume     暂停 / 恢复
+  /vibe-goal pause | resume [--dir D]   暂停 / 恢复（--dir 在非当前目录上操作）
   /vibe-goal extend [--turns N] [--tokens N] [--minutes N]   调整预算
   /vibe-goal abandon [原因]     放弃（unmet）
   /vibe-goal clear              清除当前目录的 goal 状态
+  /vibe-goal rotate             上下文将满：换新会话继续同一个 goal（先落证据/achieve）
+  /vibe-goal watchdog [--loop]  兜底驱动：会话死了/卡住/空闲太久就拉回来继续跑
   /vibe-goal help               本说明
 
 命令行（等价，可直接在终端用）：
@@ -1661,7 +2191,12 @@ fn help_text() -> &'static str {
 
 预算维度：turns（续跑轮次）、tokens（input+output+cache_creation 累计）、minutes（墙钟分钟）；0=不限。
 验收：任务有 criteria 时，每条标准都需有 `--criterion N` 证据（或 `<evidence criterion="N" note="..."/>` 标签），`achieve` 才会通过；
-全自动：Stop hook 每轮自动执行 validate，通过则自动为未覆盖标准记证据并自动 achieve 推进下一任务。
+      有 validate 命令时，连续通过 min_validate_rounds（默认 2）轮只自动记 #1，#2 起仍要真证据 —— validate 通过 ≠ 任务完成。
+全自动：Stop hook 每轮自动执行 validate，达标后自动记 #1 并自动 achieve 推进下一任务；
+  连续 block 超过 30 轮且 45 分钟无进展会自动暂停（交给人），不会无限烧 token。
+人类接管：`vc attach` 会把该目录 pursuing 的 goal 暂停（history human-attached），最后一个客户端脱离后自动恢复 pursuing。
+上下文自愈：continuation prompt 带 transcript 体量与 rotate 阈值（40 MiB）；超阈值先落证据/achieve 再 `goal rotate`。
+兜底驱动：`goal watchdog [--loop]` 定期扫 pursuing goal 的会话：dead→提示 ensure、idle 超阈值→投递续跑、waiting→needs-human。
 "#
 }
 
@@ -1699,12 +2234,36 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
         "evidence" | "ev" => cmd_evidence(dir, rest),
         "achieve" => cmd_achieve(dir, rest),
         "block" => cmd_block(dir, rest),
-        "pause" => cmd_pause(dir),
-        "resume" => cmd_resume(dir),
+        "pause" => {
+            let d = take_dir_arg(rest)?;
+            cmd_pause(&d)
+        }
+        "resume" => {
+            let d = take_dir_arg(rest)?;
+            cmd_resume(&d)
+        }
         "extend" => cmd_extend(dir, rest),
         "abandon" => cmd_abandon(dir, rest),
         "clear" => cmd_clear(dir),
         "hook" => cmd_hook(),
+        "session-start" => cmd_session_start(),
+        "rotate" => cmd_rotate(dir, rest),
+        "watchdog" => {
+            let dir = project_dir()?;
+            cmd_watchdog(&dir, rest)
+        }
+        "human-detach" => {
+            // tmux client-detached hook 调用：最后一个客户端离开时恢复因接管而暂停的 goal
+            let dir = match arg_value(rest, "--dir") {
+                Some(d) => PathBuf::from(d),
+                None => project_dir()?,
+            };
+            if resume_if_human(&dir) {
+                let gid = load_state(&dir).map(|g| g.goal_id).unwrap_or_default();
+                println!("▶ goal {gid} 已自动恢复 pursuing（人类已离开）");
+            }
+            Ok(0)
+        }
         "install" => cmd_install_slash(),
         "uninstall" => cmd_uninstall_slash(),
         "json" => {
@@ -1734,6 +2293,93 @@ mod tests {
         assert_eq!(parse_tokens("5m").unwrap(), 5_000_000);
         assert_eq!(parse_tokens("500k").unwrap(), 500_000);
         assert_eq!(parse_tokens("5000000").unwrap(), 5_000_000);
+    }
+
+    fn task_with_criteria(n: usize, rounds: u32) -> Task {
+        Task {
+            id: "T1".into(),
+            title: "t".into(),
+            criteria: (1..=n).map(|i| format!("标准{i}")).collect(),
+            validate: "true".into(),
+            status: "active".into(),
+            min_validate_rounds: rounds,
+            ..Default::default()
+        }
+    }
+
+    fn state_with(task: Task) -> GoalState {
+        GoalState {
+            version: 1,
+            goal_id: "g".into(),
+            mission: "m".into(),
+            lifecycle: L_PURSUING.into(),
+            cursor: "T1".into(),
+            tasks: vec![task],
+            budget: Budget::default(),
+            session_id: String::new(),
+            created_at: 0,
+            started_at: Some(0),
+            ended_at: None,
+            ended_reason: None,
+            transcript_path: String::new(),
+            transcript_offset: 0,
+            history: vec![],
+            stop_hook_driver: true,
+            consecutive_blocks: 0,
+            last_progress_at: 0,
+            paused_by: String::new(),
+        }
+    }
+
+    #[test]
+    fn validate_only_records_c1_after_n_rounds() {
+        // 连续通过 1 轮：还没到门槛，一条证据都不记
+        let mut t = task_with_criteria(3, 2);
+        assert_eq!(apply_validate(&mut t, Some("ok".into()), 1), "passed");
+        assert!(t.evidence.is_empty(), "第 1 轮不该记证据");
+        // 第 2 轮：只记 criterion 1，绝不全量打证据
+        assert_eq!(apply_validate(&mut t, Some("ok".into()), 2), "recorded-c1");
+        assert_eq!(t.evidence.len(), 1);
+        assert_eq!(t.evidence[0].criterion, 1);
+        // 多 criteria 任务此时仍不能自动 achieve
+        let mut st = state_with(t);
+        assert!(!task_achieved(&mut st, 0), "只剩 c1 证据时不允许完成");
+        // validate 失败一次即清零连续计数
+        let mut t2 = task_with_criteria(2, 2);
+        assert_eq!(apply_validate(&mut t2, Some("ok".into()), 1), "passed");
+        assert_eq!(apply_validate(&mut t2, None, 2), "failed");
+        assert_eq!(t2.validate_passes, 0);
+        // min_validate_rounds=1 时通过一轮即可记 c1
+        let mut t3 = task_with_criteria(2, 1);
+        assert_eq!(apply_validate(&mut t3, Some("ok".into()), 1), "recorded-c1");
+        assert_eq!(t3.evidence.len(), 1);
+        // 没有验收标准时不记证据
+        let mut t4 = task_with_criteria(0, 2);
+        assert_eq!(apply_validate(&mut t4, Some("ok".into()), 1), "passed");
+        assert!(t4.evidence.is_empty());
+    }
+
+    #[test]
+    fn achieve_rejects_missing_criteria() {
+        let mut st = state_with(task_with_criteria(3, 2));
+        st.tasks[0].evidence.push(Evidence {
+            ts: 0,
+            criterion: 1,
+            note: "c1".into(),
+        });
+        assert!(!task_achieved(&mut st, 0));
+        st.tasks[0].evidence.push(Evidence {
+            ts: 0,
+            criterion: 2,
+            note: "c2".into(),
+        });
+        assert!(!task_achieved(&mut st, 0));
+        st.tasks[0].evidence.push(Evidence {
+            ts: 0,
+            criterion: 3,
+            note: "c3".into(),
+        });
+        assert!(task_achieved(&mut st, 0), "三条都齐了就该通过");
     }
 
     #[test]
@@ -1766,6 +2412,9 @@ mod tests {
             transcript_offset: 0,
             history: vec![],
             stop_hook_driver: true,
+            consecutive_blocks: 0,
+            last_progress_at: 0,
+            paused_by: String::new(),
         };
         assert_eq!(budget_exhausted(&st, 1000), None);
         st.budget.turns_used = 2;

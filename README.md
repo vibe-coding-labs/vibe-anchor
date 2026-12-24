@@ -117,12 +117,23 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
 机制要点（参考 `lokafinnsw/claude-code-goal-mode` 的思路重做，纯 Rust 零依赖）：
 - 状态存项目 `.vibe-anchor/goal/state.json`（并写 `.vibe-anchor/.gitignore` 忽略），跨 `/clear`/压缩/重开会话都在；目录不存在 goal 时 hook 直接放行（空操作）。
 - **预算三维**：`--turns N`（续跑轮次）、`--tokens N`（`5000000` / `5m` / `500k`，统计 transcript 里 `input+output+cache_creation`，增量读取）、`--minutes N`（`240` / `240m` / `4h`；暂停时间不计）。任一耗尽 → `budget-limited` 自动停止，`goal extend` 可加预算。
-- **验收门槛**：任务带 `criteria` 时，每条标准都需 `goal evidence --criterion N "..."`（或 `<evidence criterion="N" note="..."/>` 标签），否则 `achieve` 会被拒绝并列出缺哪条。
-- **全自动**：`goal start` 对 draft 自动 approve；默认预算 0 = 不限（尽可能持久运行）；Stop hook 每轮自动执行 `validate` 命令，通过则自动为未覆盖标准记证据并自动 `achieve` 推进下一任务；continuation prompt 明确要求不要向用户提问/等待确认。
-- **自动续跑**：Stop hook 在 `pursuing` 且还有预算时返回 `{"decision":"block","reason":<渲染好的当前任务+验收标准+证据+下一步指令>}`，Claude Code 立即开始下一轮（同一会话内）。也兼容 agent 输出 `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` 标签（代码块内的不解析）。
+- **真验收门槛（validate ≠ 完成）**：任务带 `criteria` 时，每条标准都需 `goal evidence --criterion N "..."`（或 `<evidence criterion="N" note="..."/>` 标签），否则 `achieve` 会被拒绝并列出缺哪条。
+  - 有 `validate` 命令时，它**只**能自动覆盖第 1 条标准，且必须**连续通过 `min_validate_rounds` 轮**（默认 2；`task-add --min-validate-rounds N` 可调，失败即清零）。
+  - 第 2 条起一律要真证据 —— 避免「validate 绿了就把所有标准打勾」的假验收。
+- **首轮即干**：`goal start` 的输出直接点名当前任务并要求立即动手；`vibe-anchor start --no-attach` 起来后发现该目录有 pursuing 的 goal，会先把一条「立即开工」短指令投进会话（`SessionStart` 上下文只在会话启动时注入一次，交互式 claude 停在空提示符不会自己动）；新会话启动时 `SessionStart` hook 也会注入完整目标+当前任务+验收标准。
+- **自动续跑**：Stop hook 在 `pursuing` 且还有预算时返回 `{"decision":"block","reason":<渲染好的当前任务+验收标准+证据+下一步指令+上下文体检>}`，Claude Code 立即开始下一轮（同一会话内）。也兼容 agent 输出 `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` 标签（代码块内的不解析）。
 - **会话重绑**：会话重启/`--resume` 后 session_id 变了会自动重绑并记录 history。
 - 关键：Claude Code 默认只允许 Stop hook 连续 block **3~4 次**，`vibe-anchor` 的启动脚本已 export `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=1000`（`vibe-claude new/start` 创建的会话自动有；手动 `claude` 需自己设）。
-- `vibe-anchor goal uninstall` 可移除斜线命令与 Stop hook。
+- **人类接管即暂停**：`vc attach` 会把该目录 pursuing 的 goal 置为 `paused`（`paused_by=human-attached`，history 记 `human-attached`），Stop hook 立刻放行，不再和人抢终端；最后一个客户端脱离（`client-detached` hook → `goal human-detach --dir`）后自动恢复 `pursuing`（history `human-released`）。多客户端共用时保持暂停，直到最后一个离开；手动 `goal pause` 不会被误恢复。
+- **上下文自愈（rotate）**：continuation prompt 带「transcript MiB / rotate 阈值（40 MiB）/ block 计数」体检行；超阈值时追加【上下文将满】段——先落证据/achieve，再 `goal rotate`：清 transcript 基线 → kill 旧会话 → 按 registry 记录同 key 重建（启动脚本带 `--continue`），goal 进度与任务全保留。
+- **死循环保护**：连续 block ≥ 30 轮且距上次实质进展（evidence/achieve）≥ 45 分钟 → 自动 `paused`（history `auto-paused`），放行并提示人去检查，不会无限烧 token。
+- **兜底驱动 `goal watchdog`**：`--once`（默认）/`--loop`（`--iterations N`，0=常驻）扫 registry 中 pursuing goal 的目录会话：
+  - `dead`（pane 已退出）→ 报告并提示 `vibe-anchor ensure` 重建；
+  - `missing`（tmux 里没有）→ 报告（ensure 会重建）；
+  - `idle` 超过 `--stall-secs`（默认 600）→ 把续跑指令投进会话（`nudged`）；
+  - `waiting`（权限确认弹窗）→ `needs-human`，不代答；
+  - 每轮输出 JSON（goal/dir/session/cursor/turns/action/note），可挂 cron/systemd。
+- `vibe-anchor goal uninstall` 可移除斜线命令与 Stop hook（Stop 与 SessionStart 一起清）。
 
 ### 除了 /goal，让 Claude Code 持续工作的其他手段
 
