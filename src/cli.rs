@@ -73,6 +73,8 @@ pub enum Command {
     Reconcile(ReconcileArgs),
     /// 保活：检测会话是否停摆（/goal paused、长时间无输出）并重新发提示继续跑
     Keep(KeepArgs),
+    /// 内置 goal 模式：plan/approve/start/status/evidence/achieve/block/pause/resume/extend/abandon/clear/hook/install
+    Goal(GoalArgs),
     /// 环境体检：tmux、claude、快捷启动器、systemd linger、Pillow 等
     Doctor(DoctorArgs),
     /// 打印当前生效的配置路径与内容
@@ -339,6 +341,13 @@ pub struct ReconcileArgs {
     /// 清理目录已不存在且进程已退出的死会话（默认保留并报告）
     #[arg(long)]
     pub prune_dead: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct GoalArgs {
+    /// 子命令与参数（原样透传给 goal 引擎，如 plan "目标" / start --turns 100 --tokens 5m --minutes 240）
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    pub args: Vec<String>,
 }
 
 #[derive(Args, Debug, Clone)]

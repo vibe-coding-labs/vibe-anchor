@@ -3,6 +3,7 @@
 mod cli;
 mod commands;
 mod config;
+mod goal;
 mod launch;
 mod output;
 mod status;

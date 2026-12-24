@@ -116,6 +116,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Recover) => with_ctx(json, |ctx| cmd_recover(ctx)),
         Some(Command::Reconcile(a)) => with_ctx(json, |ctx| cmd_reconcile(ctx, a)),
         Some(Command::Keep(a)) => with_ctx(json, |ctx| cmd_keep(ctx, a)),
+        Some(Command::Goal(a)) => cmd_goal(a),
         Some(Command::Doctor(a)) => with_ctx(json, |ctx| cmd_doctor(ctx, a)),
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
         Some(Command::View(a)) => with_ctx(json, |ctx| cmd_view(ctx, a)),
@@ -711,8 +712,12 @@ fn tmux_start(
     args.extend(["-x".into(), cols.to_string()]);
     args.extend(["-y".into(), rows.to_string()]);
     args.extend(["-c".into(), dir.to_string()]);
-    for (k, v) in envs {
-        args.extend(["-e".into(), format!("{k}={v}")]);
+    // 注意：tmux 3.0a 的 new-session 不支持 -e；环境变量已由启动脚本自行 export，
+    // 这里只在 tmux >= 3.2 且确有额外 env 时才加 -e（经 tmux_supports_env 探测）。
+    if tmux_supports_env() {
+        for (k, v) in envs {
+            args.extend(["-e".into(), format!("{k}={v}")]);
+        }
     }
     args.push(cmd);
     let a: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
@@ -737,16 +742,21 @@ fn tmux_start(
     // - window-size latest：接管时按当前客户端尺寸自适应，退出后回到 200x50
     for opt in ["mouse on", "window-size latest", "prefix2 C-a"] {
         let kv: Vec<&str> = opt.split(' ').collect();
-        let _ = ctx.tmux.run(&["set-option", "-g", kv[0], kv[1]]);
+        if ctx.tmux.run(&["set-option", "-g", kv[0], kv[1]]).is_err()
+            && kv[0] == "window-size"
+            && kv[1] == "latest"
+        {
+            let _ = ctx
+                .tmux
+                .run(&["set-option", "-g", "window-size", "largest"]);
+        }
     }
     let _ = ctx.tmux.run(&["set-option", "-t", name, "status", "off"]);
     let _ = ctx
         .tmux
         .run(&["set-option", "-t", name, "history-limit", "100000"]);
     let _ = ctx.tmux.run(&["set-option", "-t", name, "mouse", "on"]);
-    let _ = ctx
-        .tmux
-        .run(&["set-option", "-t", name, "window-size", "latest"]);
+    let _ = ctx.tmux.set_opt(name, "window-size", "latest");
     // 记录 registry
     let mut reg = Registry::load();
     reg.upsert(SessionRec {
@@ -2047,7 +2057,15 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
             .run(&["set-hook", "-g", "client-detached", DETACH_HOOK_CMD]);
         install_ctrl_z_detach(ctx);
         let _ = ctx.tmux.run(&["set-option", "-g", "mouse", "on"]);
-        let _ = ctx.tmux.run(&["set-option", "-g", "window-size", "latest"]);
+        if ctx
+            .tmux
+            .run(&["set-option", "-g", "window-size", "latest"])
+            .is_err()
+        {
+            let _ = ctx
+                .tmux
+                .run(&["set-option", "-g", "window-size", "largest"]);
+        }
         let _ = ctx.tmux.run(&["set-option", "-g", "prefix2", "C-a"]);
         for p in ctx.managed_panes() {
             let _ = ctx
@@ -2281,6 +2299,25 @@ fn find_launchers() -> Vec<String> {
     names
 }
 
+/// tmux 3.2+ 的 new-session 支持 -e K=V；3.0a 不支持（传了会报 unknown option）。
+fn tmux_supports_env() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let v = std::process::Command::new("tmux")
+            .arg("-V")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
+            .unwrap_or_default();
+        let ver = v.trim().strip_prefix("tmux ").unwrap_or("");
+        let mut it = ver
+            .split(|c: char| !c.is_ascii_digit())
+            .filter(|s| !s.is_empty());
+        let major: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        let minor: u32 = it.next().and_then(|x| x.parse().ok()).unwrap_or(0);
+        (major, minor) >= (3, 2)
+    })
+}
+
 fn which(name: &str) -> Option<String> {
     if name.contains('/') {
         let p = PathBuf::from(name);
@@ -2357,6 +2394,23 @@ fn cmd_tui(ctx: &mut Ctx, force_tui: bool) -> i32 {
                 );
                 0
             }
+        }
+    }
+}
+
+fn cmd_goal(args: crate::cli::GoalArgs) -> i32 {
+    let dir = match std::env::current_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("vibe-anchor：取当前目录失败：{e}");
+            return 1;
+        }
+    };
+    match crate::goal::run(&dir, &args.args) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("vibe-anchor goal：{e}");
+            1
         }
     }
 }

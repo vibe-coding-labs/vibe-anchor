@@ -101,8 +101,15 @@ impl Tmux {
     }
 
     pub fn set_opt(&self, target: &str, key: &str, value: &str) -> Result<(), String> {
-        self.run(&["set-option", "-q", "-t", target, key, value])
-            .map(|_| ())
+        match self.run(&["set-option", "-q", "-t", target, key, value]) {
+            Ok(_) => Ok(()),
+            Err(_) if key == "window-size" && value == "latest" => {
+                // tmux 3.0a 不认识 latest；降级为 largest
+                self.run(&["set-option", "-q", "-t", target, key, "largest"])
+                    .map(|_| ())
+            }
+            Err(e) => Err(e),
+        }
     }
 
     pub fn list_panes(&self) -> Vec<PaneInfo> {

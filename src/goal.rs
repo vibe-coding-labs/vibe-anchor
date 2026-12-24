@@ -1,0 +1,1637 @@
+//! 内置 goal 模式：目标拆解 / 预算（turns·tokens·分钟）/ 证据验收 / Stop hook 自动续跑。
+//!
+//! 状态保存在项目目录的 `.vibe-anchor/goal/state.json`（同时生成 `.vibe-anchor/.gitignore` 忽略 `*`）。
+//! 斜线命令 `/vibe-goal` 与 Stop hook 由 `vibe-anchor goal install` 安装到 `~/.claude/`。
+
+use std::collections::BTreeSet;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::util::{home_dir, now_secs};
+
+pub const L_DRAFT: &str = "draft";
+pub const L_APPROVED: &str = "approved";
+pub const L_PURSUING: &str = "pursuing";
+pub const L_PAUSED: &str = "paused";
+pub const L_ACHIEVED: &str = "achieved";
+pub const L_UNMET: &str = "unmet";
+pub const L_BUDGET: &str = "budget-limited";
+
+/// Stop hook 被 block 后自动续跑的最大连续次数（Claude Code 默认只有 3，必须提高）。
+pub const BLOCK_CAP_ENV: &str = "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP";
+pub const DEFAULT_BLOCK_CAP: &str = "1000";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Evidence {
+    #[serde(default)]
+    pub ts: i64,
+    /// 1-based 验收标准序号；0 表示未指定
+    #[serde(default)]
+    pub criterion: usize,
+    #[serde(default)]
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Task {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub criteria: Vec<String>,
+    #[serde(default)]
+    pub validate: String,
+    /// pending | active | achieved | blocked
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub evidence: Vec<Evidence>,
+    #[serde(default)]
+    pub block_reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Budget {
+    pub turns_used: u64,
+    pub turns_max: u64,
+    pub tokens_used: u64,
+    pub tokens_max: u64,
+    pub minutes_max: u64,
+    pub started_at: i64,
+    /// 暂停累计秒数
+    #[serde(default)]
+    pub paused_total_secs: i64,
+    #[serde(default)]
+    pub paused_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct HistoryEntry {
+    pub ts: i64,
+    pub event: String,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalState {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    pub goal_id: String,
+    pub mission: String,
+    pub lifecycle: String,
+    #[serde(default)]
+    pub cursor: String,
+    #[serde(default)]
+    pub tasks: Vec<Task>,
+    #[serde(default)]
+    pub budget: Budget,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub created_at: i64,
+    #[serde(default)]
+    pub started_at: Option<i64>,
+    #[serde(default)]
+    pub ended_at: Option<i64>,
+    #[serde(default)]
+    pub ended_reason: Option<String>,
+    #[serde(default)]
+    pub transcript_path: String,
+    #[serde(default)]
+    pub transcript_offset: u64,
+    #[serde(default)]
+    pub history: Vec<HistoryEntry>,
+    #[serde(default)]
+    pub stop_hook_driver: bool,
+}
+
+fn default_version() -> u32 {
+    1
+}
+
+pub fn project_dir() -> Result<PathBuf, String> {
+    std::env::current_dir().map_err(|e| format!("取当前目录失败：{e}"))
+}
+
+pub fn goal_dir(dir: &Path) -> PathBuf {
+    dir.join(".vibe-anchor").join("goal")
+}
+
+pub fn state_path(dir: &Path) -> PathBuf {
+    goal_dir(dir).join("state.json")
+}
+
+pub fn load_state(dir: &Path) -> Option<GoalState> {
+    let p = state_path(dir);
+    let text = std::fs::read_to_string(&p).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+pub fn save_state(dir: &Path, st: &GoalState) -> Result<(), String> {
+    let gd = goal_dir(dir);
+    std::fs::create_dir_all(&gd).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
+    let gi = gd.parent().unwrap_or(&gd).join(".gitignore");
+    if !gi.exists() {
+        let _ = std::fs::write(&gi, "# vibe-anchor 运行状态，不入库\n*\n");
+    }
+    let text =
+        serde_json::to_string_pretty(st).map_err(|e| format!("序列化 goal state 失败：{e}"))?;
+    let tmp = gd.join("state.json.tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("写 goal state 失败：{e}"))?;
+    std::fs::rename(&tmp, state_path(dir)).map_err(|e| format!("更新 goal state 失败：{e}"))?;
+    Ok(())
+}
+
+fn push_history(st: &mut GoalState, event: &str, note: &str) {
+    st.history.push(HistoryEntry {
+        ts: now_secs(),
+        event: event.into(),
+        note: note.into(),
+    });
+    if st.history.len() > 300 {
+        let cut = st.history.len() - 300;
+        st.history.drain(0..cut);
+    }
+}
+
+fn next_task_id(st: &GoalState) -> String {
+    let mut n = st.tasks.len() + 1;
+    loop {
+        let id = format!("T{n}");
+        if !st.tasks.iter().any(|t| t.id == id) {
+            return id;
+        }
+        n += 1;
+    }
+}
+
+fn active_task_index(st: &GoalState) -> Option<usize> {
+    if !st.cursor.is_empty() {
+        if let Some(i) = st.tasks.iter().position(|t| t.id == st.cursor) {
+            return Some(i);
+        }
+    }
+    st.tasks.iter().position(|t| t.status == "active")
+}
+
+fn advance_cursor(st: &mut GoalState) -> bool {
+    if let Some(i) = active_task_index(st) {
+        if st.tasks[i].status == "active" {
+            st.tasks[i].status = "pending".into();
+        }
+    }
+    if let Some(i) = st.tasks.iter().position(|t| t.status == "pending") {
+        st.tasks[i].status = "active".into();
+        st.cursor = st.tasks[i].id.clone();
+        return true;
+    }
+    st.cursor.clear();
+    false
+}
+
+// ---------------------------------------------------------------------------
+// 预算解析
+// ---------------------------------------------------------------------------
+
+/// 解析数量（turns 用：裸数字；tokens 用 k/m）。
+pub fn parse_amount(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<u64>() {
+        return Ok(n);
+    }
+    let last = s.chars().last().unwrap_or(' ');
+    let (num, mult) = match last {
+        'm' | 'M' => (&s[..s.len() - 1], 1u64),
+        'h' | 'H' => (&s[..s.len() - 1], 60u64),
+        'k' | 'K' => (&s[..s.len() - 1], 1000u64),
+        's' | 'S' => (&s[..s.len() - 1], 1u64),
+        _ => return Err(format!("无法解析数量：{s}")),
+    };
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("无法解析数量：{s}"))?;
+    Ok(n * mult)
+}
+
+/// 解析 token 数：支持 5000000 / 500k / 5m / 5M（m=百万）。
+pub fn parse_tokens(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<u64>() {
+        return Ok(n);
+    }
+    let last = s.chars().last().unwrap_or(' ');
+    let (num, mult) = match last {
+        'k' | 'K' => (&s[..s.len() - 1], 1_000u64),
+        'm' | 'M' => (&s[..s.len() - 1], 1_000_000u64),
+        _ => {
+            return Err(format!(
+                "无法解析 token 数：{s}（可写 5000000 / 500k / 5m）"
+            ));
+        }
+    };
+    let n: u64 = num
+        .trim()
+        .parse()
+        .map_err(|_| format!("无法解析 token 数：{s}"))?;
+    Ok(n * mult)
+}
+
+/// 解析时间（分钟）：裸数字=分钟；5m=5 分钟；2h=120 分钟；90s→2 分钟。
+pub fn parse_minutes(s: &str) -> Result<u64, String> {
+    let s = s.trim();
+    if let Ok(n) = s.parse::<u64>() {
+        return Ok(n);
+    }
+    let last = s.chars().last().unwrap_or(' ');
+    match last {
+        'm' | 'M' => s[..s.len() - 1]
+            .trim()
+            .parse()
+            .map_err(|_| format!("无法解析时间：{s}")),
+        'h' | 'H' => {
+            let n: u64 = s[..s.len() - 1]
+                .trim()
+                .parse()
+                .map_err(|_| format!("无法解析时间：{s}"))?;
+            Ok(n * 60)
+        }
+        's' | 'S' => {
+            let n: u64 = s[..s.len() - 1]
+                .trim()
+                .parse()
+                .map_err(|_| format!("无法解析时间：{s}"))?;
+            Ok((n + 59) / 60)
+        }
+        _ => Err(format!("无法解析时间：{s}（可写 240 / 240m / 4h）")),
+    }
+}
+
+pub fn elapsed_secs(st: &GoalState, now: i64) -> i64 {
+    let start = st.budget.started_at;
+    if start <= 0 {
+        return 0;
+    }
+    let paused = st.budget.paused_total_secs
+        + if st.budget.paused_at > 0 {
+            now - st.budget.paused_at
+        } else {
+            0
+        };
+    (now - start - paused).max(0)
+}
+
+pub fn remaining_minutes(st: &GoalState, now: i64) -> i64 {
+    let max = st.budget.minutes_max as i64;
+    if max <= 0 {
+        return -1; // 不限
+    }
+    max - elapsed_secs(st, now) / 60
+}
+
+pub fn budget_exhausted(st: &GoalState, now: i64) -> Option<&'static str> {
+    let b = &st.budget;
+    if b.turns_max > 0 && b.turns_used >= b.turns_max {
+        return Some("turns");
+    }
+    if b.tokens_max > 0 && b.tokens_used >= b.tokens_max {
+        return Some("tokens");
+    }
+    if b.minutes_max > 0 && elapsed_secs(st, now) >= (b.minutes_max as i64) * 60 {
+        return Some("minutes");
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// 渲染
+// ---------------------------------------------------------------------------
+
+pub fn render_status(st: &GoalState, now: i64) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "goal: {} ({})\nmission: {}\nlifecycle: {}\n",
+        st.goal_id, st.lifecycle, st.mission, st.lifecycle
+    ));
+    let b = &st.budget;
+    let big = |max: u64| {
+        if max == 0 {
+            "∞".to_string()
+        } else {
+            max.to_string()
+        }
+    };
+    out.push_str(&format!(
+        "budget: turns {}/{}, tokens {}/{}, minutes {}/{}（已用 {:.1}m）\n",
+        b.turns_used,
+        big(b.turns_max),
+        b.tokens_used,
+        big(b.tokens_max),
+        elapsed_secs(st, now) / 60,
+        big(b.minutes_max),
+        elapsed_secs(st, now) as f64 / 60.0
+    ));
+    if !st.cursor.is_empty() {
+        out.push_str(&format!("cursor: {}\n", st.cursor));
+    }
+    if let Some(r) = &st.ended_reason {
+        out.push_str(&format!("ended_reason: {r}\n"));
+    }
+    out.push_str("\n任务列表：\n");
+    for (i, t) in st.tasks.iter().enumerate() {
+        let mark = if t.id == st.cursor {
+            "▶"
+        } else {
+            match t.status.as_str() {
+                "achieved" => "✓",
+                "blocked" => "⛔",
+                "active" => "●",
+                _ => "·",
+            }
+        };
+        let val = if t.validate.is_empty() {
+            "无"
+        } else {
+            t.validate.as_str()
+        };
+        out.push_str(&format!(
+            "  {mark} {n}. {id} {title} [{status}] criteria={cnt} validate={val}\n",
+            n = i + 1,
+            id = t.id,
+            title = t.title,
+            status = t.status,
+            cnt = t.criteria.len(),
+            val = val,
+        ));
+        if !t.criteria.is_empty() {
+            out.push_str(&format!("      验收标准：{}\n", t.criteria.join(" | ")));
+        }
+        if !t.evidence.is_empty() {
+            out.push_str(&format!("      证据：{} 条\n", t.evidence.len()));
+        }
+        if !t.block_reason.is_empty() {
+            out.push_str(&format!("      阻塞：{}\n", t.block_reason));
+        }
+    }
+    out
+}
+
+pub fn render_cursor(st: &GoalState, now: i64) -> String {
+    let idx = match active_task_index(st) {
+        Some(i) => i,
+        None => return "没有处于执行中的任务。".into(),
+    };
+    let t = &st.tasks[idx];
+    let mut out = String::new();
+    out.push_str(&format!("current task: {} — {}\n", t.id, t.title));
+    if !t.description.is_empty() {
+        out.push_str(&format!("description: {}\n", t.description));
+    }
+    if !t.validate.is_empty() {
+        out.push_str(&format!("validate: {}\n", t.validate));
+    }
+    if t.criteria.is_empty() {
+        out.push_str("criteria: （无）\n");
+    } else {
+        out.push_str("criteria:\n");
+        for (i, c) in t.criteria.iter().enumerate() {
+            let covered = t.evidence.iter().any(|e| e.criterion == i + 1);
+            out.push_str(&format!(
+                "  [{}] #{} {}\n",
+                if covered { "x" } else { " " },
+                i + 1,
+                c
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "budget: turns {}/{}, tokens {}/{}, minutes {:.1}/{}\n",
+        st.budget.turns_used,
+        if st.budget.turns_max == 0 {
+            "∞".into()
+        } else {
+            st.budget.turns_max.to_string()
+        },
+        st.budget.tokens_used,
+        if st.budget.tokens_max == 0 {
+            "∞".into()
+        } else {
+            st.budget.tokens_max.to_string()
+        },
+        elapsed_secs(st, now) as f64 / 60.0,
+        if st.budget.minutes_max == 0 {
+            "∞".into()
+        } else {
+            st.budget.minutes_max.to_string()
+        },
+    ));
+    out
+}
+
+fn continuation_prompt(st: &GoalState, now: i64) -> String {
+    let t = match active_task_index(st) {
+        Some(i) => &st.tasks[i],
+        None => return "没有可执行的任务，调用 `vibe-anchor goal status` 查看。".into(),
+    };
+    let mut p = String::new();
+    p.push_str("【vibe-goal 自动续跑】\n");
+    p.push_str(&format!("总目标：{}\n", st.mission));
+    p.push_str(&format!("当前任务 {}：{}\n", t.id, t.title));
+    if !t.description.is_empty() {
+        p.push_str(&format!("任务描述：{}\n", t.description));
+    }
+    if t.criteria.is_empty() {
+        p.push_str("验收标准：（无显式标准，请自行确保任务真正完成）\n");
+    } else {
+        p.push_str("验收标准（每条都必须有证据）：\n");
+        for (i, c) in t.criteria.iter().enumerate() {
+            let ev: Vec<&str> = t
+                .evidence
+                .iter()
+                .filter(|e| e.criterion == i + 1)
+                .map(|e| e.note.as_str())
+                .collect();
+            p.push_str(&format!(
+                "  [{}] #{} {}{}\n",
+                if ev.is_empty() { " " } else { "x" },
+                i + 1,
+                c,
+                if ev.is_empty() {
+                    String::new()
+                } else {
+                    format!("  证据：{}", ev.join("；"))
+                }
+            ));
+        }
+    }
+    if !t.validate.is_empty() {
+        p.push_str(&format!("验证命令（validate）：{}\n", t.validate));
+    }
+    let all_ev: Vec<String> = t
+        .evidence
+        .iter()
+        .map(|e| format!("  - [criterion {}] {}", e.criterion, e.note))
+        .collect();
+    if !all_ev.is_empty() {
+        p.push_str("已有证据：\n");
+        for e in all_ev.iter().take(20) {
+            p.push_str(e);
+            p.push('\n');
+        }
+    }
+    p.push_str(&format!(
+        "预算：turns {}/{}, tokens {}/{}, 剩余时间 {} 分钟\n",
+        st.budget.turns_used,
+        if st.budget.turns_max == 0 {
+            "∞".into()
+        } else {
+            st.budget.turns_max.to_string()
+        },
+        st.budget.tokens_used,
+        if st.budget.tokens_max == 0 {
+            "∞".into()
+        } else {
+            st.budget.tokens_max.to_string()
+        },
+        {
+            let r = remaining_minutes(st, now);
+            if r < 0 {
+                "∞".to_string()
+            } else {
+                r.to_string()
+            }
+        }
+    ));
+    p.push_str(
+        "\n本轮请直接推进实质工作（改代码/跑命令/验证），不要只汇报。结束时：\n\
+1. 对每条验收标准记录证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`；\n\
+2. 若当前任务全部验收通过：`vibe-anchor goal achieve`（引擎会切到下一个任务）；\n\
+3. 若确实无法推进：`vibe-anchor goal block \"阻塞原因\"`；\n\
+4. 不要输出完成承诺除非所有标准都已验证；不要停下来等待用户指示，继续下一轮直到目标达成或预算耗尽。\n",
+    );
+    p
+}
+
+// ---------------------------------------------------------------------------
+// 子命令
+// ---------------------------------------------------------------------------
+
+fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
+    if rest.is_empty() {
+        return Err("用法：vibe-anchor goal plan <目标描述>".into());
+    }
+    let mission = rest.join(" ");
+    if let Some(st) = load_state(dir) {
+        if !force
+            && matches!(
+                st.lifecycle.as_str(),
+                L_PURSUING | L_PAUSED | L_APPROVED | L_DRAFT
+            )
+            && st.lifecycle != L_DRAFT
+        {
+            return Err(format!(
+                "已有进行中的 goal（{}，lifecycle={}）。用 --force 覆盖，或先 `vibe-anchor goal abandon/clear`。",
+                st.goal_id, st.lifecycle
+            ));
+        }
+    }
+    let now = now_secs();
+    let slug: String = mission
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect::<String>()
+        .to_lowercase();
+    let slug = if slug.is_empty() {
+        format!("g{}", now)
+    } else {
+        slug.chars().take(24).collect()
+    };
+    let mut st = GoalState {
+        version: 1,
+        goal_id: format!(
+            "{slug}-{}",
+            &format!("{:x}", now)[..6.min(format!("{:x}", now).len())]
+        ),
+        mission,
+        lifecycle: L_DRAFT.into(),
+        cursor: String::new(),
+        tasks: vec![],
+        budget: Budget::default(),
+        session_id: std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default(),
+        created_at: now,
+        started_at: None,
+        ended_at: None,
+        ended_reason: None,
+        transcript_path: String::new(),
+        transcript_offset: 0,
+        history: vec![],
+        stop_hook_driver: true,
+    };
+    let m = st.mission.clone();
+    push_history(&mut st, "plan-created", &m);
+    save_state(dir, &st)?;
+    println!("已创建 goal（draft）：{}", st.goal_id);
+    println!("目标：{}", st.mission);
+    println!(
+        "下一步：用 `vibe-anchor goal task-add` 添加任务，或本命令的规划流程会自动拆分；然后 `vibe-anchor goal approve` 与 `vibe-anchor goal start`。"
+    );
+    Ok(0)
+}
+
+fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal，先 `vibe-anchor goal plan <目标>`")?;
+    if st.lifecycle != L_DRAFT && st.lifecycle != L_APPROVED {
+        return Err(format!(
+            "只能在 draft/approved 阶段添加任务（当前 {}）",
+            st.lifecycle
+        ));
+    }
+    let mut title = String::new();
+    let mut desc = String::new();
+    let mut criteria: Vec<String> = Vec::new();
+    let mut validate = String::new();
+    let mut id: Option<String> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--title" | "-t" => {
+                i += 1;
+                title = rest.get(i).cloned().unwrap_or_default();
+            }
+            "--desc" | "--description" => {
+                i += 1;
+                desc = rest.get(i).cloned().unwrap_or_default();
+            }
+            "--criteria" | "-c" => {
+                i += 1;
+                let raw = rest.get(i).cloned().unwrap_or_default();
+                criteria = raw
+                    .split(";;")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            "--validate" | "-v" => {
+                i += 1;
+                validate = rest.get(i).cloned().unwrap_or_default();
+            }
+            "--id" => {
+                i += 1;
+                id = rest.get(i).cloned();
+            }
+            other => {
+                if title.is_empty() {
+                    title = other.to_string();
+                }
+            }
+        }
+        i += 1;
+    }
+    if title.trim().is_empty() {
+        return Err("task-add 需要 --title <标题>".into());
+    }
+    let tid = id.unwrap_or_else(|| next_task_id(&st));
+    if st.tasks.iter().any(|t| t.id == tid) {
+        return Err(format!("任务 ID 已存在：{tid}"));
+    }
+    st.tasks.push(Task {
+        id: tid.clone(),
+        title,
+        description: desc,
+        criteria,
+        validate,
+        status: "pending".into(),
+        evidence: vec![],
+        block_reason: String::new(),
+    });
+    push_history(&mut st, "task-added", &tid);
+    save_state(dir, &st)?;
+    println!("已添加任务 {tid}（共 {} 个任务）", st.tasks.len());
+    Ok(0)
+}
+
+fn cmd_task_rm(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let id = rest.first().ok_or("用法：vibe-anchor goal task-rm <id>")?;
+    let before = st.tasks.len();
+    st.tasks.retain(|t| &t.id != id);
+    if st.tasks.len() == before {
+        return Err(format!("没有任务 {id}"));
+    }
+    save_state(dir, &st)?;
+    println!("已删除任务 {id}");
+    Ok(0)
+}
+
+fn cmd_approve(dir: &Path) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    if st.lifecycle != L_DRAFT {
+        return Err(format!("当前不是 draft（{}）", st.lifecycle));
+    }
+    if st.tasks.is_empty() {
+        return Err("还没有任务，先用 `vibe-anchor goal task-add` 至少添加一个任务".into());
+    }
+    st.lifecycle = L_APPROVED.into();
+    push_history(&mut st, "approved", "");
+    save_state(dir, &st)?;
+    println!("计划已批准（approved），共 {} 个任务。", st.tasks.len());
+    Ok(0)
+}
+
+fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal，先 `vibe-anchor goal plan <目标>`")?;
+    let mut turns: Option<u64> = None;
+    let mut tokens: Option<u64> = None;
+    let mut minutes: Option<u64> = None;
+    let mut force = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--turns" | "--max-iter" => {
+                i += 1;
+                turns = Some(parse_amount(rest.get(i).map(String::as_str).unwrap_or(""))?);
+            }
+            "--tokens" | "--token-budget" => {
+                i += 1;
+                tokens = Some(parse_tokens(rest.get(i).map(String::as_str).unwrap_or(""))?);
+            }
+            "--minutes" | "--time-budget" => {
+                i += 1;
+                minutes = Some(parse_minutes(
+                    rest.get(i).map(String::as_str).unwrap_or(""),
+                )?);
+            }
+            "--force" => force = true,
+            _ => {}
+        }
+        i += 1;
+    }
+    if st.lifecycle == L_APPROVED || (force && st.lifecycle == L_DRAFT) {
+        // ok
+    } else if force {
+        // restart from any state
+    } else {
+        return Err(format!(
+            "需要先 approve 计划（当前 lifecycle={}）；或加 --force 强制开始",
+            st.lifecycle
+        ));
+    }
+    if st.tasks.is_empty() {
+        return Err("没有任务，先用 `vibe-anchor goal task-add` 添加".into());
+    }
+    let now = now_secs();
+    st.budget.turns_max = turns.unwrap_or(100);
+    st.budget.tokens_max = tokens.unwrap_or(5_000_000);
+    st.budget.minutes_max = minutes.unwrap_or(240);
+    st.budget.turns_used = 0;
+    st.budget.tokens_used = 0;
+    st.budget.started_at = now;
+    st.budget.paused_total_secs = 0;
+    st.budget.paused_at = 0;
+    st.lifecycle = L_PURSUING.into();
+    st.started_at = Some(now);
+    st.ended_at = None;
+    st.ended_reason = None;
+    // 重置所有任务为 pending
+    for t in &mut st.tasks {
+        t.status = "pending".into();
+        t.block_reason.clear();
+    }
+    if !advance_cursor(&mut st) {
+        return Err("没有 pending 任务".into());
+    }
+    // 记录 transcript 起始偏移，便于只统计开始后的 token
+    let sid = std::env::var("CLAUDE_CODE_SESSION_ID").unwrap_or_default();
+    if st.session_id.is_empty() {
+        st.session_id = sid.clone();
+    }
+    if let Some(tp) = transcript_path_for(dir, &st.session_id) {
+        st.transcript_path = tp.to_string_lossy().to_string();
+        if let Ok(meta) = std::fs::metadata(&tp) {
+            st.transcript_offset = meta.len();
+        }
+    }
+    push_history(&mut st, "started", "");
+    save_state(dir, &st)?;
+    println!(
+        "goal 已开始（pursuing）：cursor={}\n预算：turns≤{} tokens≤{} minutes≤{}\nStop hook 会自动驱动每一轮；状态随时看 `vibe-anchor goal status`。",
+        st.cursor, st.budget.turns_max, st.budget.tokens_max, st.budget.minutes_max
+    );
+    println!(
+        "提示：若当前会话的 Stop hook 续跑上限默认值过低，请用 vibe-claude 启动的会话（启动脚本已设置 {}={}）。",
+        BLOCK_CAP_ENV, DEFAULT_BLOCK_CAP
+    );
+    Ok(0)
+}
+
+fn transcript_path_for(dir: &Path, session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty() {
+        return None;
+    }
+    let slug = dir.to_string_lossy().replace('/', "-");
+    let p = PathBuf::from(home_dir())
+        .join(".claude")
+        .join("projects")
+        .join(slug)
+        .join(format!("{session_id}.jsonl"));
+    if p.exists() { Some(p) } else { None }
+}
+
+fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let mut criterion = 0usize;
+    let mut note_parts: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--criterion" | "--c" => {
+                i += 1;
+                criterion = rest
+                    .get(i)
+                    .and_then(|s| s.trim_start_matches('#').parse().ok())
+                    .unwrap_or(0);
+            }
+            other => note_parts.push(other.to_string()),
+        }
+        i += 1;
+    }
+    let note = note_parts.join(" ");
+    if note.trim().is_empty() {
+        return Err("用法：vibe-anchor goal evidence --criterion N \"证据说明\"".into());
+    }
+    let idx = active_task_index(&st).ok_or("没有正在执行的任务")?;
+    if criterion > st.tasks[idx].criteria.len() && !st.tasks[idx].criteria.is_empty() {
+        return Err(format!(
+            "criterion {} 超出范围（1..={}）",
+            criterion,
+            st.tasks[idx].criteria.len()
+        ));
+    }
+    st.tasks[idx].evidence.push(Evidence {
+        ts: now_secs(),
+        criterion,
+        note: note.clone(),
+    });
+    let tid = st.tasks[idx].id.clone();
+    push_history(&mut st, "evidence", &format!("{tid} c{criterion}: {note}"));
+    save_state(dir, &st)?;
+    println!(
+        "已记录证据（{}，criterion {}）：{}",
+        st.tasks[idx].id, criterion, note
+    );
+    Ok(0)
+}
+
+fn task_achieved(st: &mut GoalState, idx: usize) -> bool {
+    let t = &mut st.tasks[idx];
+    // 验收门槛：有明确验收标准时，每条标准都必须有对应证据（criterion 1..=n）
+    if !t.criteria.is_empty() {
+        let covered: BTreeSet<usize> = t
+            .evidence
+            .iter()
+            .filter(|e| e.criterion >= 1)
+            .map(|e| e.criterion)
+            .collect();
+        let all: BTreeSet<usize> = (1..=t.criteria.len()).collect();
+        if !all.is_subset(&covered) {
+            return false;
+        }
+    }
+    if t.evidence.is_empty() && !t.criteria.is_empty() {
+        return false;
+    }
+    t.status = "achieved".into();
+    t.block_reason.clear();
+    true
+}
+
+fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let idx = if let Some(id) = arg_value(rest, "--task") {
+        st.tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| format!("没有任务 {id}"))?
+    } else {
+        active_task_index(&st).ok_or("没有正在执行的任务")?
+    };
+    if !task_achieved(&mut st, idx) {
+        let t = &st.tasks[idx];
+        let missing: Vec<String> = t
+            .criteria
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !t.evidence.iter().any(|e| e.criterion == i + 1))
+            .map(|(i, c)| format!("#{} {}", i + 1, c))
+            .collect();
+        return Err(format!(
+            "任务 {} 不能标记完成：还有验收标准没有证据：{}（用 `vibe-anchor goal evidence --criterion N \"...\"` 补充）",
+            t.id,
+            if missing.is_empty() {
+                "需要至少一条证据".to_string()
+            } else {
+                missing.join("；")
+            }
+        ));
+    }
+    let done_id = st.tasks[idx].id.clone();
+    push_history(&mut st, "task-achieved", &done_id);
+    let next = advance_cursor(&mut st);
+    if !next {
+        // 全部任务完成 → achieved
+        st.lifecycle = L_ACHIEVED.into();
+        st.ended_at = Some(now_secs());
+        st.ended_reason = Some("all tasks achieved".into());
+        push_history(&mut st, "achieved", "");
+        save_state(dir, &st)?;
+        println!("🎉 全部任务完成，goal 达成（achieved）：{}", st.goal_id);
+        return Ok(0);
+    }
+    save_state(dir, &st)?;
+    println!(
+        "任务 {} 已完成 ✓；下一个任务：{} — {}",
+        done_id,
+        st.cursor,
+        st.tasks[active_task_index(&st).unwrap_or(0)].title
+    );
+    Ok(0)
+}
+
+fn cmd_block(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let reason = if rest.is_empty() {
+        "blocked".to_string()
+    } else {
+        rest.join(" ")
+    };
+    let idx = active_task_index(&st).ok_or("没有正在执行的任务")?;
+    let id = st.tasks[idx].id.clone();
+    st.tasks[idx].status = "blocked".into();
+    st.tasks[idx].block_reason = reason.clone();
+    push_history(&mut st, "task-blocked", &format!("{id}: {reason}"));
+    let next = advance_cursor(&mut st);
+    if !next {
+        st.lifecycle = L_UNMET.into();
+        st.ended_at = Some(now_secs());
+        st.ended_reason = Some(format!("blocked on {id}: {reason}"));
+        push_history(&mut st, "unmet", &reason);
+        save_state(dir, &st)?;
+        println!(
+            "任务 {} 已阻塞（{}），且没有剩余任务 → goal 结束（unmet）。",
+            id, reason
+        );
+        return Ok(0);
+    }
+    save_state(dir, &st)?;
+    println!(
+        "任务 {} 已阻塞（{}）；下一个任务：{}",
+        id, reason, st.cursor
+    );
+    Ok(0)
+}
+
+fn cmd_pause(dir: &Path) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    if st.lifecycle != L_PURSUING {
+        return Err(format!("只有 pursuing 可以 pause（当前 {}）", st.lifecycle));
+    }
+    st.lifecycle = L_PAUSED.into();
+    st.budget.paused_at = now_secs();
+    push_history(&mut st, "paused", "");
+    save_state(dir, &st)?;
+    println!("goal 已暂停（paused），Stop hook 不会再续跑；`vibe-anchor goal resume` 恢复。");
+    Ok(0)
+}
+
+fn cmd_resume(dir: &Path) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    match st.lifecycle.as_str() {
+        L_PAUSED => {
+            if st.budget.paused_at > 0 {
+                st.budget.paused_total_secs += (now_secs() - st.budget.paused_at).max(0);
+                st.budget.paused_at = 0;
+            }
+            st.lifecycle = L_PURSUING.into();
+            push_history(&mut st, "resumed", "");
+            save_state(dir, &st)?;
+            println!("goal 已恢复（pursuing）。");
+            Ok(0)
+        }
+        L_BUDGET => {
+            println!(
+                "goal 处于 budget-limited；请用 `vibe-anchor goal extend --turns N|--tokens N|--minutes N` 或重新 `goal start --force`。"
+            );
+            Ok(1)
+        }
+        other => {
+            println!("当前状态 {other}，无需 resume。");
+            Ok(1)
+        }
+    }
+}
+
+fn cmd_extend(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let mut changed = false;
+    let mut i = 0;
+    while i < rest.len() {
+        match rest[i].as_str() {
+            "--turns" | "--max-iter" => {
+                i += 1;
+                st.budget.turns_max = parse_amount(rest.get(i).map(String::as_str).unwrap_or(""))?;
+                changed = true;
+            }
+            "--tokens" | "--token-budget" => {
+                i += 1;
+                st.budget.tokens_max = parse_tokens(rest.get(i).map(String::as_str).unwrap_or(""))?;
+                changed = true;
+            }
+            "--minutes" | "--time-budget" => {
+                i += 1;
+                st.budget.minutes_max =
+                    parse_minutes(rest.get(i).map(String::as_str).unwrap_or(""))?;
+                changed = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if !changed {
+        return Err("用法：vibe-anchor goal extend [--turns N] [--tokens N] [--minutes N]".into());
+    }
+    if st.lifecycle == L_BUDGET {
+        st.lifecycle = L_PURSUING.into();
+        st.budget.paused_at = 0;
+        st.ended_at = None;
+        st.ended_reason = None;
+        push_history(&mut st, "extended", "");
+    }
+    save_state(dir, &st)?;
+    println!(
+        "预算已更新：turns≤{} tokens≤{} minutes≤{}（lifecycle={}）",
+        st.budget.turns_max, st.budget.tokens_max, st.budget.minutes_max, st.lifecycle
+    );
+    Ok(0)
+}
+
+fn cmd_abandon(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let reason = if rest.is_empty() {
+        "abandoned".into()
+    } else {
+        rest.join(" ")
+    };
+    st.lifecycle = L_UNMET.into();
+    st.ended_at = Some(now_secs());
+    st.ended_reason = Some(reason.clone());
+    push_history(&mut st, "abandoned", &reason);
+    save_state(dir, &st)?;
+    println!("goal 已放弃（unmet）：{reason}");
+    Ok(0)
+}
+
+fn cmd_clear(dir: &Path) -> Result<i32, String> {
+    let gd = goal_dir(dir);
+    if gd.exists() {
+        std::fs::remove_dir_all(&gd).map_err(|e| format!("清理 goal 目录失败：{e}"))?;
+        println!("已清除 goal 状态：{}", gd.display());
+    } else {
+        println!("当前目录没有 goal。");
+    }
+    Ok(0)
+}
+
+fn arg_value(rest: &[String], key: &str) -> Option<String> {
+    let mut i = 0;
+    while i < rest.len() {
+        if rest[i] == key {
+            return rest.get(i + 1).cloned();
+        }
+        if let Some(v) = rest[i].strip_prefix(&format!("{key}=")) {
+            return Some(v.to_string());
+        }
+        i += 1;
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
+// Stop hook
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Default, Deserialize)]
+struct HookInput {
+    #[serde(default)]
+    session_id: String,
+    #[serde(default)]
+    transcript_path: String,
+    #[serde(default)]
+    cwd: String,
+    #[serde(default)]
+    stop_hook_active: bool,
+    #[serde(default)]
+    last_assistant_message: String,
+}
+
+fn tally_new_tokens(path: &Path, offset: &mut u64) -> u64 {
+    let data = match std::fs::read(path) {
+        Ok(d) => d,
+        Err(_) => return 0,
+    };
+    if data.len() < *offset as usize {
+        // 文件被截断/轮转：从头读
+        *offset = 0;
+    }
+    let start = *offset as usize;
+    let slice = &data[start..];
+    let mut total = 0u64;
+    let mut consumed = 0usize;
+    for chunk in slice.split_inclusive(|b| *b == b'\n') {
+        let complete = chunk.last() == Some(&b'\n');
+        if !complete {
+            break;
+        }
+        consumed += chunk.len();
+        let line = String::from_utf8_lossy(chunk);
+        if !line.contains("\"assistant\"") {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            if v.get("type").and_then(|x| x.as_str()) == Some("assistant") {
+                if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
+                    for k in [
+                        "input_tokens",
+                        "output_tokens",
+                        "cache_creation_input_tokens",
+                    ] {
+                        total += u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
+                    }
+                }
+            }
+        }
+    }
+    *offset += consumed as u64;
+    total
+}
+
+fn strip_code_regions(text: &str) -> String {
+    let mut out = String::new();
+    let mut in_fence = false;
+    for line in text.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+            continue;
+        }
+        if !in_fence {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn extract_tag(text: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let i = text.find(&open)? + open.len();
+    let j = text[i..].find(&close)? + i;
+    Some(text[i..j].trim().to_string())
+}
+
+fn cmd_hook() -> Result<i32, String> {
+    let mut raw = String::new();
+    let _ = std::io::stdin().read_to_string(&mut raw);
+    let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
+    let dir = if !input.cwd.is_empty() {
+        PathBuf::from(&input.cwd)
+    } else {
+        project_dir()?
+    };
+    let mut st = match load_state(&dir) {
+        Some(s) => s,
+        None => return Ok(0), // 本项目没有 goal：放行
+    };
+    if st.lifecycle != L_PURSUING || !st.stop_hook_driver {
+        return Ok(0);
+    }
+    // 会话绑定：未绑定 → 绑定当前会话；已绑定但不同 → 自动重绑到当前活跃会话
+    // （vibe-anchor 一个目录只跑一个会话；会话重启/--resume 后 session_id 会变，
+    //  不重绑的话 goal 会失去 Stop hook 驱动）。
+    if st.session_id.is_empty() {
+        st.session_id = input.session_id.clone();
+    } else if !input.session_id.is_empty() && st.session_id != input.session_id {
+        let old = st.session_id.clone();
+        let new_id = input.session_id.clone();
+        st.session_id = new_id.clone();
+        push_history(&mut st, "session-rebound", &format!("{old} -> {new_id}"));
+        let _ = save_state(&dir, &st);
+    }
+    // 当前会话的 transcript 路径变了（重绑/新会话）：从当前文件末尾开始统计 token
+    if !input.transcript_path.is_empty() && st.transcript_path != input.transcript_path {
+        st.transcript_path = input.transcript_path.clone();
+        st.transcript_offset = std::fs::metadata(&input.transcript_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+    }
+    let now = now_secs();
+
+    // 1) token 统计
+    if !st.transcript_path.is_empty() {
+        let p = PathBuf::from(&st.transcript_path);
+        let mut off = st.transcript_offset;
+        let delta = tally_new_tokens(&p, &mut off);
+        st.budget.tokens_used += delta;
+        st.transcript_offset = off;
+    }
+
+    // 2) 解析本轮 assistant 输出里的标签（兼容显式的 CLI 调用）
+    let msg = strip_code_regions(&input.last_assistant_message);
+    let mut notes: Vec<String> = Vec::new();
+    if let Some(idx) = active_task_index(&st) {
+        let tid = st.tasks[idx].id.clone();
+        // <task-status>achieved|blocked</task-status>
+        if let Some(status) =
+            extract_tag(&msg, "task-status").or_else(|| extract_tag(&msg, "status"))
+        {
+            let low = status.to_lowercase();
+            if low.contains("achiev") || low.contains("done") {
+                if task_achieved(&mut st, idx) {
+                    push_history(&mut st, "task-achieved(tag)", &tid);
+                    let next = advance_cursor(&mut st);
+                    if !next {
+                        st.lifecycle = L_ACHIEVED.into();
+                        st.ended_at = Some(now);
+                        st.ended_reason = Some("all tasks achieved".into());
+                        push_history(&mut st, "achieved", "");
+                    }
+                } else {
+                    notes.push(format!("任务 {tid} 声称已完成，但验收标准还没有逐条证据，未通过；请用 `vibe-anchor goal evidence --criterion N` 补证据。"));
+                }
+            } else if low.contains("block") {
+                let reason = extract_tag(&msg, "blocker").unwrap_or_else(|| "blocked(tag)".into());
+                st.tasks[idx].status = "blocked".into();
+                st.tasks[idx].block_reason = reason.clone();
+                push_history(&mut st, "task-blocked(tag)", &format!("{tid}: {reason}"));
+                let next = advance_cursor(&mut st);
+                if !next {
+                    st.lifecycle = L_UNMET.into();
+                    st.ended_at = Some(now);
+                    st.ended_reason = Some(format!("blocked on {tid}: {reason}"));
+                }
+            }
+        }
+    }
+
+    // 3) 如果生命周期已经结束：保存并输出 systemMessage，放行
+    if st.lifecycle == L_ACHIEVED {
+        save_state(&dir, &st)?;
+        println!(
+            "{}",
+            serde_json::json!({"systemMessage": format!("🎉 vibe-goal 达成（{}）：全部任务已验收完成。", st.goal_id)})
+        );
+        return Ok(0);
+    }
+    if st.lifecycle == L_UNMET {
+        save_state(&dir, &st)?;
+        let r = st.ended_reason.clone().unwrap_or_default();
+        println!(
+            "{}",
+            serde_json::json!({"systemMessage": format!("⛔ vibe-goal 未达成（{}）：{r}", st.goal_id)})
+        );
+        return Ok(0);
+    }
+    if st.lifecycle != L_PURSUING {
+        save_state(&dir, &st)?;
+        return Ok(0);
+    }
+
+    // 4) 预算检查
+    if let Some(axis) = budget_exhausted(&st, now) {
+        st.lifecycle = L_BUDGET.into();
+        st.ended_at = Some(now);
+        st.ended_reason = Some(format!(
+            "budget exhausted: {axis} (turns {}/{}, tokens {}/{}, minutes {}/{})",
+            st.budget.turns_used,
+            st.budget.turns_max,
+            st.budget.tokens_used,
+            st.budget.tokens_max,
+            elapsed_secs(&st, now) / 60,
+            st.budget.minutes_max
+        ));
+        push_history(&mut st, "budget-limited", axis);
+        save_state(&dir, &st)?;
+        println!(
+            "{}",
+            serde_json::json!({"systemMessage": format!("⛔ vibe-goal 预算耗尽（{axis}），已停止自动续跑：{}。可用 `vibe-anchor goal extend` 或 `goal status` 查看。", st.ended_reason.clone().unwrap_or_default())})
+        );
+        return Ok(0);
+    }
+
+    // 5) 还有预算：消耗一轮并 block，把当前任务与续跑指示喂回
+    st.budget.turns_used += 1;
+    save_state(&dir, &st)?;
+    let mut reason = continuation_prompt(&st, now);
+    for n in &notes {
+        reason.push_str("\n注意：");
+        reason.push_str(n);
+        reason.push('\n');
+    }
+    let _ = input.stop_hook_active;
+    println!(
+        "{}",
+        serde_json::json!({
+            "decision": "block",
+            "reason": reason,
+            "systemMessage": format!("🔄 vibe-goal turn {}/{}{}", st.budget.turns_used, st.budget.turns_max, if st.budget.turns_max == 0 { "" } else { "" })
+        })
+    );
+    Ok(0)
+}
+
+// ---------------------------------------------------------------------------
+// 安装斜线命令与 Stop hook
+// ---------------------------------------------------------------------------
+
+const SLASH_COMMAND: &str = r#"---
+description: "vibe-anchor goal：目标拆解 + 预算(turns/tokens/分钟) + 证据验收 + Stop hook 自动续跑"
+argument-hint: "plan <目标> | approve | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | achieve | block <原因> | pause | resume | extend [--turns N] [--tokens N] [--minutes N] | abandon [原因] | clear | help"
+allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)"]
+---
+
+用户执行了 `/vibe-goal $ARGUMENTS`。按第一个词（子命令）处理：
+
+- **plan <目标>**：先运行 `vibe-anchor goal plan "<目标>"`（若已有进行中的 goal 会提示）。然后阅读仓库（README、目录结构、现有测试/构建命令），把目标拆成 3~8 个可独立验收的任务；对每个任务执行：
+  `vibe-anchor goal task-add --title "标题" --desc "说明" --criteria "验收标准1;;验收标准2" --validate "验证命令"`
+  完成后运行 `vibe-anchor goal status` 展示计划，并提示用户下一步 `/vibe-goal approve`、`/vibe-goal start`。不要直接开始跑 `start`。
+- **approve**：运行 `vibe-anchor goal approve`，然后提示 `/vibe-goal start [--turns N] [--tokens N] [--minutes N]`。
+- **start ...**：运行 `vibe-anchor goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数用默认 100 turns / 5M tokens / 240 分钟）。成功后会显示第一个任务；随后 Stop hook 会在每轮结束时自动把你带回循环（不需要用户再说话）。
+- **status** / **current** / **pause** / **resume** / **abandon** / **clear**：直接运行 `vibe-anchor goal <子命令> ...` 并复述结果。
+- **evidence <说明> [--criterion N]**：运行 `vibe-anchor goal evidence ...`。
+- **achieve**：运行 `vibe-anchor goal achieve`（有验收标准时必须先用 evidence 逐条记录，否则会被拒绝并告诉你缺哪条）。
+- **block <原因>**：运行 `vibe-anchor goal block "<原因>"`。
+- **extend ...**：运行 `vibe-anchor goal extend ...`。
+- **help** 或空：运行 `vibe-anchor goal help`。
+
+重要：在 goal 处于 pursuing 时，每一轮结束前都要：对完成的验收标准用 `vibe-anchor goal evidence --criterion N "..."` 记证据；全部通过后 `vibe-anchor goal achieve`；无法推进则 `vibe-anchor goal block "..."`。
+"#;
+
+fn hook_command(bin: &str) -> String {
+    format!("{} goal hook", crate::util::sh_quote(bin))
+}
+
+/// 在 settings.json 的 Stop hooks 里幂等添加我们的 hook。
+fn add_stop_hook(settings_path: &Path, bin: &str) -> Result<bool, String> {
+    let mut val: serde_json::Value = if settings_path.exists() {
+        serde_json::from_str(&std::fs::read_to_string(settings_path).unwrap_or_default())
+            .map_err(|e| format!("解析 {} 失败：{e}", settings_path.display()))?
+    } else {
+        serde_json::json!({})
+    };
+    let cmd = hook_command(bin);
+    let hooks = val
+        .as_object_mut()
+        .ok_or("settings.json 不是 JSON 对象")?
+        .entry("hooks")
+        .or_insert_with(|| serde_json::json!({}));
+    let stop = hooks
+        .as_object_mut()
+        .ok_or("settings.hooks 不是对象")?
+        .entry("Stop")
+        .or_insert_with(|| serde_json::json!([]));
+    let arr = stop.as_array_mut().ok_or("settings.hooks.Stop 不是数组")?;
+    // 已经存在（任意 group）就返回
+    let exists = arr.iter().any(|g| {
+        g.get("hooks")
+            .and_then(|h| h.as_array())
+            .map(|hs| {
+                hs.iter().any(|h| {
+                    h.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(|c| c.contains("goal hook") && c.contains("vibe-anchor"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    });
+    if exists {
+        return Ok(false);
+    }
+    arr.push(serde_json::json!({
+        "matcher": "",
+        "hooks": [{"type": "command", "command": cmd, "timeout": 15}]
+    }));
+    if let Some(parent) = settings_path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    let text =
+        serde_json::to_string_pretty(&val).map_err(|e| format!("序列化 settings 失败：{e}"))?;
+    let tmp = settings_path.with_extension("json.va-tmp");
+    std::fs::write(&tmp, text).map_err(|e| format!("写 settings 临时文件失败：{e}"))?;
+    std::fs::rename(&tmp, settings_path).map_err(|e| format!("更新 settings 失败：{e}"))?;
+    Ok(true)
+}
+
+fn remove_stop_hook(settings_path: &Path) -> Result<bool, String> {
+    if !settings_path.exists() {
+        return Ok(false);
+    }
+    let text = std::fs::read_to_string(settings_path).unwrap_or_default();
+    let mut val: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return Ok(false),
+    };
+    let mut removed = false;
+    if let Some(arr) = val
+        .get_mut("hooks")
+        .and_then(|h| h.get_mut("Stop"))
+        .and_then(|s| s.as_array_mut())
+    {
+        for g in arr.iter_mut() {
+            if let Some(hs) = g.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+                let before = hs.len();
+                hs.retain(|h| {
+                    !h.get("command")
+                        .and_then(|c| c.as_str())
+                        .map(|c| c.contains("goal hook") && c.contains("vibe-anchor"))
+                        .unwrap_or(false)
+                });
+                if hs.len() != before {
+                    removed = true;
+                }
+            }
+        }
+        arr.retain(|g| {
+            g.get("hooks")
+                .and_then(|h| h.as_array())
+                .map(|hs| !hs.is_empty())
+                .unwrap_or(true)
+        });
+    }
+    if removed {
+        let text =
+            serde_json::to_string_pretty(&val).map_err(|e| format!("序列化 settings 失败：{e}"))?;
+        let tmp = settings_path.with_extension("json.va-tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("写 settings 临时文件失败：{e}"))?;
+        std::fs::rename(&tmp, settings_path).map_err(|e| format!("更新 settings 失败：{e}"))?;
+    }
+    Ok(removed)
+}
+
+fn claude_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("CLAUDE_DIR") {
+        if !d.trim().is_empty() {
+            return PathBuf::from(d);
+        }
+    }
+    PathBuf::from(home_dir()).join(".claude")
+}
+
+fn cmd_install_slash() -> Result<i32, String> {
+    let cdir = claude_dir();
+    let cmd_dir = cdir.join("commands");
+    std::fs::create_dir_all(&cmd_dir)
+        .map_err(|e| format!("创建 {} 失败：{e}", cmd_dir.display()))?;
+    let cmd_path = cmd_dir.join("vibe-goal.md");
+    std::fs::write(&cmd_path, SLASH_COMMAND).map_err(|e| format!("写斜线命令失败：{e}"))?;
+    println!(
+        "已安装斜线命令：{}（新开/重载 Claude Code 会话后可用 /vibe-goal）",
+        cmd_path.display()
+    );
+    // Stop hook：用当前可执行文件（优先 ~/.local/bin/vibe-anchor，若有）
+    let bin = {
+        let local = PathBuf::from(home_dir()).join(".local/bin/vibe-anchor");
+        if local.exists() {
+            local.to_string_lossy().to_string()
+        } else {
+            std::env::current_exe()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_else(|_| "vibe-anchor".into())
+        }
+    };
+    let settings = cdir.join("settings.json");
+    let added = add_stop_hook(&settings, &bin)?;
+    println!(
+        "Stop hook {}：{}（命令：{}）",
+        if added { "已添加" } else { "已存在" },
+        settings.display(),
+        hook_command(&bin)
+    );
+    Ok(0)
+}
+
+fn cmd_uninstall_slash() -> Result<i32, String> {
+    let cdir = claude_dir();
+    let cmd_path = cdir.join("commands/vibe-goal.md");
+    if cmd_path.exists() {
+        let _ = std::fs::remove_file(&cmd_path);
+        println!("已移除斜线命令：{}", cmd_path.display());
+    }
+    let removed = remove_stop_hook(&cdir.join("settings.json"))?;
+    println!(
+        "Stop hook {}",
+        if removed {
+            "已移除"
+        } else {
+            "本来就没有"
+        }
+    );
+    Ok(0)
+}
+
+fn help_text() -> &'static str {
+    r#"vibe-anchor goal —— 目标驱动的持续执行（内置，不依赖第三方插件）
+
+斜线命令（在 Claude Code 里）：/vibe-goal <子命令> ...
+  /vibe-goal plan <目标>        创建目标并拆解任务（draft）
+  /vibe-goal approve            批准计划（approved）
+  /vibe-goal start [--turns N] [--tokens N] [--minutes N]
+                                 开始执行（pursuing），Stop hook 自动续跑
+  /vibe-goal status | current   查看计划/预算/当前任务/验收标准覆盖
+  /vibe-goal evidence --criterion N "说明"   为验收标准记录证据
+  /vibe-goal achieve            当前任务验收通过（每条标准都要有证据），切到下一任务
+  /vibe-goal block "原因"       当前任务阻塞，切到下一任务或结束
+  /vibe-goal pause | resume     暂停 / 恢复
+  /vibe-goal extend [--turns N] [--tokens N] [--minutes N]   调整预算
+  /vibe-goal abandon [原因]     放弃（unmet）
+  /vibe-goal clear              清除当前目录的 goal 状态
+  /vibe-goal help               本说明
+
+命令行（等价，可直接在终端用）：
+  vibe-anchor goal plan "<目标>"
+  vibe-anchor goal task-add --title "..." --desc "..." --criteria "a;;b" --validate "cmd"
+  vibe-anchor goal approve
+  vibe-anchor goal start --turns 100 --tokens 5000000 --minutes 240
+  vibe-anchor goal status | current | evidence ... | achieve | block ... | pause | resume | extend ... | abandon | clear
+  vibe-anchor goal hook          （Stop hook 入口，由 Claude Code 调用）
+  vibe-anchor goal install       （安装 /vibe-goal 斜线命令 + Stop hook 到 ~/.claude）
+  vibe-anchor goal uninstall     （卸载斜线命令 + Stop hook）
+
+预算维度：turns（续跑轮次）、tokens（input+output+cache_creation 累计）、minutes（墙钟分钟）。
+验收：任务有 criteria 时，每条标准都需有 `--criterion N` 证据，`achieve` 才会通过。
+"#
+}
+
+pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
+    if args.is_empty() {
+        print!("{}", help_text());
+        return Ok(0);
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    match sub {
+        "help" | "--help" | "-h" => {
+            print!("{}", help_text());
+            Ok(0)
+        }
+        "plan" => {
+            let force = rest.iter().any(|a| a == "--force");
+            let filtered: Vec<String> = rest.iter().filter(|a| *a != "--force").cloned().collect();
+            cmd_plan(dir, &filtered, force)
+        }
+        "task-add" | "task" => cmd_task_add(dir, rest),
+        "task-rm" | "task-remove" => cmd_task_rm(dir, rest),
+        "approve" => cmd_approve(dir),
+        "start" => cmd_start(dir, rest),
+        "status" => {
+            let st = load_state(dir).ok_or("当前目录没有 goal")?;
+            print!("{}", render_status(&st, now_secs()));
+            Ok(0)
+        }
+        "current" | "cursor" => {
+            let st = load_state(dir).ok_or("当前目录没有 goal")?;
+            print!("{}", render_cursor(&st, now_secs()));
+            Ok(0)
+        }
+        "evidence" | "ev" => cmd_evidence(dir, rest),
+        "achieve" => cmd_achieve(dir, rest),
+        "block" => cmd_block(dir, rest),
+        "pause" => cmd_pause(dir),
+        "resume" => cmd_resume(dir),
+        "extend" => cmd_extend(dir, rest),
+        "abandon" => cmd_abandon(dir, rest),
+        "clear" => cmd_clear(dir),
+        "hook" => cmd_hook(),
+        "install" => cmd_install_slash(),
+        "uninstall" => cmd_uninstall_slash(),
+        "json" => {
+            let st = load_state(dir).ok_or("当前目录没有 goal")?;
+            println!("{}", serde_json::to_string_pretty(&st).unwrap());
+            Ok(0)
+        }
+        other => Err(format!(
+            "未知子命令 `{other}`（`vibe-anchor goal help` 查看用法）"
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_amounts() {
+        assert_eq!(parse_amount("5000000").unwrap(), 5_000_000);
+        assert_eq!(parse_amount("5m").unwrap(), 5);
+        assert_eq!(parse_amount("2h").unwrap(), 120);
+        assert_eq!(parse_amount("100k").unwrap(), 100_000);
+        assert_eq!(parse_minutes("8h").unwrap(), 480);
+        assert_eq!(parse_minutes("90").unwrap(), 90);
+        assert_eq!(parse_minutes("90s").unwrap(), 2);
+        assert_eq!(parse_tokens("5m").unwrap(), 5_000_000);
+        assert_eq!(parse_tokens("500k").unwrap(), 500_000);
+        assert_eq!(parse_tokens("5000000").unwrap(), 5_000_000);
+    }
+
+    #[test]
+    fn budget_axes() {
+        let mut st = GoalState {
+            version: 1,
+            goal_id: "g".into(),
+            mission: "m".into(),
+            lifecycle: L_PURSUING.into(),
+            cursor: "T1".into(),
+            tasks: vec![Task {
+                id: "T1".into(),
+                title: "t".into(),
+                status: "active".into(),
+                ..Default::default()
+            }],
+            budget: Budget {
+                turns_max: 2,
+                tokens_max: 100,
+                minutes_max: 10,
+                started_at: 1000,
+                ..Default::default()
+            },
+            session_id: String::new(),
+            created_at: 0,
+            started_at: Some(1000),
+            ended_at: None,
+            ended_reason: None,
+            transcript_path: String::new(),
+            transcript_offset: 0,
+            history: vec![],
+            stop_hook_driver: true,
+        };
+        assert_eq!(budget_exhausted(&st, 1000), None);
+        st.budget.turns_used = 2;
+        assert_eq!(budget_exhausted(&st, 1000), Some("turns"));
+        st.budget.turns_used = 0;
+        st.budget.tokens_used = 100;
+        assert_eq!(budget_exhausted(&st, 1000), Some("tokens"));
+        st.budget.tokens_used = 0;
+        assert_eq!(budget_exhausted(&st, 1000 + 600), Some("minutes"));
+    }
+
+    #[test]
+    fn tag_extraction() {
+        let s = "hello <task-status>achieved</task-status> <blocker>x</blocker>";
+        assert_eq!(extract_tag(s, "task-status").as_deref(), Some("achieved"));
+        assert_eq!(extract_tag(s, "blocker").as_deref(), Some("x"));
+        let f = "```\n<task-status>achieved</task-status>\n```\nreal";
+        assert!(extract_tag(&strip_code_regions(f), "task-status").is_none());
+    }
+}

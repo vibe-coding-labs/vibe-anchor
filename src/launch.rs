@@ -172,6 +172,16 @@ pub fn render_script(
         "export STATUSBAR_LAUNCHER={}\n",
         sh_quote(launcher_name)
     ));
+    // 内置 goal 模式需要提高 Stop hook 连续 block 上限（Claude Code 默认只有 3~4 次）
+    if !cfg.env.contains_key(crate::goal::BLOCK_CAP_ENV)
+        && std::env::var(crate::goal::BLOCK_CAP_ENV).is_err()
+    {
+        s.push_str(&format!(
+            "export {}={}\n",
+            crate::goal::BLOCK_CAP_ENV,
+            crate::goal::DEFAULT_BLOCK_CAP
+        ));
+    }
     for (k, v) in &cfg.env {
         if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !k.is_empty() {
             s.push_str(&format!("export {k}={}\n", sh_quote(v)));

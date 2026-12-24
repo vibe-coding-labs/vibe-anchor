@@ -92,6 +92,37 @@ example-model | cc-agent-003 [va] | shop-web | ...
 
 非托管会话没有 `[va]`（如 `cc-agent-003 | foo`）。兜底也识别 `TMUX` 指向 `/tmp/tmux-<uid>/va` 的会话；可用 `STATUSBAR_ANCHOR_MARK` 改标记文本。修改在 `~/github/vibe-coding-labs/claude-code-status-skills`（已安装到 `~/.claude/statusbar-git-link.sh`，冒烟测试 15/15）。
 
+### 内置 goal 模式（`/vibe-goal`，不依赖第三方插件）
+
+`vibe-anchor goal` 内置了目标驱动持续执行：目标拆解 → 预算（**turns / tokens / minutes** 三维）→ 每条验收标准必须有证据 → Stop hook 自动续跑 → 验收通过推进下一任务。
+
+```bash
+vibe-anchor goal install          # 安装斜线命令 ~/.claude/commands/vibe-goal.md + Stop hook 到 settings.json（幂等）
+# 在 Claude Code 里（新开/重载会话后可用）：
+#   /vibe-goal plan "把 todo API 做完"     → 创建 goal 并自动拆出 3~8 个任务（带验收标准/validate 命令）
+#   /vibe-goal approve                    → 批准计划
+#   /vibe-goal start --turns 100 --tokens 5m --minutes 4h
+#   /vibe-goal status | current | evidence --criterion 1 "..." | achieve | block "原因" | pause | resume | extend --tokens 5m | abandon | clear
+# 命令行等价：
+vibe-anchor goal plan "目标"
+vibe-anchor goal task-add --title "..." --desc "..." --criteria "标准1;;标准2" --validate "cargo test"
+vibe-anchor goal approve
+vibe-anchor goal start --turns 100 --tokens 5000000 --minutes 240
+vibe-anchor goal status
+vibe-anchor goal evidence --criterion 1 "测试通过输出"
+vibe-anchor goal achieve
+vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用，无需手动）
+```
+
+机制要点（参考 `lokafinnsw/claude-code-goal-mode` 的思路重做，纯 Rust 零依赖）：
+- 状态存项目 `.vibe-anchor/goal/state.json`（并写 `.vibe-anchor/.gitignore` 忽略），跨 `/clear`/压缩/重开会话都在；目录不存在 goal 时 hook 直接放行（空操作）。
+- **预算三维**：`--turns N`（续跑轮次）、`--tokens N`（`5000000` / `5m` / `500k`，统计 transcript 里 `input+output+cache_creation`，增量读取）、`--minutes N`（`240` / `240m` / `4h`；暂停时间不计）。任一耗尽 → `budget-limited` 自动停止，`goal extend` 可加预算。
+- **验收门槛**：任务带 `criteria` 时，每条标准都需 `goal evidence --criterion N "..."`，否则 `achieve`（或 agent 输出 `<task-status>achieved</task-status>`）会被拒绝并列出缺哪条。
+- **自动续跑**：Stop hook 在 `pursuing` 且还有预算时返回 `{"decision":"block","reason":<渲染好的当前任务+验收标准+证据+下一步指令>}`，Claude Code 立即开始下一轮（同一会话内）。也兼容 agent 输出 `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` 标签（代码块内的不解析）。
+- **会话重绑**：会话重启/`--resume` 后 session_id 变了会自动重绑并记录 history。
+- 关键：Claude Code 默认只允许 Stop hook 连续 block **3~4 次**，`vibe-anchor` 的启动脚本已 export `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=1000`（`vibe-claude new/start` 创建的会话自动有；手动 `claude` 需自己设）。
+- `vibe-anchor goal uninstall` 可移除斜线命令与 Stop hook。
+
 ### 除了 /goal，让 Claude Code 持续工作的其他手段
 
 1. **`vibe-anchor keep`**（本次新增，推荐兜底）：`vibe-anchor keep --all --stall-secs 600` 检查每个会话：
