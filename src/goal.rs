@@ -72,6 +72,64 @@ impl Task {
     }
 }
 
+/// 证据质量校验：拒绝空/过短/敷衍的证据（如 "done"、"ok"、"完成"）。
+/// 证据要能让人复核：写清做了什么、在哪、命令输出/文件/行号。
+pub fn evidence_quality(note: &str) -> Result<(), String> {
+    let t = note.trim();
+    let n = t.chars().count();
+    if n < 8 {
+        return Err(format!(
+            "证据太短（{n} 字）：请写清做了什么、在哪（文件/命令）以及验证结果，至少 8 个字"
+        ));
+    }
+    let low = t.to_lowercase();
+    let low = low.trim_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
+    const PERFUNCTORY: &[&str] = &[
+        "done",
+        "ok",
+        "okay",
+        "pass",
+        "passed",
+        "fixed",
+        "yes",
+        "完成",
+        "已完成",
+        "通过",
+        "好了",
+        "搞定",
+        "没问题",
+        "测试通过",
+        "全部完成",
+    ];
+    // 整句只是敷衍词，或由敷衍词 + 标点/空格拼成（如「全部完成，测试通过」）
+    let compact: String = low
+        .chars()
+        .filter(|c| {
+            !c.is_whitespace() && !c.is_ascii_punctuation() && !"，。、；：！？".contains(*c)
+        })
+        .collect();
+    let all_perfunctory = !compact.is_empty()
+        && PERFUNCTORY
+            .iter()
+            .any(|w| compact == w.chars().filter(|c| !c.is_whitespace()).collect::<String>())
+        || {
+            // 逐段检查：按常见分隔符切开后每一段都是敷衍词
+            let segs: Vec<&str> = low
+                .split(|c: char| {
+                    c.is_whitespace() || c.is_ascii_punctuation() || "，。、；：！？".contains(c)
+                })
+                .filter(|s| !s.is_empty())
+                .collect();
+            !segs.is_empty() && segs.iter().all(|s| PERFUNCTORY.contains(s))
+        };
+    if PERFUNCTORY.contains(&low) || all_perfunctory {
+        return Err(format!(
+            "证据「{t}」太敷衍：请写清具体做了什么、怎么验证的（命令输出/文件/行号）"
+        ));
+    }
+    Ok(())
+}
+
 /// 已覆盖的验收标准序号集合。
 pub fn covered_criteria(t: &Task) -> BTreeSet<usize> {
     t.evidence
@@ -644,8 +702,19 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         );
     }
     p.push_str(
-        "\n【全自动模式 · 立即执行】不要在回复里复述计划、不要询问、不要等用户确认。\n\
-本轮的唯一目标是最小可验证的一步：直接改代码 / 跑命令 / 执行验证。\n\
+        "\n【全自动模式 · 完整推进】不要在回复里复述计划、不要询问、不要等用户确认。\n\
+像一支完整团队一样把当前任务做完整、做到能交付，而不是只做最小一步就停：\n\
+1. 调研：先读相关代码/文档/测试/配置，弄清现状与约束（不要凭猜改代码）；\n\
+2. 方案：想清楚改动点与边界情况，再动手；\n\
+3. 实现：把当前任务真正实现完整（含错误处理、边界、必要的测试）；\n\
+4. 编译与测试：实际运行构建/测试命令，看到通过的真实输出；\n\
+5. 自审：对照每条验收标准逐条核对，检查是否漏改、回归、遗留 TODO；\n\
+6. 交付：写清改了什么、验证了什么。\n\
+质量要求（缺一不可）：\n\
+- 不能只改一半就 achieve；不能只写计划/承诺；不能把「应该可以」当验证；\n\
+- 有 validate 命令的任务，achieve 前必须让 validate 真正通过（goal achieve 会同步跑一遍，失败会被拒）；\n\
+- 证据必须具体可复核：写清文件/行号/命令与真实输出，禁止「done」「ok」「完成」这类敷衍词；\n\
+- 发现验收标准本身不合理或与目标冲突时，用 `goal block \"原因\"` 说明，不要硬凑。\n\
 Stop hook 会在你结束本轮后自动把你带回下一轮，直到目标达成或预算耗尽。\n\
 结束时：\n\
 1. 每完成一条验收标准就立即记证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`；\n\
@@ -920,7 +989,7 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
         st.cursor, st.budget.turns_max, st.budget.tokens_max, st.budget.minutes_max
     );
     println!(
-        "\n⚡ 立即开工：现在就开始当前任务 {} 的第一步（读代码/改代码/跑命令），不要只复述计划、不要问用户。\n当前任务：{} — {}",
+        "\n⚡ 立即开工：现在就开始当前任务 {}（调研→方案→实现→编译→测试→自审→交付），不要只复述计划、不要问用户。\n当前任务：{} — {}\n质量要求：完整实现并实际跑通构建/测试；证据写清文件/命令/真实输出（禁止 done/ok/完成 这类敷衍词）；有 validate 的任务 achieve 前必须 validate 通过。",
         st.cursor,
         st.cursor,
         active_task_index(&st)
@@ -975,6 +1044,7 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if note.trim().is_empty() {
         return Err("用法：vibe-anchor goal evidence --criterion N \"证据说明\"".into());
     }
+    evidence_quality(&note)?;
     let idx = active_task_index(&st).ok_or("没有正在执行的任务")?;
     if criterion > st.tasks[idx].criteria.len() && !st.tasks[idx].criteria.is_empty() {
         return Err(format!(
@@ -1027,6 +1097,34 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
     } else {
         active_task_index(&st).ok_or("没有正在执行的任务")?
     };
+    // 质量门禁：有 validate 命令时，achieve 前同步跑一遍；失败直接拒绝。
+    // （Stop hook 每轮也会跑，但 agent 手动 achieve 时不能绕过「测试是绿的」这一关）
+    let validate = st.tasks[idx].validate.clone();
+    if !validate.is_empty() {
+        let ok = run_validate(dir, &validate);
+        let outcome = apply_validate(&mut st.tasks[idx], ok.clone(), now_secs());
+        let passes = st.tasks[idx].validate_passes;
+        let tid = st.tasks[idx].id.clone();
+        match outcome {
+            "recorded-c1" => push_history(
+                &mut st,
+                "validate-passed",
+                &format!(
+                    "{tid}（连续 {passes} 轮）自动记 c1：{}",
+                    ok.unwrap_or_default()
+                ),
+            ),
+            "failed" => {
+                push_history(&mut st, "validate-failed", &tid);
+                save_state(dir, &st)?;
+                return Err(format!(
+                    "任务 {tid} 不能标记完成：validate（`{validate}`）未通过。先修到它通过再 achieve。"
+                ));
+            }
+            _ => {}
+        }
+        save_state(dir, &st)?;
+    }
     if !task_achieved(&mut st, idx) {
         let t = &st.tasks[idx];
         let missing: Vec<String> = t
@@ -1722,6 +1820,10 @@ fn cmd_hook() -> Result<i32, String> {
         let tid = st.tasks[idx].id.clone();
         // <evidence criterion="N" note="..." [file="..." line="N"]/> 标签 → 自动记录证据
         for (crit, note) in parse_evidence_tags(&msg) {
+            if let Err(e) = evidence_quality(&note) {
+                notes.push(format!("<evidence> 标签被拒绝：{e}"));
+                continue;
+            }
             let c = crit.min(st.tasks[idx].criteria.len().max(crit));
             st.tasks[idx].evidence.push(Evidence {
                 ts: now,
@@ -1760,6 +1862,7 @@ fn cmd_hook() -> Result<i32, String> {
             }
         }
         // 自动验收：所有验收标准都有证据 → 自动 achieve 并推进（无需 agent 手动调用）
+        let validate_ok = st.tasks[idx].validate.is_empty() || st.tasks[idx].validate_passes >= 1;
         let can_auto = st.tasks[idx].criteria.is_empty() || {
             let covered: BTreeSet<usize> = st.tasks[idx]
                 .evidence
@@ -1768,7 +1871,7 @@ fn cmd_hook() -> Result<i32, String> {
                 .map(|e| e.criterion)
                 .collect();
             let all: BTreeSet<usize> = (1..=st.tasks[idx].criteria.len()).collect();
-            all.is_subset(&covered) && !st.tasks[idx].evidence.is_empty()
+            all.is_subset(&covered) && !st.tasks[idx].evidence.is_empty() && validate_ok
         };
         if can_auto && !st.tasks[idx].criteria.is_empty() {
             if task_achieved(&mut st, idx) {
@@ -1942,28 +2045,34 @@ fn cmd_session_start() -> Result<i32, String> {
 
 const SLASH_COMMAND: &str = r#"---
 description: "vibe-anchor goal：目标拆解 + 预算(turns/tokens/分钟) + 证据验收 + Stop hook 自动续跑"
-argument-hint: "plan <目标> | approve | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | achieve | block <原因> | pause | resume | extend [--turns N] [--tokens N] [--minutes N] | abandon [原因] | clear | help"
-allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)"]
+argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
+allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(cargo:*)", "Bash(npm:*)", "Bash(python3:*)"]
 ---
 
-用户执行了 `/vibe-goal $ARGUMENTS`。按第一个词（子命令）处理：
+用户执行了 `/vibe-goal $ARGUMENTS`。按第一个词处理：
 
-- **plan <目标>**：先运行 `vibe-anchor goal plan "<目标>"`（若已有进行中的 goal 会提示）。然后阅读仓库（README、目录结构、现有测试/构建命令），把目标拆成 3~8 个可独立验收的任务；对每个任务执行：
-  `vibe-anchor goal task-add --title "标题" --desc "说明" --criteria "验收标准1;;验收标准2" --validate "验证命令"`
-  完成后运行 `vibe-anchor goal status` 展示计划。全自动流程：直接运行 `vibe-anchor goal start` 即可（会自动 approve 并开始执行，无需用户再确认）。
+- **第一个词不是已知子命令（即用户直接给了目标描述）**：走全自动流程，不要停下来问用户：
+  1. 运行 `vibe-anchor goal plan "<整段目标>"`（若已有进行中的 goal 会提示；需要覆盖时加 `--force`）；
+  2. 调研仓库：读 README、目录结构、构建/测试命令、相关源码，弄清现状；
+  3. 把目标拆成 3~8 个可独立验收的任务，对每个任务执行：
+     `vibe-anchor goal task-add --title "标题" --desc "说明" --criteria "验收标准1;;验收标准2" --validate "验证命令"`
+     （验收标准要具体可验证；validate 用项目真实的构建/测试命令，如 `cargo test`）；
+  4. 运行 `vibe-anchor goal start`（自动 approve 并开始）；
+  5. **立刻开始干第一个任务**（调研→方案→实现→编译→测试→自审→交付），不要只复述计划、不要等用户确认。Stop hook 会在每轮结束时自动把你带回循环。
+- **plan <目标>**：运行 `vibe-anchor goal plan "<目标>"`，调研仓库后拆成 3~8 个任务并 `task-add`，最后 `goal status` 展示计划；全自动流程可直接 `goal start`。
 - **approve**：运行 `vibe-anchor goal approve`（可选；`start` 会自动 approve draft）。
-- **start ...**：运行 `vibe-anchor goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数 = 不设上限，尽可能持久运行）。**start 之后立刻在同一条回复里开始干当前任务（读代码/改代码/跑命令），不要只复述计划、不要问用户。** 随后 Stop hook 会在每轮结束时自动把你带回循环。验收门槛：validate 通过只自动记 #1（且需连续通过 2 轮，`--min-validate-rounds` 可调），#2 及以后必须逐条 `goal evidence --criterion N`；也可输出 `<evidence criterion="N" note="..."/>` 标签。
+- **start ...**：运行 `vibe-anchor goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数 = 不设上限）。**start 之后立刻开始干当前任务，不要只复述计划、不要问用户。** 验收门槛：validate 通过只自动记 #1（且需连续通过 2 轮），#2 及以后必须逐条 `goal evidence --criterion N`；`goal achieve` 会同步跑 validate，失败会被拒。
 - **status** / **current** / **pause** / **resume** / **abandon** / **clear**：直接运行 `vibe-anchor goal <子命令> ...` 并复述结果。
-- **evidence <说明> [--criterion N]**：运行 `vibe-anchor goal evidence ...`。
-- **achieve**：运行 `vibe-anchor goal achieve`（有验收标准时必须先用 evidence 逐条记录，否则会被拒绝并告诉你缺哪条）。
+- **evidence <说明> [--criterion N]**：运行 `vibe-anchor goal evidence ...`（证据要具体：文件/行号/命令/真实输出，禁止 done/ok/完成 这类敷衍词）。
+- **achieve**：运行 `vibe-anchor goal achieve`（每条标准都要有证据，且 validate 必须通过）。
 - **block <原因>**：运行 `vibe-anchor goal block "<原因>"`。
 - **extend ...**：运行 `vibe-anchor goal extend ...`。
 - **help** 或空：运行 `vibe-anchor goal help`。
 
-重要：在 goal 处于 pursuing 时（含用户刚发 start 的那一轮）：
-- 立即推进实质工作，不要在回复里只做计划或等待确认；
-- 每完成一条验收标准就用 `vibe-anchor goal evidence --criterion N "..."` 记证据（或输出 `<evidence criterion="N" note="..."/>`）；
-- 全部标准有证据后 `vibe-anchor goal achieve`；
+重要：在 goal 处于 pursuing 时（含用户刚发 start 的那一轮），像完整团队一样把任务做完整：
+- 调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 交付，不要只做最小一步就停；
+- 每完成一条验收标准就用 `vibe-anchor goal evidence --criterion N "..."` 记证据（或输出 `<evidence criterion="N" note="..."/>` 标签）；
+- 全部标准有证据且 validate 通过后 `vibe-anchor goal achieve`；
 - 无法推进则 `vibe-anchor goal block "..."`；
 - 上下文快满时先落证据，再 `vibe-anchor goal rotate` 换新会话继续同一个 goal。
 另外 `vibe-anchor goal watchdog` 是兜底驱动：Stop hook 断了（上下文满/退出/卡死）也能靠它把会话拉回来继续跑。
@@ -2162,7 +2271,8 @@ fn cmd_uninstall_slash() -> Result<i32, String> {
 fn help_text() -> &'static str {
     r#"vibe-anchor goal —— 目标驱动的持续执行（内置，不依赖第三方插件）
 
-斜线命令（在 Claude Code 里）：/vibe-goal <子命令> ...
+斜线命令（在 Claude Code 里）：/vibe-goal <目标描述> 直接全自动（plan→调研→拆任务→start→立刻开工）
+  /vibe-goal <目标描述>         直接给目标：自动 plan→调研→拆任务→start→立刻开工
   /vibe-goal plan <目标>        创建目标并拆解任务（draft）
   /vibe-goal approve            批准计划（可选；start 会自动 approve draft）
   /vibe-goal start [--turns N] [--tokens N] [--minutes N]
@@ -2192,7 +2302,9 @@ fn help_text() -> &'static str {
 预算维度：turns（续跑轮次）、tokens（input+output+cache_creation 累计）、minutes（墙钟分钟）；0=不限。
 验收：任务有 criteria 时，每条标准都需有 `--criterion N` 证据（或 `<evidence criterion="N" note="..."/>` 标签），`achieve` 才会通过；
       有 validate 命令时，连续通过 min_validate_rounds（默认 2）轮只自动记 #1，#2 起仍要真证据 —— validate 通过 ≠ 任务完成。
+      质量门禁：`achieve` 同步跑 validate，失败拒绝；证据拒绝过短/敷衍词（done/ok/完成 等）。
 全自动：Stop hook 每轮自动执行 validate，达标后自动记 #1 并自动 achieve 推进下一任务；
+  续跑提示要求完整工作流（调研→方案→实现→编译→测试→自审→交付），不是只做最小一步；
   连续 block 超过 30 轮且 45 分钟无进展会自动暂停（交给人），不会无限烧 token。
 人类接管：`vc attach` 会把该目录 pursuing 的 goal 暂停（history human-attached），最后一个客户端脱离后自动恢复 pursuing。
 上下文自愈：continuation prompt 带 transcript 体量与 rotate 阈值（40 MiB）；超阈值先落证据/achieve 再 `goal rotate`。
@@ -2437,6 +2549,18 @@ mod tests {
         assert_eq!(v[1].1, "manual");
         let v2 = parse_evidence_tags(r#"<evidence criterion="1" file="x.rs" line="3"/>"#);
         assert_eq!(v2[0].1, "x.rs:3");
+    }
+
+    #[test]
+    fn evidence_quality_rejects_perfunctory() {
+        assert!(evidence_quality("done").is_err());
+        assert!(evidence_quality("ok").is_err());
+        assert!(evidence_quality("完成").is_err());
+        assert!(evidence_quality("通过").is_err());
+        assert!(evidence_quality("  Done!  ").is_err());
+        assert!(evidence_quality("太短").is_err());
+        assert!(evidence_quality("cargo test --release 22 passed").is_ok());
+        assert!(evidence_quality("src/tui.rs:186 单链合并，实测树形视图 10 行").is_ok());
     }
 
     #[test]

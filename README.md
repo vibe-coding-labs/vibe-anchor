@@ -113,7 +113,8 @@ example-model | cc-agent-003 [va] | shop-web | ...
 ```bash
 vibe-anchor goal install          # 安装斜线命令 ~/.claude/commands/vibe-goal.md + Stop hook 到 settings.json（幂等）
 # 在 Claude Code 里（新开/重载会话后可用）：
-#   /vibe-goal plan "把 todo API 做完"     → 创建 goal 并自动拆出 3~8 个任务（带验收标准/validate 命令）
+#   /vibe-goal 把 todo API 做完            → 直接给目标：自动 plan→调研→拆任务→start→立刻开工（全自动）
+#   /vibe-goal plan "把 todo API 做完"     → 只创建 goal 并拆出 3~8 个任务（带验收标准/validate 命令）
 #   /vibe-goal approve                    → 批准计划
 #   /vibe-goal start --turns 100 --tokens 5m --minutes 4h
 #   /vibe-goal status | current | evidence --criterion 1 "..." | achieve | block "原因" | pause | resume | extend --tokens 5m | abandon | clear
@@ -134,6 +135,9 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
 - **真验收门槛（validate ≠ 完成）**：任务带 `criteria` 时，每条标准都需 `goal evidence --criterion N "..."`（或 `<evidence criterion="N" note="..."/>` 标签），否则 `achieve` 会被拒绝并列出缺哪条。
   - 有 `validate` 命令时，它**只**能自动覆盖第 1 条标准，且必须**连续通过 `min_validate_rounds` 轮**（默认 2；`task-add --min-validate-rounds N` 可调，失败即清零）。
   - 第 2 条起一律要真证据 —— 避免「validate 绿了就把所有标准打勾」的假验收。
+  - **质量门禁**：`goal achieve` 会同步跑一遍 validate，失败直接拒绝；hook 自动 achieve 也要求 validate 已通过（`validate_passes >= 1`）。
+  - **证据质量**：`goal evidence` 拒绝过短（<8 字）或敷衍证据（`done`/`ok`/`完成`/`全部完成，测试通过` 等），要求写清文件/行号/命令与真实输出。
+- **完整工作流**：continuation prompt 要求像完整团队一样「调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 交付」，不能只做最小一步就停；`goal start` 输出同样带质量要求。
 - **首轮即干**：`goal start` 的输出直接点名当前任务并要求立即动手；`vibe-anchor start --no-attach` 起来后发现该目录有 pursuing 的 goal，会先把一条「立即开工」短指令投进会话（`SessionStart` 上下文只在会话启动时注入一次，交互式 claude 停在空提示符不会自己动）；新会话启动时 `SessionStart` hook 也会注入完整目标+当前任务+验收标准。
 - **自动续跑**：Stop hook 在 `pursuing` 且还有预算时返回 `{"decision":"block","reason":<渲染好的当前任务+验收标准+证据+下一步指令+上下文体检>}`，Claude Code 立即开始下一轮（同一会话内）。也兼容 agent 输出 `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` 标签（代码块内的不解析）。
 - **会话重绑**：会话重启/`--resume` 后 session_id 变了会自动重绑并记录 history。
@@ -209,7 +213,8 @@ vibe-anchor config              # 当前生效配置
 
 直接敲 `va`（无参数，交互终端）进入 TUI：
 
-- **两种视图**：`v` 切换 **行视图**（平铺表格：STATE/DETAIL/LAUNCHER/MODE/ATT/AGE/DUR/ACTIVE/LAST/SESSION）与 **树形视图**（按目录层级分组：`▾ / → ▾ tmp/ → ▾ va5proj/ → ▾ sub/ → · va-xxx`，目录节点显示该目录下会话数）。
+- **两种视图**：`v` 切换 **行视图**（平铺表格：STATE/DETAIL/LAUNCHER/MODE/ATT/AGE/DUR/ACTIVE/LAST/SESSION）与 **树形视图**（按目录层级分组：`▾ /tmp/va5proj/ → ▾ sub/ → ▾ a/ → · va-xxx`，目录节点显示该目录下会话数）。
+  - **单链目录合并**：父目录到子目录之间没有会话且只有一个子目录时合并成一行（如 `/tmp/va5proj/`、`deep/x/`），把屏幕高度留给会话；有会话或多子目录处才断开。
 - **树形视图折叠/展开**：`←` 折叠当前目录（已折叠则跳到父目录）、`→` 展开（已展开则进第一个子项）、`Space` 或 `Enter` 在目录上切换折叠/展开（在会话上 `Enter` 接管、`Space` 也接管）、`z` 全部折叠/全部展开。
 - **翻页与滚动**：`↑↓/jk` 选择、`PgUp/PgDn` 按可见行数翻页、`g/G` 首尾；标题右侧显示位置 `[start-end/total]`（如 `[276-304/304]`）。几百个会话时自动放慢刷新（>150 个 2.5s、>60 个 1.5s、否则 700ms），抓屏并发化。
 - **过滤**：`/` 输入关键字（匹配 session/dir/launcher/state），两种视图都生效；`Esc` 清除。

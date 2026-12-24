@@ -183,6 +183,24 @@ fn build_tree(rows: &[ListRow], filtered: &[usize]) -> TreeNode {
     root
 }
 
+fn join_path(path: &str, name: &str) -> String {
+    if path == "/" {
+        format!("/{name}")
+    } else {
+        format!("{path}/{name}")
+    }
+}
+
+fn join_name(name: &str, child: &str) -> String {
+    if name == "/" {
+        format!("/{child}")
+    } else {
+        format!("{name}/{child}")
+    }
+}
+
+/// 展开树节点。**单链目录合并**：当前目录没有直接会话、只有一个子目录、且自身未折叠时，
+/// 与子目录合并成一行（如 `/tmp/va5proj/sub/a/`），把屏幕高度留给会话。
 fn flatten_tree(
     node: &TreeNode,
     path: &str,
@@ -191,26 +209,32 @@ fn flatten_tree(
     collapsed: &HashSet<String>,
     out: &mut Vec<Item>,
 ) {
-    let is_collapsed = collapsed.contains(path);
+    let mut cur_node = node;
+    let mut cur_path = path.to_string();
+    let mut cur_name = name.to_string();
+    let mut is_collapsed = collapsed.contains(&cur_path);
+    while !is_collapsed && cur_node.sessions.is_empty() && cur_node.children.len() == 1 {
+        let (cname, child) = cur_node.children.iter().next().unwrap();
+        cur_path = join_path(&cur_path, cname);
+        cur_name = join_name(&cur_name, cname);
+        cur_node = child;
+        is_collapsed = collapsed.contains(&cur_path);
+    }
     out.push(Item::Dir {
-        path: path.to_string(),
-        name: name.to_string(),
+        path: cur_path.clone(),
+        name: cur_name,
         depth,
-        count: node.count(),
+        count: cur_node.count(),
         collapsed: is_collapsed,
     });
     if is_collapsed {
         return;
     }
-    for (cname, child) in &node.children {
-        let cpath = if path == "/" {
-            format!("/{cname}")
-        } else {
-            format!("{path}/{cname}")
-        };
+    for (cname, child) in &cur_node.children {
+        let cpath = join_path(&cur_path, cname);
         flatten_tree(child, &cpath, cname, depth + 1, collapsed, out);
     }
-    for &i in &node.sessions {
+    for &i in &cur_node.sessions {
         out.push(Item::Session {
             row: i,
             depth: depth + 1,
@@ -225,6 +249,9 @@ fn build_items(ui: &UiState, filtered: &[usize]) -> Vec<Item> {
             .map(|&i| Item::Session { row: i, depth: 0 })
             .collect(),
         ViewMode::Tree => {
+            if filtered.is_empty() {
+                return Vec::new();
+            }
             let root = build_tree(&ui.rows, filtered);
             let mut out = Vec::new();
             flatten_tree(&root, "/", "/", 0, &ui.collapsed, &mut out);
@@ -908,16 +935,20 @@ mod tests {
         assert_eq!(root.count(), 3);
         let mut out = Vec::new();
         flatten_tree(&root, "/", "/", 0, &HashSet::new(), &mut out);
-        // 根 + home + x + alpha + 2 会话 + beta + 1 会话 = 8
-        assert_eq!(out.len(), 8);
-        // 折叠 /home/x：只剩 根 + home + x
+        // 单链合并：/home/x 合并成一行（根 / 与 home 都被合并掉）+ alpha + 2 会话 + beta + 1 会话 = 6
+        assert_eq!(out.len(), 6);
+        assert!(
+            matches!(&out[0], Item::Dir { path, name, depth: 0, count: 3, collapsed: false, .. }
+            if path == "/home/x" && name == "/home/x")
+        );
+        // 折叠 /home/x：只剩合并后的 1 行
         let mut collapsed = HashSet::new();
         collapsed.insert("/home/x".to_string());
         let mut out2 = Vec::new();
         flatten_tree(&root, "/", "/", 0, &collapsed, &mut out2);
-        assert_eq!(out2.len(), 3);
+        assert_eq!(out2.len(), 1);
         assert!(
-            matches!(&out2[2], Item::Dir { path, collapsed: true, count: 3, .. } if path == "/home/x")
+            matches!(&out2[0], Item::Dir { path, collapsed: true, count: 3, .. } if path == "/home/x")
         );
     }
 
