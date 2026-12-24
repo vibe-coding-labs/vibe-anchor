@@ -156,10 +156,15 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
 
 - **底部没有 tmux 绿色状态条**（`status off`）：只保留 Claude Code 自己的底栏。
 - **两层 tmux 不打架**：va 自己用 `prefix2 C-a`（`C-b` 仍是默认 prefix），外层是你的 tmux 时相关快捷键不冲突。
-- **能看超过一屏**：`history-limit 100000`；在 attach 里用鼠标滚轮或 PageUp 滚进 copy-mode 回看历史。
-- **鼠标滚轮 / 选择复制**：`mouse on`；拖选自动进 copy-mode，松开即复制（`Ctrl-b ]` 粘贴）。`|` 管道模式下不受影响。
+- **能看超过一屏**：`history-limit 20000`；回看历史用键盘 copy-mode（`C-b [` 或 `C-a [` 进入，PageUp/方向键滚动，`q` 退出）。
+- **鼠标/复制交给终端（`mouse off`）**：托管 tmux 不再接管鼠标，拖选和滚轮都直接交给终端——
+  - **iTerm2**：按住鼠标拖选文字即复制到系统剪贴板（原生选区），`Cmd+V` 粘贴；滚轮就是终端自己的回滚。
+  - 其他终端：拖选复制，用终端自身的粘贴快捷键。
+  - 键盘 copy-mode 仍可用：`C-b [`（或 `C-a [`）进入 → `C-Space` 开始选择 → 方向键移动 → `y` 复制并退出；复制走 OSC52（`set-clipboard on`）直接进终端剪贴板。
+  - `vibe-anchor doctor` 的 `mouse-copy` 项会检查 `mouse off` + `set-clipboard on`；`doctor --fix` 与任意 `start/new/attach` 都会重新应用（老 server 上残留的 `mouse on` 会被改回 `off`）。
+  - 注意：若 `~/.tmux.conf` 里自己写了 `set -g mouse on`，va 的独立 server 启动时会加载它；`doctor --fix` / 任意 attach 会再覆盖回 `off`。
 - **尺寸自适应**：`window-size latest`，attach 时按当前终端尺寸自适应（实测 35×120 客户端 → pane 变 120×35），退出后保持。
-- 想要真正的系统剪贴板复制，可把 `~/.tmux.conf` 里的 `copy-pipe` 配好（本工具不覆盖用户自己的 tmux 配置）。
+- 本工具不覆盖用户自己的 `~/.tmux.conf`；但 va 的独立 server 会加载它，所以 `mouse` / `set-clipboard` 以 va 的设置为准（`mouse off`、`set-clipboard on`）。
 
 ## 其余命令
 

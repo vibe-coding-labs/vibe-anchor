@@ -1005,13 +1005,13 @@ pub(crate) fn tmux_start(
     let _ = ctx
         .tmux
         .run(&["set-option", "-w", "-t", name, "remain-on-exit", "on"]);
-    install_ctrl_z_detach(ctx);
+    install_terminal_ux(ctx);
     // 像个正常终端（全局 + 会话级都设，新老会话都覆盖）：
     // - status off：底部不要绿色状态条（只保留 Claude 自己的底栏）
     // - history-limit 很大：能回滚看到超过一屏的内容
-    // - mouse on：滚轮滚进 tmux copy-mode、拖选复制
+    // - mouse off：拖选 / 滚轮交给终端（iTerm2 原生选区复制；tmux 不接管鼠标）
     // - window-size latest：接管时按当前客户端尺寸自适应，退出后回到 200x50
-    for opt in ["mouse on", "window-size latest", "prefix2 C-a"] {
+    for opt in ["mouse off", "window-size latest", "prefix2 C-a"] {
         let kv: Vec<&str> = opt.split(' ').collect();
         if ctx.tmux.run(&["set-option", "-g", kv[0], kv[1]]).is_err()
             && kv[0] == "window-size"
@@ -1026,7 +1026,7 @@ pub(crate) fn tmux_start(
     let _ = ctx
         .tmux
         .run(&["set-option", "-t", name, "history-limit", "20000"]);
-    let _ = ctx.tmux.run(&["set-option", "-t", name, "mouse", "on"]);
+    let _ = ctx.tmux.run(&["set-option", "-t", name, "mouse", "off"]);
     let _ = ctx.tmux.set_opt(name, "window-size", "latest");
     // 记录 registry
     let mut reg = Registry::load();
@@ -1239,6 +1239,16 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
             "\n  进入会话… 离开：按 Ctrl-z（推荐）或 Ctrl-b d（会话继续在后台跑，恢复进入前的 mode）\n"
         );
     }
+    // 复制方式跟终端走：托管 tmux 不再接管鼠标；iTerm2 直接拖选即复制
+    eprintln!(
+        "  复制：{}",
+        if is_iterm2() {
+            "iTerm2 原生选区——按住鼠标拖选文字即进剪贴板，Cmd+V 粘贴（tmux 已关闭鼠标接管）"
+        } else {
+            "终端原生选区——拖选复制（tmux 已关闭鼠标接管），终端自身快捷键粘贴"
+        }
+    );
+    eprintln!("  键盘 copy-mode：C-b [（或 C-a [）进入，y 复制（走 OSC52 进终端剪贴板）");
     let _ = std::io::stderr().flush();
 }
 
@@ -1256,6 +1266,66 @@ fn va_bin_path() -> String {
         .unwrap_or_else(|_| "vibe-anchor".into())
 }
 
+/// 当前客户端终端是否 iTerm2（TERM_PROGRAM 由终端自己设置，iTerm2 会透传给 tmux 内进程）。
+pub(crate) fn is_iterm2() -> bool {
+    std::env::var("TERM_PROGRAM")
+        .map(|v| v.to_ascii_lowercase().contains("iterm"))
+        .unwrap_or(false)
+}
+
+/// 一站式设置：鼠标/复制交给终端原生选区（关掉 tmux 自己的 mouse），保留键盘 copy-mode 与 OSC52 剪贴板。
+/// 托管 server 多为多人（mbp 的 iTerm2 / 002 的 tmux），所以在 mouse 的结论上以环境变量为准：
+/// 交互 attach 时本机会带 TERM_PROGRAM；脚本 ensure 时为默认 off —— 二者都设 off，避免偷改用户设置。
+pub(crate) fn install_terminal_ux(ctx: &Ctx) {
+    install_ctrl_z_detach(ctx);
+    // 关闭 tmux 自己的鼠标接管：拖选 / 滚轮都交给终端，iTerm2 下就能用原生选区复制。
+    // 全局 + 每个托管会话都设（会话级会覆盖全局，老会话可能残留 mouse on）。
+    let _ = ctx.tmux.run(&["set-option", "-g", "mouse", "off"]);
+    for p in ctx.managed_panes() {
+        let _ = ctx
+            .tmux
+            .run(&["set-option", "-t", &p.session, "mouse", "off"]);
+    }
+    // tmux 复制经 OSC52 直接进 iTerm2 / 终端剪贴板（3.0a 与 3.4 都支持）
+    let _ = ctx.tmux.run(&["set-option", "-g", "set-clipboard", "on"]);
+    // macOS 终端的复制能力：让 tmux 认为该终端支持 OSC52 + 剪贴板（对已是默认值的客户端等价）
+    if is_iterm2() {
+        let _ = ctx.tmux.run(&[
+            "set-option",
+            "-g",
+            "-a",
+            "terminal-features",
+            "xterm*:clipboard:ccolour:cstyle:focus:title",
+        ]);
+    }
+    // 键盘 copy-mode 保留：C-b [（或 prefix2 C-a [）都能进；y 复制并退出 copy-mode。
+    // copy-selection-and-cancel 是 tmux 3.4 才有的命令，3.0a 不认 —— 先试它，失败再退回
+    // copy-pipe-and-cancel（同样把选区写进粘贴缓冲 / OSC52 剪贴板），避免在 002 上把 y 绑坏。
+    if ctx
+        .tmux
+        .run(&[
+            "bind-key",
+            "-T",
+            "copy-mode",
+            "y",
+            "send-keys",
+            "-X",
+            "copy-selection-and-cancel",
+        ])
+        .is_err()
+    {
+        let _ = ctx.tmux.run(&[
+            "bind-key",
+            "-T",
+            "copy-mode",
+            "y",
+            "send-keys",
+            "-X",
+            "copy-pipe-and-cancel",
+        ]);
+    }
+}
+
 /// 在 va 自己的 tmux server 上把 root 表的 C-z 绑成 detach-client：
 /// attach 里按 Ctrl-z 只分离自己这个客户端（会话继续跑，mode 由 hook 恢复）。
 /// 只作用于 va 的独立 server，不影响用户 default server 的键位。
@@ -1269,7 +1339,9 @@ fn install_ctrl_z_detach(ctx: &Ctx) {
 /// 若该会话 @va_mode=hold 且记着 @va_prev_mode，就自动恢复成进入前的模式。
 /// 这样 Ctrl-b d、断网、kill 客户端、多客户端混合脱离都能兜住。
 fn install_detach_hook(ctx: &Ctx, _name: &str) {
-    install_ctrl_z_detach(ctx);
+    // 每次 attach 都重新应用终端 UX（mouse off / set-clipboard on / copy-mode y）：
+    // 老 server 上可能残留 mouse on，或者用户 ~/.tmux.conf 又把它改回去了。
+    install_terminal_ux(ctx);
     let cur = ctx.tmux.run(&["show-options", "-g", "client-detached"]);
     if let Ok(c) = &cur {
         if c.contains("va_mode") {
@@ -2670,8 +2742,7 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
             "client-detached",
             &DETACH_HOOK_CMD.replace("__VA_BIN__", &va_bin_path()),
         ]);
-        install_ctrl_z_detach(ctx);
-        let _ = ctx.tmux.run(&["set-option", "-g", "mouse", "on"]);
+        install_terminal_ux(ctx);
         if ctx
             .tmux
             .run(&["set-option", "-g", "window-size", "latest"])
@@ -2691,7 +2762,7 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
                 .run(&["set-option", "-t", &p.session, "history-limit", "20000"]);
             let _ = ctx
                 .tmux
-                .run(&["set-option", "-t", &p.session, "mouse", "on"]);
+                .run(&["set-option", "-t", &p.session, "mouse", "off"]);
             let _ = ctx
                 .tmux
                 .run(&["set-option", "-t", &p.session, "window-size", "latest"]);
@@ -2768,6 +2839,30 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
             "未安装/已过期：运行 va doctor --fix 或任意 attach 后自动安装".into()
         },
     ));
+    // 鼠标/复制：托管 server 不该接管鼠标（否则终端无法原生拖选复制）
+    let mouse_off = ctx
+        .tmux
+        .run(&["show-options", "-g", "mouse"])
+        .map(|v| v.contains("off"))
+        .unwrap_or(false);
+    let clipboard_on = ctx
+        .tmux
+        .run(&["show-options", "-g", "set-clipboard"])
+        .map(|v| v.contains("on"))
+        .unwrap_or(false);
+    let mouse_state = if mouse_off && clipboard_on {
+        format!(
+            "mouse off + set-clipboard on（拖选交给终端；键盘 C-b [ 仍可复制）{}",
+            if is_iterm2() {
+                "，当前终端 iTerm2"
+            } else {
+                ""
+            }
+        )
+    } else {
+        "mouse/clipboard 未按预期设置：运行 va doctor --fix".to_string()
+    };
+    lines.push(("mouse-copy".into(), mouse_off && clipboard_on, mouse_state));
     let builtins = ["claude", "cc-opencode", "cc-agent", "cc-code"];
     let path_launchers = find_launchers();
     let mut l: Vec<String> = builtins
