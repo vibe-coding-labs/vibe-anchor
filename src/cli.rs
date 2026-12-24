@@ -297,8 +297,8 @@ pub struct RestartArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct KillArgs {
-    /// 会话名 / 目录 / 子串
-    pub target: String,
+    /// 会话名 / 目录 / 子串；省略 = 当前目录绑定的会话
+    pub target: Option<String>,
     /// 不询问
     #[arg(long, short)]
     pub yes: bool,

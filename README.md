@@ -75,6 +75,20 @@ vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话
 **直接按 `Ctrl-z`**（推荐；`vibe-claude` 的 va tmux 已把 `root` 表的 `C-z` 绑成 `detach-client`）：
 只分离你自己这个客户端，回到你进入前的终端/外层 tmux 会话；Claude 继续在后台跑，`mode` 按原逻辑恢复。
 `Ctrl-b d` 也可以，但不要按 `Ctrl-C` / `Ctrl-D`（那会打断/交出 Claude 输入）。
+进入会话时底部会显示一条 6 秒提示条：`离开：Ctrl-z 或 Ctrl-b d · 关闭：vc kill <会话> -y · 回看：PageUp/PageDown 或 C-b [`。
+
+### 怎么杀掉某个会话？
+
+```bash
+vc kill <会话名>          # 交互终端里会问「确认关闭？[y/N]」，输入 y 才关
+vc kill <会话名> -y       # 直接关闭（脚本/非 tty 必须加 -y）
+vc kill -y                # 当前目录只绑定 1 个会话时可省略目标
+vc k <子串> -y            # 子串匹配（唯一时）
+```
+
+- 关闭 = `tmux kill-session` + 删启动脚本 + 从 registry 移除；`list` 里不再显示，`ensure` 也不会再把它拉起来。
+- 在 TUI（`va`）里选中会话按 `x` → 按 `y` 确认关闭；`d` 只是分离客户端（不杀会话）。
+- 只想暂时离开、让会话继续跑：`Ctrl-z` / `Ctrl-b d`（见上）；`vc detach <会话>` 从外面踢掉所有客户端。
 
 > 如果你外层本身就在 tmux 里（比如 SSH/mosh 登录后进的 tmux）：`vibe-claude attach` 会为**发起 attach 的那个客户端**单独开一个 view 会话（`va-view-<target>-<ttyhash>`），只把该客户端 `switch-client -c <client_tty>` 切过去；view 里禁用外层 prefix（`prefix None` / `prefix2 None`），按键穿透到内层 va tmux。
 > - 多个 mosh 客户端同时 attach 同一会话：各自独立 view + 独立内层 client，按 `Ctrl-z` 只退出自己，回到自己原来的外层会话，**不会** `switch-client` 切错到别的最 近活跃客户端上（之前没带 `-c`，会导致别人的 iTerm2 整条链路回退）。
@@ -156,7 +170,10 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
 
 - **底部没有 tmux 绿色状态条**（`status off`）：只保留 Claude Code 自己的底栏。
 - **两层 tmux 不打架**：va 自己用 `prefix2 C-a`（`C-b` 仍是默认 prefix），外层是你的 tmux 时相关快捷键不冲突。
-- **能看超过一屏**：`history-limit 20000`；回看历史用键盘 copy-mode（`C-b [` 或 `C-a [` 进入，PageUp/方向键滚动，`q` 退出）。
+- **能看超过一屏（多屏回看）**：`history-limit 50000`（在创建 pane 之前设全局，新会话才有 5 万行历史；旧会话需 `doctor --fix` 后新建/重建才生效）。
+  - `PageUp` / `Shift+PageUp`：进入 copy-mode 并向上翻一页；`PageDown` / `Shift+PageDown`：在 copy-mode 里向下翻页；`q` 退出 copy-mode。
+  - 也可以 `C-b [`（或 `C-a [`）进入 copy-mode 后用 `PageUp/PageDown`、方向键、`g`/`G` 跳转。
+  - 注意：`mouse off` 后滚轮由终端自己处理（iTerm2 滚的是终端自身的回滚缓冲，不是 tmux 历史）；要看 tmux 的完整历史用 PageUp 或 copy-mode。
 - **鼠标/复制交给终端（`mouse off`）**：托管 tmux 不再接管鼠标，拖选和滚轮都直接交给终端——
   - **iTerm2**：按住鼠标拖选文字即复制到系统剪贴板（原生选区），`Cmd+V` 粘贴；滚轮就是终端自己的回滚。
   - 其他终端：拖选复制，用终端自身的粘贴快捷键。
@@ -180,7 +197,7 @@ vibe-anchor anchor  <目标>                     # PNG 截图 -> ~/.local/state/
 vibe-anchor release <目标>      # 交还 auto（working 时拒绝，VIBE_ANCHOR_FORCE=1 强制）
 vibe-anchor detach  <目标>      # 从外面分离所有客户端（安全退出 attach 的远程版）
 vibe-anchor restart <目标>      # 重新拉起（同目录 key 不变，保留原启动参数）
-vibe-anchor kill    <目标> --yes # 关闭并移除
+vibe-anchor kill    <目标> [-y]  # 关闭并移除（tty 下交互确认 y/N；-y 直接关；目标可省略=当前目录）
 vibe-anchor recover             # registry 记录 vs tmux 实际存活
 vibe-anchor ensure              # 按 registry 拉起所有消失/死掉的会话（timer 每分钟跑）
 vibe-anchor ensure --dry-run

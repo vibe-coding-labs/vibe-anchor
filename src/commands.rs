@@ -978,6 +978,11 @@ pub(crate) fn tmux_start(
     if has_session {
         return Err(format!("tmux 会话已存在：{name}"));
     }
+    // history-limit 必须在 new-session 之前设全局：tmux 创建 pane 时读取该值，
+    // 之后再 set-option -t 已经来不及（新 pane 仍按旧值 2000 截断）。
+    let _ = ctx
+        .tmux
+        .run(&["set-option", "-g", "history-limit", "50000"]);
     // tmux 参数
     let mut args: Vec<String> = vec!["new-session".into(), "-d".into(), "-s".into(), name.into()];
     args.extend(["-x".into(), cols.to_string()]);
@@ -1025,7 +1030,7 @@ pub(crate) fn tmux_start(
     let _ = ctx.tmux.run(&["set-option", "-t", name, "status", "off"]);
     let _ = ctx
         .tmux
-        .run(&["set-option", "-t", name, "history-limit", "20000"]);
+        .run(&["set-option", "-t", name, "history-limit", "50000"]);
     let _ = ctx.tmux.run(&["set-option", "-t", name, "mouse", "off"]);
     let _ = ctx.tmux.set_opt(name, "window-size", "latest");
     // 记录 registry
@@ -1249,11 +1254,17 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
         }
     );
     eprintln!("  键盘 copy-mode：C-b [（或 C-a [）进入，y 复制（走 OSC52 进终端剪贴板）");
+    eprintln!("  回看多屏：PageUp / PageDown（或 C-b [ 后 PageUp/PageDown，q 退出）");
+    eprintln!("  关闭会话：vc kill <会话> -y（或 TUI 里选中按 x 确认）");
     let _ = std::io::stderr().flush();
 }
 
 /// client-detached：最后一个客户端离开后恢复 mode，并在该目录 goal 因人类接管暂停时自动 resume。
 const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux display-message -p -t "$s" "#{session_attached}"); m=$(tmux show-options -t "$s" -q -v @va_mode); if [ "$a" = 0 ]; then if [ "$m" = hold ]; then p=$(tmux show-options -t "$s" -q -v @va_prev_mode); [ -z "$p" ] && p=auto; tmux set-option -t "$s" @va_mode "$p"; tmux set-option -t "$s" @va_prev_mode ""; fi; d=$(tmux show-options -t "$s" -q -v @va_dir); [ -n "$d" ] && "'"__VA_BIN__"'" goal human-detach --dir "$d" >/dev/null 2>&1 || true; fi'"##;
+
+/// client-attached：客户端进入会话时在底部显示一条操作提示（几秒后自动消失）。
+/// 解决「进去之后不知道怎么退出 / 怎么杀会话」的问题。
+const ATTACH_HINT_HOOK_CMD: &str = r##"display-message -d 6000 '离开：Ctrl-z 或 Ctrl-b d · 关闭：vc kill <会话> -y · 回看：PageUp/PageDown 或 C-b ['"##;
 
 /// detach hook / 其他 tmux run-shell 里需要调用的 vibe-anchor 可执行文件路径。
 fn va_bin_path() -> String {
@@ -1298,6 +1309,45 @@ pub(crate) fn install_terminal_ux(ctx: &Ctx) {
             "xterm*:clipboard:ccolour:cstyle:focus:title",
         ]);
     }
+    // 回看多屏历史：mouse off 后滚轮交给终端，tmux 侧用 PageUp/PageDown（含 Shift 变体）翻页。
+    // PPage 在普通模式进 copy-mode 并向上翻一页；NPage 在 copy-mode 里向下翻页，不在则忽略。
+    let _ = ctx
+        .tmux
+        .run(&["bind-key", "-T", "root", "PPage", "copy-mode", "-u"]);
+    let _ = ctx.tmux.run(&[
+        "bind-key",
+        "-T",
+        "root",
+        "NPage",
+        "if-shell",
+        "-F",
+        "#{pane_in_mode}",
+        "send-keys -X page-down",
+        "display-message -d 1 \"\"",
+    ]);
+    let _ = ctx
+        .tmux
+        .run(&["bind-key", "-T", "root", "S-PPage", "copy-mode", "-u"]);
+    let _ = ctx.tmux.run(&[
+        "bind-key",
+        "-T",
+        "root",
+        "S-NPage",
+        "if-shell",
+        "-F",
+        "#{pane_in_mode}",
+        "send-keys -X page-down",
+        "display-message -d 1 \"\"",
+    ]);
+    // 进入会话时显示操作提示条（离开/关闭/回看），避免「进去出不来」。
+    let _ = ctx
+        .tmux
+        .run(&["set-hook", "-g", "client-attached", ATTACH_HINT_HOOK_CMD]);
+    // history-limit 是「创建 pane 时」读取的会话选项：全局设 50000，新会话才有 5 万行回看。
+    // （会话级 set-option 对已创建的 pane 不生效，所以必须在 new-session 之前设全局。）
+    let _ = ctx
+        .tmux
+        .run(&["set-option", "-g", "history-limit", "50000"]);
     // 键盘 copy-mode 保留：C-b [（或 prefix2 C-a [）都能进；y 复制并退出 copy-mode。
     // copy-selection-and-cancel 是 tmux 3.4 才有的命令，3.0a 不认 —— 先试它，失败再退回
     // copy-pipe-and-cancel（同样把选区写进粘贴缓冲 / OSC52 剪贴板），避免在 002 上把 y 绑坏。
@@ -1842,15 +1892,48 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
 }
 
 fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
-    let r = resolve_target(ctx, &args.target)?;
+    let target = match &args.target {
+        Some(t) => t.clone(),
+        None => {
+            let dir = util::normalize_abs(".")?.to_string_lossy().to_string();
+            let mine: Vec<PaneInfo> = ctx
+                .managed_panes()
+                .into_iter()
+                .filter(|p| dir_of(p) == dir)
+                .collect();
+            if mine.len() > 1 {
+                let names: Vec<String> = mine.iter().map(|p| p.session.clone()).collect();
+                return Err(format!(
+                    "当前目录有 {} 个会话：{}；请指定要关闭的会话名（vc kill <会话> -y）",
+                    mine.len(),
+                    names.join(", ")
+                ));
+            }
+            dir
+        }
+    };
+    let r = resolve_target(ctx, &target)?;
     let name = r.pane.session.clone();
     if !args.yes && !ctx.json {
         println!(
             "将关闭会话 {name}（{}）及其进程；退出后 list 不再显示（remaining registry 记录保留）",
             r.pane.session
         );
-        println!("如确认，加 --yes 重跑。");
-        return Ok(1);
+        // 交互终端里直接问 y/N；非 tty（脚本/管道）保持旧行为：打印提示并返回 1，要求加 --yes。
+        if std::io::stdin().is_terminal() {
+            eprint!("确认关闭？[y/N] ");
+            let _ = std::io::Write::flush(&mut std::io::stderr());
+            let mut line = String::new();
+            let _ = std::io::stdin().read_line(&mut line);
+            let ans = line.trim().to_ascii_lowercase();
+            if ans != "y" && ans != "yes" {
+                println!("已取消关闭 {name}");
+                return Ok(1);
+            }
+        } else {
+            println!("如确认，加 --yes 重跑。");
+            return Ok(1);
+        }
     }
     let _ = ctx.tmux.kill_session(&name);
     let _ = std::fs::remove_file(launch::run_script_path(&name));
@@ -2759,7 +2842,7 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
                 .run(&["set-option", "-t", &p.session, "status", "off"]);
             let _ = ctx
                 .tmux
-                .run(&["set-option", "-t", &p.session, "history-limit", "20000"]);
+                .run(&["set-option", "-t", &p.session, "history-limit", "50000"]);
             let _ = ctx
                 .tmux
                 .run(&["set-option", "-t", &p.session, "mouse", "off"]);
