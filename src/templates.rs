@@ -81,8 +81,14 @@ if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" || -n "${CLAUDECODE:-}" ]]; then
     esac
   }
   va() { _vibe_anchor_wrap "$HOME/.local/bin/va" "$@"; }
+  vc() { _vibe_anchor_wrap "$HOME/.local/bin/vc" "$@"; }
   vibe-anchor() { _vibe_anchor_wrap "$HOME/.local/bin/vibe-anchor" "$@"; }
   vibe-claude() { _vibe_anchor_wrap "$HOME/.local/bin/vibe-claude" "$@"; }
+fi
+
+# bash tab 补全（交互 shell；普通终端与 Claude 子 shell 都生效）
+if [[ $- == *i* && -f "$HOME/.local/bin/vibe-anchor-completion.bash" ]]; then
+  source "$HOME/.local/bin/vibe-anchor-completion.bash"
 fi
 "#;
 
@@ -105,7 +111,7 @@ pub fn install(
         .map_err(|e| format!("创建目录失败 {}：{e}", bin_dir.display()))?;
 
     if link_aliases {
-        for alias in ["va", "vibe-anchor", "vibe-claude"] {
+        for alias in ["va", "vc", "vibe-anchor", "vibe-claude"] {
             let dst = bin_dir.join(alias);
             if dst.exists() || std::fs::symlink_metadata(&dst).is_ok() {
                 let meta = std::fs::symlink_metadata(&dst);
@@ -146,6 +152,14 @@ pub fn install(
         } else {
             msg.push("shell hook 已存在".into());
         }
+        // 写 bash 补全脚本（shell hook 会 source 它）
+        let comp_path = bin_dir.join("vibe-anchor-completion.bash");
+        write_file(&comp_path, include_str!("completion.bash"))?;
+        let _ = std::fs::set_permissions(
+            &comp_path,
+            std::os::unix::fs::PermissionsExt::from_mode(0o644),
+        );
+        msg.push(format!("写入补全脚本 {}", comp_path.display()));
     }
 
     if install_systemd {

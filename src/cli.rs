@@ -26,7 +26,7 @@ pub struct Cli {
 #[derive(Subcommand, Debug, Clone)]
 pub enum Command {
     /// 列出所有锚定会话及其状态（状态基于终端捕获 + hook 事件）
-    #[command(alias = "ls")]
+    #[command(alias = "ls", alias = "l")]
     List(ListArgs),
     /// 启动一个新锚定会话（或用 --resume/--continue 续跑该目录最近的 Claude 会话）
     Start(StartArgs),
@@ -44,6 +44,7 @@ pub enum Command {
     #[command(alias = "d")]
     Detach(DetachArgs),
     /// 向会话发送文本（自动回车；默认短延迟）
+    #[command(alias = "s")]
     Send(SendArgs),
     /// 查看会话最近 N 行输出（不进入）
     #[command(alias = "c")]
@@ -55,6 +56,7 @@ pub enum Command {
     /// 让已退出/僵死的会话在本目录重新拉起（同目录 key 不变）
     Restart(RestartArgs),
     /// 关闭并移除某个锚定会话
+    #[command(alias = "k")]
     Kill(KillArgs),
     /// 在当前目录的会话里直接投入一句话（目录无会话则用启动器新建）
     #[command(alias = "p")]
