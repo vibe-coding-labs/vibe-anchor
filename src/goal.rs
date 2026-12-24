@@ -506,11 +506,13 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         }
     ));
     p.push_str(
-        "\n本轮请直接推进实质工作（改代码/跑命令/验证），不要只汇报。结束时：\n\
-1. 对每条验收标准记录证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`；\n\
-2. 若当前任务全部验收通过：`vibe-anchor goal achieve`（引擎会切到下一个任务）；\n\
+        "\n【全自动模式】本轮直接推进实质工作（改代码/跑命令/验证），不要只汇报，不要向用户提问或等待确认，\n\
+不要停下来等待用户指示——Stop hook 会在你结束本轮后自动把你带回下一轮，直到目标达成或预算耗尽。\n\
+结束时：\n\
+1. 对每条验收标准记录证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`（或输出 `<evidence criterion=\"N\" note=\"...\"/>` 标签）；\n\
+2. 若当前任务全部验收通过：`vibe-anchor goal achieve`（引擎会切到下一个任务）；若 validate 命令通过，引擎也会自动记录证据并推进；\n\
 3. 若确实无法推进：`vibe-anchor goal block \"阻塞原因\"`；\n\
-4. 不要输出完成承诺除非所有标准都已验证；不要停下来等待用户指示，继续下一轮直到目标达成或预算耗尽。\n",
+4. 不要输出完成承诺除非所有标准都已验证。\n",
     );
     p
 }
@@ -709,13 +711,18 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
         }
         i += 1;
     }
-    if st.lifecycle == L_APPROVED || (force && st.lifecycle == L_DRAFT) {
+    // 全自动：draft 自动 approve；其它状态需 --force 才重启
+    if st.lifecycle == L_DRAFT {
+        if st.tasks.is_empty() {
+            return Err("没有任务，先用 `vibe-anchor goal task-add` 添加".into());
+        }
+        st.lifecycle = L_APPROVED.into();
+        push_history(&mut st, "auto-approved", "");
+    } else if st.lifecycle == L_APPROVED || force {
         // ok
-    } else if force {
-        // restart from any state
     } else {
         return Err(format!(
-            "需要先 approve 计划（当前 lifecycle={}）；或加 --force 强制开始",
+            "当前 lifecycle={}；用 --force 重新开始",
             st.lifecycle
         ));
     }
@@ -723,9 +730,10 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
         return Err("没有任务，先用 `vibe-anchor goal task-add` 添加".into());
     }
     let now = now_secs();
-    st.budget.turns_max = turns.unwrap_or(100);
-    st.budget.tokens_max = tokens.unwrap_or(5_000_000);
-    st.budget.minutes_max = minutes.unwrap_or(240);
+    // 默认不设上限（0 = 不限），尽可能持久运行；显式 --turns/--tokens/--minutes 才限制
+    st.budget.turns_max = turns.unwrap_or(0);
+    st.budget.tokens_max = tokens.unwrap_or(0);
+    st.budget.minutes_max = minutes.unwrap_or(0);
     st.budget.turns_used = 0;
     st.budget.tokens_used = 0;
     st.budget.started_at = now;
@@ -1141,6 +1149,89 @@ fn extract_tag(text: &str, tag: &str) -> Option<String> {
     Some(text[i..j].trim().to_string())
 }
 
+/// 解析 `<evidence criterion="N" note="..." [file="..." line="N"]/>` 标签（属性顺序任意，单/双引号均可）。
+fn parse_evidence_tags(text: &str) -> Vec<(usize, String)> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("<evidence") {
+        let after = &rest[i + "<evidence".len()..];
+        let end = match after.find('>') {
+            Some(e) => e,
+            None => break,
+        };
+        let body = &after[..end];
+        let mut crit = 0usize;
+        let mut note = String::new();
+        let mut file = String::new();
+        let mut line = String::new();
+        for key in ["criterion", "note", "file", "line"] {
+            if let Some(v) = attr_value(body, key) {
+                match key {
+                    "criterion" => crit = v.trim_start_matches('#').parse().unwrap_or(0),
+                    "note" => note = v,
+                    "file" => file = v,
+                    "line" => line = v,
+                    _ => {}
+                }
+            }
+        }
+        if note.is_empty() {
+            note = if file.is_empty() {
+                "evidence(tag)".into()
+            } else if line.is_empty() {
+                file
+            } else {
+                format!("{file}:{line}")
+            };
+        }
+        out.push((crit, note));
+        rest = &after[end + 1..];
+    }
+    out
+}
+
+fn attr_value(body: &str, key: &str) -> Option<String> {
+    let pat = format!("{key}=");
+    let i = body.find(&pat)? + pat.len();
+    let bytes = body.as_bytes();
+    let quote = *bytes.get(i)?;
+    if quote != b'"' && quote != b'\'' {
+        return None;
+    }
+    let rest = &body[i + 1..];
+    let end = rest.find(quote as char)?;
+    Some(rest[..end].to_string())
+}
+
+/// 在项目目录执行 validate 命令；成功返回 Some(摘要)，失败返回 None。
+fn run_validate(dir: &Path, cmd: &str) -> Option<String> {
+    let out = std::process::Command::new("sh")
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(dir)
+        .output()
+        .ok()?;
+    if out.status.success() {
+        let tail = String::from_utf8_lossy(&out.stdout);
+        let last = tail
+            .lines()
+            .rev()
+            .find(|l| !l.trim().is_empty())
+            .unwrap_or("")
+            .trim();
+        Some(if last.is_empty() {
+            format!("`{cmd}` exit 0")
+        } else {
+            format!(
+                "`{cmd}` exit 0: {}",
+                last.chars().take(120).collect::<String>()
+            )
+        })
+    } else {
+        None
+    }
+}
+
 fn cmd_hook() -> Result<i32, String> {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
@@ -1192,6 +1283,65 @@ fn cmd_hook() -> Result<i32, String> {
     let mut notes: Vec<String> = Vec::new();
     if let Some(idx) = active_task_index(&st) {
         let tid = st.tasks[idx].id.clone();
+        // <evidence criterion="N" note="..." [file="..." line="N"]/> 标签 → 自动记录证据
+        for (crit, note) in parse_evidence_tags(&msg) {
+            let c = crit.min(st.tasks[idx].criteria.len().max(crit));
+            st.tasks[idx].evidence.push(Evidence {
+                ts: now,
+                criterion: c,
+                note: note.clone(),
+            });
+            push_history(&mut st, "evidence(tag)", &format!("{tid} c{c}: {note}"));
+        }
+        // 自动执行 validate：通过则自动为所有未覆盖的验收标准记证据并尝试 achieve（全自动推进）
+        let validate = st.tasks[idx].validate.clone();
+        if !validate.is_empty() && !st.tasks[idx].criteria.is_empty() {
+            let covered: BTreeSet<usize> = st.tasks[idx]
+                .evidence
+                .iter()
+                .filter(|e| e.criterion >= 1)
+                .map(|e| e.criterion)
+                .collect();
+            let all: BTreeSet<usize> = (1..=st.tasks[idx].criteria.len()).collect();
+            if !all.is_subset(&covered) {
+                if let Some(ok_note) = run_validate(&dir, &validate) {
+                    let n = st.tasks[idx].criteria.len();
+                    for c in 1..=n {
+                        if !covered.contains(&c) {
+                            st.tasks[idx].evidence.push(Evidence {
+                                ts: now,
+                                criterion: c,
+                                note: format!("validate 通过：{ok_note}"),
+                            });
+                        }
+                    }
+                    push_history(&mut st, "validate-passed", &format!("{tid}: {ok_note}"));
+                }
+            }
+        }
+        // 自动验收：所有验收标准都有证据 → 自动 achieve 并推进（无需 agent 手动调用）
+        let can_auto = st.tasks[idx].criteria.is_empty() || {
+            let covered: BTreeSet<usize> = st.tasks[idx]
+                .evidence
+                .iter()
+                .filter(|e| e.criterion >= 1)
+                .map(|e| e.criterion)
+                .collect();
+            let all: BTreeSet<usize> = (1..=st.tasks[idx].criteria.len()).collect();
+            all.is_subset(&covered) && !st.tasks[idx].evidence.is_empty()
+        };
+        if can_auto && !st.tasks[idx].criteria.is_empty() {
+            if task_achieved(&mut st, idx) {
+                push_history(&mut st, "task-achieved(auto)", &tid);
+                let next = advance_cursor(&mut st);
+                if !next {
+                    st.lifecycle = L_ACHIEVED.into();
+                    st.ended_at = Some(now);
+                    st.ended_reason = Some("all tasks achieved".into());
+                    push_history(&mut st, "achieved", "");
+                }
+            }
+        }
         // <task-status>achieved|blocked</task-status>
         if let Some(status) =
             extract_tag(&msg, "task-status").or_else(|| extract_tag(&msg, "status"))
@@ -1305,9 +1455,9 @@ allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)
 
 - **plan <目标>**：先运行 `vibe-anchor goal plan "<目标>"`（若已有进行中的 goal 会提示）。然后阅读仓库（README、目录结构、现有测试/构建命令），把目标拆成 3~8 个可独立验收的任务；对每个任务执行：
   `vibe-anchor goal task-add --title "标题" --desc "说明" --criteria "验收标准1;;验收标准2" --validate "验证命令"`
-  完成后运行 `vibe-anchor goal status` 展示计划，并提示用户下一步 `/vibe-goal approve`、`/vibe-goal start`。不要直接开始跑 `start`。
-- **approve**：运行 `vibe-anchor goal approve`，然后提示 `/vibe-goal start [--turns N] [--tokens N] [--minutes N]`。
-- **start ...**：运行 `vibe-anchor goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数用默认 100 turns / 5M tokens / 240 分钟）。成功后会显示第一个任务；随后 Stop hook 会在每轮结束时自动把你带回循环（不需要用户再说话）。
+  完成后运行 `vibe-anchor goal status` 展示计划。全自动流程：直接运行 `vibe-anchor goal start` 即可（会自动 approve 并开始执行，无需用户再确认）。
+- **approve**：运行 `vibe-anchor goal approve`（可选；`start` 会自动 approve draft）。
+- **start ...**：运行 `vibe-anchor goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数 = 不设上限，尽可能持久运行）。成功后会显示第一个任务；随后 Stop hook 会在每轮结束时自动把你带回循环（不需要用户再说话）。全自动：validate 通过会自动记证据并推进，agent 也可输出 `<evidence criterion="N" note="..."/>` 标签。
 - **status** / **current** / **pause** / **resume** / **abandon** / **clear**：直接运行 `vibe-anchor goal <子命令> ...` 并复述结果。
 - **evidence <说明> [--criterion N]**：运行 `vibe-anchor goal evidence ...`。
 - **achieve**：运行 `vibe-anchor goal achieve`（有验收标准时必须先用 evidence 逐条记录，否则会被拒绝并告诉你缺哪条）。
@@ -1486,9 +1636,9 @@ fn help_text() -> &'static str {
 
 斜线命令（在 Claude Code 里）：/vibe-goal <子命令> ...
   /vibe-goal plan <目标>        创建目标并拆解任务（draft）
-  /vibe-goal approve            批准计划（approved）
+  /vibe-goal approve            批准计划（可选；start 会自动 approve draft）
   /vibe-goal start [--turns N] [--tokens N] [--minutes N]
-                                 开始执行（pursuing），Stop hook 自动续跑
+                                 开始执行（pursuing），Stop hook 自动续跑；无参数=不设上限
   /vibe-goal status | current   查看计划/预算/当前任务/验收标准覆盖
   /vibe-goal evidence --criterion N "说明"   为验收标准记录证据
   /vibe-goal achieve            当前任务验收通过（每条标准都要有证据），切到下一任务
@@ -1509,8 +1659,9 @@ fn help_text() -> &'static str {
   vibe-anchor goal install       （安装 /vibe-goal 斜线命令 + Stop hook 到 ~/.claude）
   vibe-anchor goal uninstall     （卸载斜线命令 + Stop hook）
 
-预算维度：turns（续跑轮次）、tokens（input+output+cache_creation 累计）、minutes（墙钟分钟）。
-验收：任务有 criteria 时，每条标准都需有 `--criterion N` 证据，`achieve` 才会通过。
+预算维度：turns（续跑轮次）、tokens（input+output+cache_creation 累计）、minutes（墙钟分钟）；0=不限。
+验收：任务有 criteria 时，每条标准都需有 `--criterion N` 证据（或 `<evidence criterion="N" note="..."/>` 标签），`achieve` 才会通过；
+全自动：Stop hook 每轮自动执行 validate，通过则自动为未覆盖标准记证据并自动 achieve 推进下一任务。
 "#
 }
 
@@ -1624,6 +1775,19 @@ mod tests {
         assert_eq!(budget_exhausted(&st, 1000), Some("tokens"));
         st.budget.tokens_used = 0;
         assert_eq!(budget_exhausted(&st, 1000 + 600), Some("minutes"));
+    }
+
+    #[test]
+    fn evidence_tags() {
+        let s = r#"done <evidence criterion="1" note="cargo test ok" file="src/a.rs" line="12"/> and <evidence criterion='2' note='manual'/>"#;
+        let v = parse_evidence_tags(s);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].0, 1);
+        assert_eq!(v[0].1, "cargo test ok");
+        assert_eq!(v[1].0, 2);
+        assert_eq!(v[1].1, "manual");
+        let v2 = parse_evidence_tags(r#"<evidence criterion="1" file="x.rs" line="3"/>"#);
+        assert_eq!(v2[0].1, "x.rs:3");
     }
 
     #[test]

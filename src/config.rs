@@ -13,8 +13,8 @@
 //! window = "default"         # 仅 default socket 时用于认领已有 session 的 window；"" = 关闭
 //!
 //! [limits]
-//! max_per_dir = 5            # 单目录最多活会话数（0=不限）
-//! max_sessions = 40          # 全局最多活会话数（0=不限）
+//! max_per_dir = 20           # 单目录最多活会话数（0=不限）
+//! max_sessions = 200         # 全局最多活会话数（0=不限；支持 100+ 会话）
 //! dead_ttl_secs = 3600       # 已退出会话保留秒数（0=不按时间清理）
 //! idle_ttl_secs = 0          # 空闲且 detached 会话保留秒数（0=不清理）
 //! memory_mb = 0              # 托管 claude 进程 RSS 总和上限 MB（0=不限）
@@ -60,8 +60,8 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Limits {
-            max_per_dir: 5,
-            max_sessions: 40,
+            max_per_dir: 20,
+            max_sessions: 200,
             dead_ttl_secs: 3600,
             idle_ttl_secs: 0,
             max_memory_mb: 0,

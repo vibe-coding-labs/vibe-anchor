@@ -894,7 +894,7 @@ fn tmux_start(
     let _ = ctx.tmux.run(&["set-option", "-t", name, "status", "off"]);
     let _ = ctx
         .tmux
-        .run(&["set-option", "-t", name, "history-limit", "100000"]);
+        .run(&["set-option", "-t", name, "history-limit", "20000"]);
     let _ = ctx.tmux.run(&["set-option", "-t", name, "mouse", "on"]);
     let _ = ctx.tmux.set_opt(name, "window-size", "latest");
     // 记录 registry
@@ -1750,16 +1750,68 @@ fn cmd_keep(ctx: &mut Ctx, args: KeepArgs) -> Result<i32, String> {
 // prune（会话数量与内存管控）
 // ---------------------------------------------------------------------------
 
-/// 托管会话的 RSS 总和（MB）：遍历 va tmux server 里每个 pane 的进程树。
+/// 托管会话的 RSS 总和（MB）：单次扫描 /proc 构建 pid→(ppid, rss) 表，再对每个 pane 求进程树。
 fn managed_memory_mb(ctx: &Ctx) -> u64 {
+    let mut rss: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut children: std::collections::HashMap<u32, Vec<u32>> = std::collections::HashMap::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            let statm = match std::fs::read_to_string(format!("/proc/{pid}/statm")) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let pages: u64 = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|x| x.parse().ok())
+                .unwrap_or(0);
+            rss.insert(pid, pages * 4);
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if let Some(rest) = stat.rsplit_once(") ") {
+                    let ppid: u32 = rest
+                        .1
+                        .split_whitespace()
+                        .next()
+                        .and_then(|x| x.parse().ok())
+                        .unwrap_or(0);
+                    children.entry(ppid).or_default().push(pid);
+                }
+            }
+        }
+    }
+    fn tree(
+        pid: u32,
+        rss: &std::collections::HashMap<u32, u64>,
+        children: &std::collections::HashMap<u32, Vec<u32>>,
+    ) -> u64 {
+        let mut total = *rss.get(&pid).unwrap_or(&0);
+        if let Some(cs) = children.get(&pid) {
+            for c in cs {
+                total += tree(*c, rss, children);
+            }
+        }
+        total
+    }
     let mut total_kb = 0u64;
     for p in ctx.managed_panes() {
         if p.pane_dead || p.pane_pid == 0 {
             continue;
         }
-        total_kb += proc_tree_rss_kb(p.pane_pid);
+        total_kb += tree(p.pane_pid, &rss, &children);
     }
     total_kb / 1024
+}
+
+fn proc_tree_rss_kb(pid: u32) -> u64 {
+    let mut total = proc_rss_kb(pid);
+    for c in proc_children(pid) {
+        total += proc_tree_rss_kb(c);
+    }
+    total
 }
 
 fn proc_rss_kb(pid: u32) -> u64 {
@@ -1772,7 +1824,7 @@ fn proc_rss_kb(pid: u32) -> u64 {
         .nth(1)
         .and_then(|x| x.parse().ok())
         .unwrap_or(0);
-    pages * 4 // 4KB 页
+    pages * 4
 }
 
 fn proc_children(pid: u32) -> Vec<u32> {
@@ -1797,14 +1849,6 @@ fn proc_children(pid: u32) -> Vec<u32> {
         }
     }
     out
-}
-
-fn proc_tree_rss_kb(pid: u32) -> u64 {
-    let mut total = proc_rss_kb(pid);
-    for c in proc_children(pid) {
-        total += proc_tree_rss_kb(c);
-    }
-    total
 }
 
 /// 执行清理：返回 (被清理的会话名, 原因) 列表。dry_run 时只报告不执行。
@@ -2478,7 +2522,7 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
                 .run(&["set-option", "-t", &p.session, "status", "off"]);
             let _ = ctx
                 .tmux
-                .run(&["set-option", "-t", &p.session, "history-limit", "100000"]);
+                .run(&["set-option", "-t", &p.session, "history-limit", "20000"]);
             let _ = ctx
                 .tmux
                 .run(&["set-option", "-t", &p.session, "mouse", "on"]);

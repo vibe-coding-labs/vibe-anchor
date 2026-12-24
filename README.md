@@ -117,7 +117,8 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
 机制要点（参考 `lokafinnsw/claude-code-goal-mode` 的思路重做，纯 Rust 零依赖）：
 - 状态存项目 `.vibe-anchor/goal/state.json`（并写 `.vibe-anchor/.gitignore` 忽略），跨 `/clear`/压缩/重开会话都在；目录不存在 goal 时 hook 直接放行（空操作）。
 - **预算三维**：`--turns N`（续跑轮次）、`--tokens N`（`5000000` / `5m` / `500k`，统计 transcript 里 `input+output+cache_creation`，增量读取）、`--minutes N`（`240` / `240m` / `4h`；暂停时间不计）。任一耗尽 → `budget-limited` 自动停止，`goal extend` 可加预算。
-- **验收门槛**：任务带 `criteria` 时，每条标准都需 `goal evidence --criterion N "..."`，否则 `achieve`（或 agent 输出 `<task-status>achieved</task-status>`）会被拒绝并列出缺哪条。
+- **验收门槛**：任务带 `criteria` 时，每条标准都需 `goal evidence --criterion N "..."`（或 `<evidence criterion="N" note="..."/>` 标签），否则 `achieve` 会被拒绝并列出缺哪条。
+- **全自动**：`goal start` 对 draft 自动 approve；默认预算 0 = 不限（尽可能持久运行）；Stop hook 每轮自动执行 `validate` 命令，通过则自动为未覆盖标准记证据并自动 `achieve` 推进下一任务；continuation prompt 明确要求不要向用户提问/等待确认。
 - **自动续跑**：Stop hook 在 `pursuing` 且还有预算时返回 `{"decision":"block","reason":<渲染好的当前任务+验收标准+证据+下一步指令>}`，Claude Code 立即开始下一轮（同一会话内）。也兼容 agent 输出 `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` 标签（代码块内的不解析）。
 - **会话重绑**：会话重启/`--resume` 后 session_id 变了会自动重绑并记录 history。
 - 关键：Claude Code 默认只允许 Stop hook 连续 block **3~4 次**，`vibe-anchor` 的启动脚本已 export `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=1000`（`vibe-claude new/start` 创建的会话自动有；手动 `claude` 需自己设）。
@@ -219,8 +220,8 @@ Claude Code 的 Bash 工具是非交互子 shell，且继承了父会话的 `TMU
 
 ```toml
 [limits]
-max_per_dir = 5          # 单目录最多活会话数（0=不限）；start/new 超限会先自动 prune 再拒绝
-max_sessions = 40        # 全局最多活会话数（0=不限）
+max_per_dir = 20         # 单目录最多活会话数（0=不限）；start/new 超限会先自动 prune 再拒绝
+max_sessions = 200       # 全局最多活会话数（0=不限；支持 100+ 会话）
 dead_ttl_secs = 3600     # 已退出(dead)会话保留秒数，超时自动清理（0=不按时间清理）
 idle_ttl_secs = 0        # idle 且 detached 的会话保留秒数（0=不清理；默认关，避免误杀）
 max_memory_mb = 0        # 托管 claude 进程树 RSS 总和上限 MB（0=不限）；超限时清理最老的 idle 会话
