@@ -969,10 +969,11 @@ mod tests {
         assert_eq!(list_height(5, true), 1);
     }
     #[test]
-    fn session_display_short_hint() {
+    fn session_display_no_duplicate() {
+        // 列表/TUI 只展示会话名一次，不再追加 `· 短号` 别名（避免同一会话看起来展示两遍）
         assert_eq!(
             crate::commands::session_display("va-vibe-anchor-2"),
-            "va-vibe-anchor-2 · vibe-anchor-2"
+            "va-vibe-anchor-2"
         );
         assert_eq!(
             crate::commands::session_display("va-com-example-shop-1c2dcf7a"),

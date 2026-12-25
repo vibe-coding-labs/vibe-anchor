@@ -479,79 +479,10 @@ fn auto_reconcile(ctx: &Ctx) {
 // ---------------------------------------------------------------------------
 
 fn print_list_human(rows: &[ListRow]) {
-    let headers = [
-        "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "AGE", "DURATION", "ACTIVE", "LAST",
-        "SESSION", "DIR",
-    ];
-    // 带边框的表格：DIR 列按终端宽折行（不截断），绝对路径完整可见。
-    let term_w = term_columns().max(120);
-    // 边框与内边距：11 列 * (2 空格 + 1 竖线) + 1 = 34
-    let overhead = 34usize;
-    let fixed_w: usize = 8 + 10 + 18 + 6 + 8 + 7 + 9 + 9 + 19 + 36;
-    let dir_w = term_w.saturating_sub(overhead + fixed_w).max(36);
-    let cap = [8usize, 10, 18, 6, 8, 7, 9, 9, 19, 36, dir_w];
-    let mut widths: Vec<usize> = headers.iter().map(|h| util::display_width(h)).collect();
-    for r in rows {
-        let vals = row_cells(r);
-        for (i, v) in vals.iter().enumerate().take(10) {
-            widths[i] = widths[i].max(util::display_width(v)).min(cap[i]);
-        }
-    }
-    widths[10] = dir_w;
-
-    let border = |left: &str, mid: &str, right: &str| -> String {
-        let mut b = String::new();
-        b.push_str(left);
-        for (i, w) in widths.iter().enumerate() {
-            if i > 0 {
-                b.push_str(mid);
-            }
-            b.push_str(&"─".repeat(w + 2));
-        }
-        b.push_str(right);
-        b
-    };
-    let row_line = |cells: &[String]| -> String {
-        let mut line = String::new();
-        line.push('│');
-        for (i, c) in cells.iter().enumerate() {
-            line.push(' ');
-            line.push_str(&util::pad_width(c, widths[i]));
-            line.push(' ');
-            line.push('│');
-        }
-        line
-    };
-
-    println!("{}", border("┌", "┬", "┐"));
-    println!(
-        "{}",
-        row_line(&headers.iter().map(|h| h.to_string()).collect::<Vec<_>>())
-    );
-    println!("{}", border("├", "┼", "┤"));
-    for r in rows {
-        let vals = row_cells(r);
-        let wrapped: Vec<Vec<String>> = vals
-            .iter()
-            .enumerate()
-            .map(|(i, v)| {
-                if i == 10 {
-                    util::wrap_width(v, widths[i])
-                } else {
-                    vec![util::truncate_width(v, widths[i])]
-                }
-            })
-            .collect();
-        let n = wrapped.iter().map(|c| c.len()).max().unwrap_or(1);
-        for line in 0..n {
-            let cells: Vec<String> = wrapped
-                .iter()
-                .map(|col| col.get(line).cloned().unwrap_or_default())
-                .collect();
-            println!("{}", row_line(&cells));
-        }
-    }
-    println!("{}", border("└", "┴", "┘"));
+    // 按真实终端宽度渲染：每会话严格一行（单元格内截断，不折行）；多会话之间用横线分隔。
+    // 不再强制最小 120 列 / DIR 折行——那会在宽终端以外的环境把一行折成多行、看起来像多行挤在一个格子里。
+    let term_w = term_columns().max(60);
+    print!("{}", format_list_table(rows, term_w));
 }
 
 /// 树形展示：按目录层级组织会话（根为 `/`，目录节点按路径分量嵌套，叶子为会话）。
@@ -650,11 +581,179 @@ fn print_list_tree(rows: &[ListRow]) {
     print!("{out}");
 }
 
+/// 列表/TUI 里显示的会话名：只展示会话名本身（不再追加 `· 短号` 别名，避免同一会话看起来展示两遍）。
+/// 短号输入（`vc 2` / tab 补全）仍然可用，只是列表里不再重复显示。
 pub(crate) fn session_display(session: &str) -> String {
-    match util::parse_session_name(session) {
-        Some((slug, n)) => format!("{session} · {slug}-{n}"),
-        None => session.to_string(),
+    session.to_string()
+}
+
+/// 按终端宽度计算列表表格各列宽度（纯函数，便于单测）。
+/// 规则：每列有自然宽度与上限；总宽超出终端时按优先级收缩（DIR → DETAIL → LAST → LAUNCHER →
+/// SESSION → 其余），最少保留表头宽度，保证每行正好一行、不折行。
+pub(crate) fn list_column_widths(headers: &[&str], rows: &[Vec<String>], term_w: usize) -> Vec<usize> {
+    let n = headers.len();
+    let overhead = n * 3 + 1; // 每列 " " + 内容 + " " + 边界竖线；最后补 1
+    let caps: Vec<usize> = {
+        let mut c = vec![8usize, 14, 20, 6, 8, 8, 9, 9, 19, 36, 120];
+        c.truncate(n);
+        c
+    };
+    let mut widths: Vec<usize> = headers
+        .iter()
+        .map(|h| util::display_width(h))
+        .collect();
+    for r in rows {
+        for (i, v) in r.iter().enumerate().take(n) {
+            if i < caps.len() {
+                widths[i] = widths[i].max(util::display_width(v)).min(caps[i]);
+            }
+        }
     }
+    // 每列最小可读宽度（最后兜底：不再往下压，宁可表格略宽也不压成 1 个字符）
+    let floors: Vec<usize> = {
+        let mut f = if n == 6 {
+            // 紧凑列集（窄终端）：STATE, SESSION, LAUNCHER, MODE, AGE, DIR
+            vec![7usize, 18, 8, 4, 5, 8]
+        } else {
+            vec![7, 6, 10, 4, 6, 5, 6, 5, 10, 16, 10]
+        };
+        f.truncate(n);
+        f
+    };
+    let floor_of = |i: usize| -> usize { floors[i].max(util::display_width(headers[i])) };
+    let avail = term_w.saturating_sub(overhead);
+    let mut total: usize = widths.iter().sum();
+    // 收缩优先级：DIR → DETAIL → LAST → LAUNCHER → SESSION → 其余；TIME/STATE 列尽量不动
+    let shrink_order: Vec<usize> = {
+        let mut v: Vec<usize> = (0..n).collect();
+        let rank = |i: usize| -> usize {
+            if n == 6 {
+                // 紧凑列集：STATE, SESSION, LAUNCHER, MODE, AGE, DIR
+                match i {
+                    5 => 0, // DIR
+                    2 => 1, // LAUNCHER
+                    4 => 2, // AGE
+                    3 => 3, // MODE
+                    1 => 4, // SESSION
+                    _ => 5, // STATE
+                }
+            } else {
+                match i {
+                    10 => 0, // DIR
+                    1 => 1,  // DETAIL
+                    8 => 2,  // LAST
+                    2 => 3,  // LAUNCHER
+                    9 => 4,  // SESSION
+                    7 => 5,  // ACTIVE
+                    6 => 6,  // DURATION
+                    3 => 7,  // MODE
+                    5 => 8,  // AGE
+                    4 => 9,  // ATTACHED
+                    0 => 10, // STATE
+                    _ => 11,
+                }
+            }
+        };
+        v.sort_by_key(|&i| rank(i));
+        v
+    };
+    if total > avail {
+        let mut deficit = total - avail;
+        for &i in &shrink_order {
+            if deficit == 0 {
+                break;
+            }
+            let floor = floor_of(i);
+            let can = widths[i].saturating_sub(floor);
+            if can == 0 {
+                continue;
+            }
+            let cut = can.min(deficit);
+            widths[i] -= cut;
+            deficit -= cut;
+        }
+    } else if total < avail && n > 10 {
+        // 有余量：给 DIR 补足，绝对路径尽量完整可见
+        widths[10] += avail - total;
+    }
+    widths
+}
+
+/// 把列表行渲染成表格字符串（每会话严格一行，单元格内不折行；多会话间用横线分隔）。
+pub(crate) fn format_list_table(rows: &[ListRow], term_w: usize) -> String {
+    // 终端太窄时切到紧凑列集（STATE/SESSION/LAUNCHER/MODE/AGE/DIR），
+    // 保证每列仍有可读宽度、每个会话独占一行，而不是把 11 列压成 1 个字符宽。
+    let full_headers = [
+        "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "AGE", "DURATION", "ACTIVE", "LAST",
+        "SESSION", "DIR",
+    ];
+    let compact = term_w < 140;
+    let headers: Vec<&str> = if compact {
+        vec!["STATE", "SESSION", "LAUNCHER", "MODE", "AGE", "DIR"]
+    } else {
+        full_headers.to_vec()
+    };
+    let body: Vec<Vec<String>> = if compact {
+        rows.iter()
+            .map(|r| {
+                let all = row_cells(r);
+                vec![
+                    all[0].clone(),
+                    all[9].clone(),
+                    all[2].clone(),
+                    all[3].clone(),
+                    all[5].clone(),
+                    all[10].clone(),
+                ]
+            })
+            .collect()
+    } else {
+        rows.iter().map(row_cells).collect()
+    };
+    let widths = list_column_widths(&headers, &body, term_w);
+    let border = |left: &str, mid: &str, right: &str| -> String {
+        let mut b = String::new();
+        b.push_str(left);
+        for (i, w) in widths.iter().enumerate() {
+            if i > 0 {
+                b.push_str(mid);
+            }
+            b.push_str(&"─".repeat(w + 2));
+        }
+        b.push_str(right);
+        b
+    };
+    let row_line = |cells: &[String]| -> String {
+        let mut line = String::new();
+        line.push('│');
+        for (i, c) in cells.iter().enumerate() {
+            line.push(' ');
+            line.push_str(&util::pad_width(c, widths[i]));
+            line.push(' ');
+            line.push('│');
+        }
+        line
+    };
+    let mut out = String::new();
+    out.push_str(&border("┌", "┬", "┐"));
+    out.push('\n');
+    out.push_str(&row_line(
+        &headers.iter().map(|h| h.to_string()).collect::<Vec<_>>(),
+    ));
+    out.push('\n');
+    out.push_str(&border("├", "┼", "┤"));
+    out.push('\n');
+    for (ri, r) in body.iter().enumerate() {
+        out.push_str(&row_line(r));
+        out.push('\n');
+        if ri + 1 < body.len() {
+            out.push_str(&border("├", "┼", "┤"));
+            out.push('\n');
+        }
+    }
+    out.push_str(&border("└", "┴", "┘"));
+    out.push('\n');
+    out
 }
 
 fn row_cells(r: &ListRow) -> Vec<String> {
@@ -3472,6 +3571,102 @@ fn cmd_goal(args: crate::cli::GoalArgs) -> i32 {
             eprintln!("vibe-anchor goal：{e}");
             1
         }
+    }
+}
+
+#[cfg(test)]
+mod list_table_tests {
+    use super::*;
+
+    fn mk(session: &str, dir: &str, state: State) -> ListRow {
+        ListRow {
+            state,
+            detail: "等待指令".into(),
+            launcher: "cc-agent-003".into(),
+            mode: "auto".into(),
+            attached: false,
+            attached_count: 0,
+            age: "12h3m".into(),
+            duration: "1d2h".into(),
+            active: "14h4m".into(),
+            last_active: "2026-12-26 01:16:13".into(),
+            session: session.into(),
+            dir: dir.into(),
+            status_line: String::new(),
+            pane_dead: false,
+            dead_status: None,
+            activity: 0,
+        }
+    }
+
+    #[test]
+    fn session_display_is_single_name() {
+        assert_eq!(session_display("va-vibe-anchor-2"), "va-vibe-anchor-2");
+        assert_eq!(session_display("va-x-1"), "va-x-1");
+        assert!(!session_display("va-vibe-anchor-2").contains('·'));
+    }
+
+    #[test]
+    fn table_one_line_per_session_and_fits_terminal() {
+        let rows = vec![
+            mk("va-vibe-anchor-2", "/home/dev/project", State::Working),
+            mk("va-vibe-anchor-3", "/home/dev/project", State::Idle),
+        ];
+        for term_w in [80usize, 120, 140, 160, 200, 240] {
+            let out = format_list_table(&rows, term_w);
+            // 每行显示宽度不超过终端宽度
+            for line in out.lines() {
+                assert!(
+                    util::display_width(line) <= term_w,
+                    "term_w={term_w} 超宽：{}",
+                    util::display_width(line)
+                );
+            }
+            // 每个会话恰好占 1 行（不折行）：数据行（非边框/表头/分隔）正好 2 行
+            let data_rows: Vec<&str> = out
+                .lines()
+                .skip(3) // 顶边框 + 表头 + 分隔
+                .filter(|l| l.starts_with('│'))
+                .collect();
+            assert_eq!(data_rows.len(), 2, "term_w={term_w}：2 个会话应各占 1 行\n{out}");
+            // 宽终端下会话名完整展示、各出现一次；窄终端下每行仍是独立一行（紧凑列集）
+            if term_w >= 140 {
+                let s1 = out.lines().filter(|l| l.contains("va-vibe-anchor-2")).count();
+                let s2 = out.lines().filter(|l| l.contains("va-vibe-anchor-3")).count();
+                assert_eq!(s1, 1, "term_w={term_w}：va-vibe-anchor-2 应独占一行\n{out}");
+                assert_eq!(s2, 1, "term_w={term_w}：va-vibe-anchor-3 应独占一行\n{out}");
+            } else {
+                assert!(out.contains("SESSION"), "窄终端用紧凑列集仍含 SESSION\n{out}");
+            }
+            // 会话列不含 `· 短号` 重复展示
+            assert!(!out.contains("· vibe-anchor-2"), "不应重复展示短号：{out}");
+            // 行数 = 顶边框 + 表头 + 分隔 + 2 数据行 + 行间分隔 + 底边框 = 7
+            assert_eq!(out.lines().count(), 7, "term_w={term_w}\n{out}");
+        }
+        // 很宽的终端：DIR 能完整展示（不截断）
+        let out = format_list_table(&rows, 260);
+        assert!(out.contains("/home/dev/project"), "{out}");
+    }
+
+    #[test]
+    fn column_widths_degrade_gracefully() {
+        let headers = [
+            "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "AGE", "DURATION", "ACTIVE", "LAST",
+            "SESSION", "DIR",
+        ];
+        let body: Vec<Vec<String>> = vec![
+            row_cells(&mk("va-example-app-43e6b1b0", "/home/u/apps/example-app", State::Working)),
+            row_cells(&mk("va-example-app-1", "/home/u/apps/example-app", State::Idle)),
+        ];
+        // 足够宽：session 与 dir 名字都能放下（不被截断）
+        let w_full = list_column_widths(&headers, &body, 300);
+        assert!(w_full[9] >= "va-example-app-43e6b1b0".len(), "{w_full:?}");
+        assert!(w_full[10] >= "/home/u/apps/example-app".len(), "{w_full:?}");
+        // 窄终端：压到最小可读宽度但 STATE/时间列仍可读
+        let w_narrow = list_column_widths(&headers, &body, 100);
+        assert!(w_narrow[0] >= 7, "{w_narrow:?}");
+        assert!(w_narrow[9] >= 10, "session 至少可读前缀：{w_narrow:?}");
+        assert!(w_narrow[10] >= 10, "dir 至少可读前缀：{w_narrow:?}");
     }
 }
 
