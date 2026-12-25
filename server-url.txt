@@ -1,0 +1,2 @@
+# vibe-anchor 线上站点（GitHub Pages）
+site|https://vibe-coding-labs.github.io/vibe-anchor/
