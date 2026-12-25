@@ -54,14 +54,14 @@ source "$COMP"
 
 # 1) 启动器脚本：全名/前缀
 check "脚本全名 cc-agent-001" "cc-agent-001" vc cc-agent-001
-check "脚本前缀 cc-opend" "cc-agent,cc-agent-001,cc-agent-002" vc cc-opend
-check "脚本前缀 cc-command" "cc-code,cc-code-003" vc cc-command
+check "脚本前缀 cc-agent" "cc-agent,cc-agent-001,cc-agent-002" vc cc-agent
+check "脚本前缀 cc-code" "cc-code,cc-code-003" vc cc-code
 # 2) 会话：短号/前缀/序号
 check "会话前缀 vibe-anchor-" "vibe-anchor-2" vc vibe-anchor-
 check "短号 2" "vibe-anchor-2" vc 2
 check "UUID 前缀 11111111" "11111111-2222-3333-4444-555555555555" vc 11111111
 # 3) 子命令后 / 选项后
-check "vc a 后补脚本" "cc-agent,cc-agent-001" vc a cc-opend
+check "vc a 后补脚本" "cc-agent,cc-agent-001" vc a cc-agent
 check "vc --dry-run 后补脚本" "cc-agent-001" vc --dry-run cc-agent-001
 # 4) 裸位置同时含子命令与会话/脚本/内置 AI CLI
 check "vc 空 TAB 含子命令与会话/脚本" "list,attach,vibe-anchor-2,cc-agent-001" vc ""
@@ -77,7 +77,7 @@ if printf '%s\n' "${COMPREPLY[@]}" | grep -q "cc-"; then fail=$((fail+1)); echo 
 run_comp vc cc-agent-001
 n=$(printf '%s\n' "${COMPREPLY[@]}" | grep -cx "cc-agent-001")
 if [[ "$n" == "1" ]]; then pass=$((pass+1)); echo "  ✓ 同名会话+脚本去重只 1 条"; else fail=$((fail+1)); echo "  ✗ 去重失败: $n"; fi
-run_comp vc cc-opend
+run_comp vc cc-agent
 out="${COMPREPLY[*]}"
 first_script=$(printf '%s\n' "${COMPREPLY[@]}" | grep -n '^cc-agent$' | cut -d: -f1)
 first_sess=$(printf '%s\n' "${COMPREPLY[@]}" | grep -n '^cc-agent-001$' | cut -d: -f1)
