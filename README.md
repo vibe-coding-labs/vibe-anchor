@@ -49,6 +49,8 @@ vc vibe-anchor-2                     # 等价 vc va-vibe-anchor-2（省略 va- �
 vc 2                                 # 短序号：全库唯一的 va-<slug>-2（同序号多会话会列候选）
 vc c4a49402                          # Claude session-id 前缀（唯一即可，大小写不敏感）
 vc /home/u/github/foo       # 目录（等价 vc a ~/github/foo）
+vc cc-agent-001                 # 没匹配到会话 → 自动识别为启动器脚本，在当前目录新建并进入（等价 vc new cc-agent-001）
+                                     # 优先级：会话（名/短号/session-id 前缀/目录/子串） > 启动器脚本
 vc va-vibe-anchor-2 --dry-run        # 选项照常可用（--no-hold / --release-on-exit / --json 等）
 ```
 

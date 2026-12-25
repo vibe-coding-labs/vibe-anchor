@@ -87,7 +87,8 @@ pub enum Command {
     #[command(alias = "n")]
     New(NewArgs),
     /// 接管 / 进入某个会话：自动切到「人工接管」hold，退出后可选交还自动。
-    /// 可省略子命令：`vc <目标>` 等价 `vc a <目标>`（会话名 / 短号 2 或 vibe-anchor-2 / Claude session-id 前缀 / 目录 / 唯一子串）
+    /// 可省略子命令：`vc <目标>` 等价 `vc a <目标>`（会话名 / 短号 2 或 vibe-anchor-2 / Claude session-id 前缀 / 目录 / 唯一子串）；
+    /// 未匹配到会话时自动识别为可执行启动器脚本（如 cc-agent-001）并在当前目录新建（会话优先于脚本）
     #[command(alias = "a")]
     Attach(AttachArgs),
     /// 把会话切回自动模式（交给外部驱动/继续无人值守）
@@ -262,7 +263,8 @@ pub struct NewArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct AttachArgs {
-    /// 会话名 / 短号（2 或 slug-2）/ Claude session-id（全量或唯一前缀）/ 目录绝对路径 / 唯一子串；省略 = 当前目录绑定的会话
+    /// 会话名 / 短号（2 或 slug-2）/ Claude session-id（全量或唯一前缀）/ 目录绝对路径 / 唯一子串 /
+    /// 可执行启动器脚本（cc-agent-001 等，未匹配到会话时按 `new` 在当前目录新建）；省略 = 当前目录绑定的会话
     pub target: Option<String>,
     /// 进入后不切换 mode（默认进入即 hold）
     #[arg(long)]

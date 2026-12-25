@@ -307,7 +307,19 @@ pub(crate) fn match_candidates(
 }
 
 /// 把一个 target（会话名 / 短序号 / session_id 前缀 / 目录 / 唯一子串）解析到具体 pane。
+/// 找不到时返回带提示的错误（保持原有文案）。
 fn resolve_target(ctx: &Ctx, target: &str) -> Result<Resolved, String> {
+    match resolve_target_quiet(ctx, target)? {
+        Some(r) => Ok(r),
+        None => Err(format!(
+            "找不到会话 `{target}`（用 `vibe-anchor list` 看有哪些；目标可以是会话名、短序号如 2、<slug>-2、Claude session_id 前缀、目录，或可执行的启动器脚本如 cc-agent-001）"
+        )),
+    }
+}
+
+/// 同 resolve_target，但「找不到」返回 Ok(None)，让调用方决定要不要按启动器脚本处理。
+/// 多候选仍然返回 Err。
+fn resolve_target_quiet(ctx: &Ctx, target: &str) -> Result<Option<Resolved>, String> {
     let panes = ctx.tmux.list_panes();
     let abs_dir = util::normalize_abs(target)
         .ok()
@@ -333,11 +345,7 @@ fn resolve_target(ctx: &Ctx, target: &str) -> Result<Resolved, String> {
         .ok()
         .map(|p| p.to_string_lossy().to_string());
     let idx = match match_candidates(&cands, target, abs_dir.as_deref(), cwd.as_deref()) {
-        MatchResult::None => {
-            return Err(format!(
-                "找不到会话 `{target}`（用 `vibe-anchor list` 看有哪些；目标可以是会话名、短序号如 2、<slug>-2、Claude session_id 前缀或目录）"
-            ));
-        }
+        MatchResult::None => return Ok(None),
         MatchResult::Many(ids) => {
             let names: Vec<String> = ids.iter().map(|&i| cands[i].session.clone()).collect();
             return Err(format!(
@@ -351,11 +359,40 @@ fn resolve_target(ctx: &Ctx, target: &str) -> Result<Resolved, String> {
     let pane = panes[idx].clone();
     let screen = ctx.tmux.capture(&pane.session).unwrap_or_default();
     let st = status::classify(&pane, &screen);
-    Ok(Resolved {
+    Ok(Some(Resolved {
         pane,
         status: st,
         screen,
-    })
+    }))
+}
+
+/// 目标不是已有会话时，判断它是否是一个可执行的「启动器脚本」：
+/// `cc-*` 包装器（cc-agent-001 等）、`claude`、配置里的 `@别名`、或可执行文件路径（./run.sh 等）。
+/// 判定用 resolve_launcher + PATH/文件可执行检查，与 `vc new <launcher>` 接受的范围一致。
+fn launcher_script_for(ctx: &Ctx, target: &str) -> Option<crate::config::Launcher> {
+    let l = ctx.cfg.resolve_launcher(target).ok()?;
+    if which(&l.command).is_some() {
+        Some(l)
+    } else {
+        None
+    }
+}
+
+/// 纯函数：目标看起来像未列出的 Claude session id（全量 UUID，或 >=8 位的 hex/连字符前缀），
+/// 与「像脚本名」区分开（脚本名常带字母 + 真正单词边界，如 cc-agent-001 里的 open、design）。
+/// 用于报错时给更准确的提示：目标没匹配到会话时，提示它可能是 session id 或启动器脚本。
+pub(crate) fn looks_like_session_id(target: &str) -> bool {
+    let t = target.trim();
+    if t.len() < 8 || t.len() > 40 {
+        return false;
+    }
+    if !(t.chars().all(|c| c.is_ascii_hexdigit() || c == '-')) {
+        return false;
+    }
+    // 纯数字不算（短序号/数字名另有语义）；必须至少含一个 a-f 字母才是 hex id 特征
+    let has_hex_letter = t.chars().any(|c| c.is_ascii_hexdigit() && !c.is_ascii_digit());
+    let has_digit = t.chars().any(|c| c.is_ascii_digit());
+    has_hex_letter && has_digit
 }
 
 pub(crate) fn dir_of(p: &PaneInfo) -> String {
@@ -1650,7 +1687,43 @@ fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
             dir
         }
     };
-    let r = resolve_target(ctx, &target)?;
+    let r = match resolve_target_quiet(ctx, &target)? {
+        Some(r) => r,
+        None => {
+            // 优先级：Session > 脚本。没匹配到已有会话时，若目标是一个可执行的启动器脚本
+            // （如 `vc cc-agent-001`），按 `vc new <launcher>` 在当前目录新建并进入。
+            if let Some(l) = launcher_script_for(ctx, &target) {
+                if args.dry_run {
+                    println!(
+                        "[dry-run] 未匹配到会话，`{target}` 识别为启动器脚本（{}）→ 将在当前目录新建会话并进入（等价 `vibe-anchor new {target}`）",
+                        l.command
+                    );
+                    return Ok(0);
+                }
+                let new_args = NewArgs {
+                    launcher: Some(target.clone()),
+                    dir: None,
+                    extra_args: vec![],
+                    fresh: false,
+                    resume_id: None,
+                    no_attach: false,
+                    second: false,
+                    hold: false,
+                    envs: vec![],
+                    name: None,
+                };
+                return cmd_new(ctx, new_args);
+            }
+            if looks_like_session_id(&target) {
+                return Err(format!(
+                    "找不到会话 `{target}`：看起来像 Claude session id（全量或前缀），但当前没有会话匹配它（可用 `vibe-anchor list --all` 确认该会话是否还活着）。"
+                ));
+            }
+            return Err(format!(
+                "找不到会话 `{target}`（用 `vibe-anchor list` 看有哪些；目标可以是会话名、短序号如 2、<slug>-2、Claude session_id 前缀、目录，或可执行的启动器脚本如 cc-agent-001）"
+            ));
+        }
+    };
     let name = r.pane.session.clone();
     if !r.pane.is_managed() {
         // 非托管会话也能 attach，但不动元数据
@@ -3545,6 +3618,22 @@ mod target_tests {
             one(match_candidates(&cs5, "2", None, Some("/home/u/other2"))),
             5
         );
+    }
+
+    #[test]
+    fn looks_like_session_id_distinguishes_script_names() {
+        assert!(looks_like_session_id("c4a49402-fefe-4125-bf6a-8d0eb2812b02"));
+        assert!(looks_like_session_id("c4a49402"));
+        assert!(looks_like_session_id("c4a49402-fefe"));
+        // 脚本名/短号/普通词不是 session id
+        assert!(!looks_like_session_id("cc-agent-001"));
+        assert!(!looks_like_session_id("2"));
+        assert!(!looks_like_session_id("12345678"));
+        assert!(!looks_like_session_id("deadbeef")); // 无数字
+        assert!(!looks_like_session_id("vibe-anchor-2"));
+        assert!(!looks_like_session_id("no-such-zzz"));
+        // 真实场景：cc-agent-001 有字母 o/p/n 等非 hex → 不被误当 session id
+        assert!(!looks_like_session_id("cc-agent-001"));
     }
 
     #[test]
