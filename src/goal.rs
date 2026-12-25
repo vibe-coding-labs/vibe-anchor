@@ -1617,12 +1617,21 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
             let (action, note) = match pane {
                 Some(p) if p.pane_dead => {
                     if auto {
-                        match rebuild_session(&rec.session, &cfg) {
-                            Ok(_) => (
-                                "rebuilt",
-                                "会话已死：已自动重建（同 key，--continue 续跑）".to_string(),
-                            ),
-                            Err(e) => ("dead", format!("会话已死且自动重建失败：{e}")),
+                        // 不要自动重建一个人类正在 hold/attach 里的会话（会 kill-session
+                        // 把正在用的人踢出来，看起来就像会话自己莫名退出）。
+                        if p.attached_count > 0 || p.va_mode == "hold" {
+                            (
+                                "needs-human",
+                                "会话已死但有人类接管/连接，不自动重建".to_string(),
+                            )
+                        } else {
+                            match rebuild_session(&rec.session, &cfg) {
+                                Ok(_) => (
+                                    "rebuilt",
+                                    "会话已死：已自动重建（同 key，--continue 续跑）".to_string(),
+                                ),
+                                Err(e) => ("dead", format!("会话已死且自动重建失败：{e}")),
+                            }
                         }
                     } else {
                         (
@@ -1638,6 +1647,11 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                     match st.state {
                         crate::status::State::Waiting => {
                             ("needs-human", "有确认弹窗，不自动回答".to_string())
+                        }
+                        _ if p.attached_count > 0 || p.va_mode == "hold" => {
+                            // 人类正接管（hold）或正连着终端：不自动 rotate 重建（会 kill 掉
+                            // 用户正在聊的会话）、也不往终端里灌续跑指令抢输入。
+                            ("ok", format!("{}（人工接管中，不打扰）", st.state.label()))
                         }
                         crate::status::State::Idle if need_rotate && auto => {
                             // 上下文超阈值且会话空闲：自动 rotate（换新会话继续同一 goal）

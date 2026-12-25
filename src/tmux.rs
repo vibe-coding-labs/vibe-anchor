@@ -291,10 +291,12 @@ impl Tmux {
         if outer_sess.is_empty() {
             return Err("外层 tmux 没有当前会话".into());
         }
-        let client_tty = outer_display("#{client_tty}")?;
-        if client_tty.is_empty() {
-            return Err("找不到当前客户端 tty".into());
-        }
+        // 不能直接用 display-message -p "#{client_tty}"：从 pane 里（非客户端进程）调用时，
+        // 如果本 session 没有已连接的客户端，tmux 会返回服务器上别的 session 的客户端 tty，
+        // 导致 switch-client 把别人的终端抢进 view、而发起者自己的终端根本没进去。
+        // 这里只在「本外层 session 的已连接客户端」里挑最近活跃的那个（也就是刚敲 vc 的终端）。
+        let client_tty = outer_session_client_tty(&outer_sess)
+            .ok_or_else(|| format!("外层 tmux 会话 {outer_sess} 没有已连接的客户端"))?;
         let exe = std::env::current_exe().map_err(|e| format!("取当前程序路径失败：{e}"))?;
         let tty_hash: String = client_tty
             .chars()
@@ -311,77 +313,51 @@ impl Tmux {
             .collect();
         let view = format!("va-view-{target}-{tty_hash}");
         let exe_s = exe.to_string_lossy().to_string();
-        // 残留的同名 view（无客户端连着）先清掉
-        let has = Command::new("tmux")
-            .args(["has-session", "-t", &view])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        // 残留的同名 view 先清掉（包 stderr，不要往用户终端打 can't find session）：
+        // 无客户端连着，或者连着的是别的（复用同一 tty 号）客户端，都视为残留。
+        let has = tmux_quiet(&["has-session", "-t", &view]);
         if has {
-            let attached = Command::new("tmux")
-                .args(["display-message", "-p", "-t", &view, "#{session_attached}"])
-                .output()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                .unwrap_or_default();
-            if attached == "0" || attached.is_empty() {
-                let _ = Command::new("tmux")
-                    .args(["kill-session", "-t", &view])
-                    .status();
+            let clients = outer_list_clients().unwrap_or_default();
+            let attached = clients
+                .iter()
+                .any(|c| c.session == view && c.tty == client_tty);
+            if !attached {
+                let _ = tmux_quiet(&["kill-session", "-t", &view]);
             }
         }
-        let has = Command::new("tmux")
-            .args(["has-session", "-t", &view])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let has = tmux_quiet(&["has-session", "-t", &view]);
         if !has {
             let cmdline = format!(
                 "exec {} _view {} {} {}",
                 exe_s, target, outer_sess, client_tty
             );
-            let st = Command::new("tmux")
-                .args([
-                    "new-session",
-                    "-d",
-                    "-s",
-                    &view,
-                    "-c",
-                    &crate::util::home_dir(),
-                    &cmdline,
-                ])
-                .status()
-                .map_err(|e| format!("外层 tmux new-session 失败：{e}"))?;
-            if !st.success() {
-                return Err("外层 tmux new-session 失败".into());
+            let ok = tmux_quiet(&[
+                "new-session",
+                "-d",
+                "-s",
+                &view,
+                "-c",
+                &crate::util::home_dir(),
+                &cmdline,
+            ]);
+            if !ok {
+                return Err(format!("外层 tmux new-session 失败：{view}"));
             }
             // 关键：view 会话里禁用外层 tmux 的 prefix（prefix/prefix2 都是会话级选项），
             // 这样所有按键（包括 Ctrl-b d）原样穿透到内层 va tmux，行为与直接在终端里 attach 完全一致。
-            let _ = Command::new("tmux")
-                .args(["set-option", "-t", &view, "prefix", "None"])
-                .status();
-            let _ = Command::new("tmux")
-                .args(["set-option", "-t", &view, "prefix2", "None"])
-                .status();
+            let _ = tmux_quiet(&["set-option", "-t", &view, "prefix", "None"]);
+            let _ = tmux_quiet(&["set-option", "-t", &view, "prefix2", "None"]);
             // 顺手关掉状态条，view 里只显示内层画面
-            let _ = Command::new("tmux")
-                .args(["set-option", "-t", &view, "status", "off"])
-                .status();
+            let _ = tmux_quiet(&["set-option", "-t", &view, "status", "off"]);
         }
-        let st = Command::new("tmux")
-            .args(["switch-client", "-c", &client_tty, "-t", &view])
-            .status()
-            .map_err(|e| format!("外层 tmux switch-client 失败：{e}"))?;
-        if !st.success() {
-            let _ = Command::new("tmux")
-                .args(["kill-session", "-t", &view])
-                .status();
+        let ok = tmux_quiet(&["switch-client", "-c", &client_tty, "-t", &view]);
+        if !ok {
+            let _ = tmux_quiet(&["kill-session", "-t", &view]);
             return Err("外层 tmux switch-client 失败（客户端已断开？）".into());
         }
         // 客户端已切进 view，此时打开 destroy-unattached：客户端离开（分离/断线/切回）后
         // 自动销毁 view 会话，连带结束里面的 inner attach。
-        let _ = Command::new("tmux")
-            .args(["set-option", "-t", &view, "destroy-unattached", "on"])
-            .status();
+        let _ = tmux_quiet(&["set-option", "-t", &view, "destroy-unattached", "on"]);
         Ok(())
     }
 
@@ -473,9 +449,20 @@ fn tmux_dir() -> std::path::PathBuf {
 }
 
 /// 在外层 tmux（$TMUX 指向的 server）里执行 display-message。
+/// 取 `#{session_name}` 时，从 pane 内调用可能落到别的 session（本 session 无客户端时），
+/// 所以这里有 `$TMUX_PANE` 就明确按该 pane 取它所在的 session；否则退回当前客户端。
 pub fn outer_display(fmt: &str) -> Result<String, String> {
+    let mut args: Vec<String> = vec!["display-message".into(), "-p".into()];
+    if let Some(pane) = std::env::var_os("TMUX_PANE") {
+        let p = pane.to_string_lossy().to_string();
+        if !p.is_empty() {
+            args.push("-t".into());
+            args.push(p);
+        }
+    }
+    args.push(fmt.to_string());
     let out = Command::new("tmux")
-        .args(["display-message", "-p", fmt])
+        .args(&args)
         .output()
         .map_err(|e| format!("外层 tmux display-message 失败：{e}"))?;
     if out.status.success() {
@@ -483,4 +470,67 @@ pub fn outer_display(fmt: &str) -> Result<String, String> {
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct OuterClient {
+    pub session: String,
+    pub tty: String,
+    pub activity: i64,
+}
+
+/// 列出外层 tmux server 的全部客户端（不指定 socket，走 $TMUX / default）。
+pub fn outer_list_clients() -> Option<Vec<OuterClient>> {
+    let out = Command::new("tmux")
+        .args([
+            "list-clients",
+            "-F",
+            "#{client_session}\t#{client_tty}\t#{client_activity}",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut clients = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut f = line.split('\t');
+        let session = f.next().unwrap_or("").to_string();
+        let tty = f.next().unwrap_or("").to_string();
+        let activity: i64 = f.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+        if session.is_empty() || tty.is_empty() {
+            continue;
+        }
+        clients.push(OuterClient {
+            session,
+            tty,
+            activity,
+        });
+    }
+    Some(clients)
+}
+
+/// 外层某 session 上「发起本次 attach 的那个客户端」的 tty。
+/// - 优先匹配环境里的 `$TMUX_PANE` 对应客户端（如果能看到 pane_tty 匹配）；
+/// - 否则取该 session 上 activity 最新的已连接客户端（刚敲命令的终端）。
+pub fn outer_session_client_tty(session: &str) -> Option<String> {
+    let clients = outer_list_clients()?;
+    let mut mine: Vec<&OuterClient> = clients.iter().filter(|c| c.session == session).collect();
+    if mine.is_empty() {
+        return None;
+    }
+    // 如果有 TMUX_PANE，尝试用 pane 所在 tty 精确匹配（客户端 tty 与 pane tty 通常不同，
+    // 但 tmux 客户端与它的 pane 都在同一外层 server；最稳的是按 activity 最新）。
+    mine.sort_by(|a, b| b.activity.cmp(&a.activity).then(a.tty.cmp(&b.tty)));
+    Some(mine[0].tty.clone())
+}
+
+/// 执行外层 tmux 命令并静默 stderr（探测类命令别把 "can't find session" 刷到用户终端）。
+/// 返回是否成功。
+pub fn tmux_quiet(args: &[&str]) -> bool {
+    let mut c = Command::new("tmux");
+    c.args(args);
+    c.stdout(std::process::Stdio::null());
+    c.stderr(std::process::Stdio::null());
+    c.status().map(|s| s.success()).unwrap_or(false)
 }

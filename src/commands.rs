@@ -2187,10 +2187,14 @@ fn run_prune(ctx: &mut Ctx, dry_run: bool) -> Vec<(String, String)> {
     let mut victims: Vec<(String, String)> = Vec::new();
     let mut killed: std::collections::HashSet<String> = std::collections::HashSet::new();
 
-    // 1) 已退出（dead）超过 dead_ttl_secs
+    // 1) 已退出（dead）超过 dead_ttl_secs（有人连着/人工接管的不自动清）
     if lim.dead_ttl_secs > 0 {
         for p in &panes {
-            if p.pane_dead && now - p.activity.max(p.created) >= lim.dead_ttl_secs {
+            if p.pane_dead
+                && p.attached_count == 0
+                && p.va_mode != "hold"
+                && now - p.activity.max(p.created) >= lim.dead_ttl_secs
+            {
                 victims.push((
                     p.session.clone(),
                     format!("dead 超过 {}s", lim.dead_ttl_secs),
@@ -2408,13 +2412,22 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
     let reg_snapshot = ctx.registry.sessions.clone();
     for rec in &reg_snapshot {
         if ctx.tmux.has_session(&rec.session) {
-            let alive = ctx
-                .tmux
-                .find_session(&rec.session)
-                .map(|p| !p.pane_dead)
-                .unwrap_or(false);
+            let pane = ctx.tmux.find_session(&rec.session);
+            let alive = pane.as_ref().map(|p| !p.pane_dead).unwrap_or(false);
             if alive {
                 continue;
+            }
+            // 已死 pane：若还有客户端连着或处于人工接管(hold)，先不动它——
+            // kill-session+重建会把正在看它的人踢出终端，看起来就是会话莫名退出。
+            // 等人工分离后下一轮 ensure 再处理。
+            if let Some(p) = &pane {
+                if p.attached_count > 0 || p.va_mode == "hold" {
+                    report.push(format!(
+                        "skip {}：进程已退出但仍有客户端/人工接管（attached={} mode={}）",
+                        rec.session, p.attached_count, p.va_mode
+                    ));
+                    continue;
+                }
             }
             // 已死 pane：respawn
             if args.dry_run {
@@ -2678,6 +2691,10 @@ fn cmd_recover(ctx: &mut Ctx) -> Result<i32, String> {
 /// 流程：进入前记下原 mode → 置 hold → attach（阻塞）→ 分离后恢复 mode → 切回外层原会话 → 退出（临时会话销毁）。
 fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
     let name = args.target.clone();
+    // 先把本次 attach 预置为 hold（与旧行为一致）；无论 attach 成功/失败/异常，
+    // 都要走下面的收尾：恢复 mode + 把外层客户端切回原会话。否则一旦 attach 失败
+    // （例如目标会话恰好被 ensure 重建/进程刚退出），客户端会卡在 view 里或直接被
+    // destroy-unattached 踢出外层 tmux，表现就是「进入的会话莫名其妙退出」。
     let cur = ctx.tmux.get_opt(&name, tmux::OPT_MODE);
     let prev = if cur.is_empty() {
         "auto".to_string()
@@ -2688,9 +2705,9 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
     if ctx.tmux.get_opt(&name, tmux::OPT_PREV_MODE).is_empty() {
         let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, &prev);
     }
-    ctx.tmux.attach_session_raw(&name)?;
-    // 用户分离了：若还有别的客户端连着（多客户端共享），保持 hold，由 hook 在最后
-    // 一个客户端离开时恢复；否则恢复进入前的模式。
+    let attach_err = ctx.tmux.attach_session_raw(&name).err();
+    // 用户分离了（或 attach 失败）：若还有别的客户端连着（多客户端共享），保持 hold，
+    // 由 hook 在最后一个客户端离开时恢复；否则恢复进入前的模式。
     let still = ctx
         .tmux
         .find_session(&name)
@@ -2719,6 +2736,9 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
         }
         cmd.args(["-t", &args.outer_session]);
         let _ = cmd.status();
+    }
+    if let Some(e) = attach_err {
+        eprintln!("vibe-anchor：attach {name} 失败：{e}（已切回外层会话）");
     }
     Ok(0)
 }
