@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# 端到端 tab 补全回归：加载 src/completion.bash，模拟 COMP_WORDS/COMP_CWORD 调 _va_complete，
+# 断言脚本/会话/短号/UUID/路径脚本/子命令后 等场景。可独立执行：bash tests/completion.bats.sh
+set -u
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+COMP="$ROOT/src/completion.bash"
+fail=0
+pass=0
+
+# 自包含：假 HOME + 假启动器目录（不依赖本机真实 cc-* 脚本），保证在任意机器可跑
+TMP="$(mktemp -d /tmp/va-comp-e2e.XXXXXX)"
+trap 'rm -rf "$TMP"; kill "${uuid_pid:-0}" 2>/dev/null; rm -rf /tmp/va-comp-uuid' EXIT
+mkdir -p "$TMP/home/.local/bin" "$TMP/bin"
+for n in claude cc-agent cc-agent-001 cc-agent-002 cc-code cc-code-003; do
+  printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/$n"; chmod +x "$TMP/bin/$n"
+done
+export HOME="$TMP/home"
+export PATH="$TMP/bin:/usr/bin:/bin"
+
+# 覆盖 tmux：固定两个会话（其中 cc-agent-001 与脚本同名，用于验证会话优先+去重）
+# list-panes 返回一个真实存活、cwd 在 UUID 目录下的进程 pid，供 UUID 前缀补全走 /proc fd 解析。
+uuid_dir="/tmp/va-comp-uuid/11111111-2222-3333-4444-555555555555"
+mkdir -p "$uuid_dir/tasks"
+( cd "$uuid_dir" && exec sleep 30 > "$uuid_dir/tasks/out.log" 2>&1 ) &
+uuid_pid=$!
+
+tmux() {
+  case "$*" in
+    *list-sessions*) printf '%s\n' "va-vibe-anchor-2" "cc-agent-001" ;;
+    *list-panes*) printf '%s\n' "$uuid_pid" ;;
+  esac
+}
+
+run_comp() {
+  COMP_WORDS=("$@")
+  COMP_CWORD=$(( ${#COMP_WORDS[@]} - 1 ))
+  cur="${COMP_WORDS[COMP_CWORD]}"
+  COMPREPLY=()
+  _va_complete
+}
+
+check() {
+  local name="$1" expect="$2"; shift 2
+  run_comp "$@"
+  local ok=1 w
+  IFS=',' read -ra wants <<< "$expect"
+  for w in "${wants[@]}"; do
+    printf '%s\n' "${COMPREPLY[@]}" | grep -qx -- "$w" || { ok=0; echo "  ✗ [$name] 缺少候选：$w"; echo "    实际前 5：${COMPREPLY[*]:0:5}"; }
+  done
+  if [[ "$ok" == 1 ]]; then pass=$((pass+1)); echo "  ✓ $name"; else fail=$((fail+1)); fi
+}
+
+source "$COMP"
+
+# 1) 启动器脚本：全名/前缀
+check "脚本全名 cc-agent-001" "cc-agent-001" vc cc-agent-001
+check "脚本前缀 cc-opend" "cc-agent,cc-agent-001,cc-agent-002" vc cc-opend
+check "脚本前缀 cc-command" "cc-code,cc-code-003" vc cc-command
+# 2) 会话：短号/前缀/序号
+check "会话前缀 vibe-anchor-" "vibe-anchor-2" vc vibe-anchor-
+check "短号 2" "vibe-anchor-2" vc 2
+check "UUID 前缀 11111111" "11111111-2222-3333-4444-555555555555" vc 11111111
+# 3) 子命令后 / 选项后
+check "vc a 后补脚本" "cc-agent,cc-agent-001" vc a cc-opend
+check "vc --dry-run 后补脚本" "cc-agent-001" vc --dry-run cc-agent-001
+# 4) 裸位置同时含子命令与会话/脚本
+check "vc 空 TAB 含子命令与会话/脚本" "list,attach,vibe-anchor-2,cc-agent-001" vc ""
+# 5) 路径脚本只补可执行
+check "路径脚本 ./ 只补可执行" "./install.sh" vc ./
+# 6) UUID 前缀只补 UUID、不混脚本
+run_comp vc 11111111
+if printf '%s\n' "${COMPREPLY[@]}" | grep -q "cc-"; then fail=$((fail+1)); echo "  ✗ UUID 前缀混入了脚本"; else pass=$((pass+1)); echo "  ✓ UUID 前缀不混脚本"; fi
+# 7) 同名会话+脚本去重，且会话排在脚本前面
+run_comp vc cc-agent-001
+n=$(printf '%s\n' "${COMPREPLY[@]}" | grep -cx "cc-agent-001")
+if [[ "$n" == "1" ]]; then pass=$((pass+1)); echo "  ✓ 同名会话+脚本去重只 1 条"; else fail=$((fail+1)); echo "  ✗ 去重失败: $n"; fi
+run_comp vc cc-opend
+out="${COMPREPLY[*]}"
+first_script=$(printf '%s\n' "${COMPREPLY[@]}" | grep -n '^cc-agent$' | cut -d: -f1)
+first_sess=$(printf '%s\n' "${COMPREPLY[@]}" | grep -n '^cc-agent-001$' | cut -d: -f1)
+if [[ -n "$first_sess" && ( -z "$first_script" || "$first_sess" -lt "$first_script" ) ]]; then pass=$((pass+1)); echo "  ✓ 会话候选排在脚本候选前（位置 sess=$first_sess script=$first_script）"; else fail=$((fail+1)); echo "  ✗ 顺序不对：${COMPREPLY[*]:0:5}"; fi
+
+echo "completion e2e: $pass passed, $fail failed"
+[[ $fail -eq 0 ]]

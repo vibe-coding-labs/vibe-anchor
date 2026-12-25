@@ -43,6 +43,47 @@ _va_launchers() {
   done
 }
 
+# 路径形式的启动器脚本（./run.sh、/abs/x.sh 等）：只补可执行文件（目录不补）。
+_va_path_scripts() {
+  local cur="$1" f
+  [[ "$cur" == */* ]] || return 0
+  while IFS= read -r f; do
+    [[ -f "$f" && -x "$f" ]] && printf '%s\n' "$f"
+  done < <(compgen -f -- "$cur" 2>/dev/null)
+}
+
+# 裸目标补全（vc <TAB> / vc a <TAB>）：会话优先，启动器脚本其次；去重。
+# 规则与 `vc <目标>` 的运行时解析一致：
+#   - 路径形式（含 /）只补可执行脚本；
+#   - 像 UUID 前缀（>=4 位 hex/连字符）只补 session id，不混入脚本；
+#   - 其余：先 _va_targets（会话名/短号/序号/目录），再 _va_launchers（claude/cc-* 脚本）。
+_va_attach_targets() {
+  local cur="$1" x
+  local -A seen=()
+  local IFS=$'\n'
+  if [[ "$cur" == */* ]]; then
+    while IFS= read -r x; do
+      [[ -n "$x" && -z "${seen[$x]:-}" ]] && { seen[$x]=1; printf '%s\n' "$x"; }
+    done < <(_va_path_scripts "$cur")
+    return 0
+  fi
+  case "$cur" in
+    *[!0-9a-fA-F-]*|"") ;;
+    *)
+      if [[ ${#cur} -ge 4 ]]; then
+        _va_targets "$cur"
+        return 0
+      fi
+      ;;
+  esac
+  while IFS= read -r x; do
+    [[ -n "$x" && -z "${seen[$x]:-}" ]] && { seen[$x]=1; printf '%s\n' "$x"; }
+  done < <(_va_targets "$cur")
+  while IFS= read -r x; do
+    [[ -n "$x" && -z "${seen[$x]:-}" ]] && { seen[$x]=1; printf '%s\n' "$x"; }
+  done < <(_va_launchers "$cur")
+}
+
 # 会话目标：va socket 与 default tmux 的会话名（含短写 <slug>-<序号>）+ registry 里的目录
 # + 按需补全的 Claude session_id。
 _va_targets() {
@@ -122,7 +163,12 @@ _va_complete() {
     if [[ "$cur" == -* ]]; then
       COMPREPLY=($(compgen -W "--no-hold --release-on-exit --dry-run --switch --json -t --tui" -- "$cur"))
     else
-      COMPREPLY=($(compgen -W "$(_va_targets "$cur")" -- "$cur"))
+      local _t
+      local -a _cands=()
+      while IFS= read -r _t; do
+        [[ -n "$_t" ]] && _cands+=("$_t")
+      done < <(_va_attach_targets "$cur")
+      COMPREPLY=("${_cands[@]}")
     fi
     return 0
   fi
@@ -165,7 +211,7 @@ _va_complete() {
       esac
       while IFS= read -r t; do
         [[ -n "$t" ]] && _cands+=("$t")
-      done < <(compgen -W "$(_va_subcommands)" -- "$cur"; _va_targets "$cur")
+      done < <(compgen -W "$(_va_subcommands)" -- "$cur"; _va_attach_targets "$cur")
       COMPREPLY=("${_cands[@]}")
     fi
     return 0
@@ -216,7 +262,12 @@ _va_complete() {
         if [[ "$cur" == -* ]]; then
           COMPREPLY=($(compgen -W "--all --no-hold --release-on-exit --dry-run --lines -n --no-enter --delay --compact --wait --interrupt --yes -y --dry-run --prune-dead --stall-secs --json -t --tui" -- "$cur"))
         else
-          COMPREPLY=($(compgen -W "$(_va_targets "$cur")" -- "$cur"))
+          local _t
+          local -a _cands=()
+          while IFS= read -r _t; do
+            [[ -n "$_t" ]] && _cands+=("$_t")
+          done < <(_va_attach_targets "$cur")
+          COMPREPLY=("${_cands[@]}")
         fi
         return 0
       fi
@@ -257,7 +308,12 @@ _va_complete() {
   if [[ "$cur" == -* ]]; then
     COMPREPLY=($(compgen -W "--json -t --tui --help -h" -- "$cur"))
   else
-    COMPREPLY=($(compgen -W "$(_va_targets "$cur")" -- "$cur"))
+    local _t
+    local -a _cands=()
+    while IFS= read -r _t; do
+      [[ -n "$_t" ]] && _cands+=("$_t")
+    done < <(_va_attach_targets "$cur")
+    COMPREPLY=("${_cands[@]}")
   fi
   return 0
 }

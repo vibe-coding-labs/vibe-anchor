@@ -312,7 +312,7 @@ max_memory_mb = 0        # 托管 claude 进程树 RSS 总和上限 MB（0=不�
 - **保护规则**：`attached`（有人连着）、`mode=hold`（人工接管）、`working`/`waiting` 的会话不会被自动清理；只清 `dead` 超时、`idle+detached` 超时、超内存/超数量时最老的 `idle+detached`。
 - 清理同时删除 `~/.local/state/vibe-anchor/run/<session>.sh` 与 registry 记录。
 - 同目录多会话：`vc new` 每次新建 `va-<短slug>-<n>`（n = 已有最大序号+1，不复用）；`vc attach`/`vc prompt` 在多会话时提示列出会话名，不再静默选第一个。
-- **目标简写（tab 补全全覆盖）**：`vc <目标>`（省略 `a`）；目标支持精确会话名、省略 `va-` 前缀的 `<slug>-<n>`、纯数字短序号 `n`、Claude `session-id`（全量为 `~/.claude/projects/<slug>/<uuid>.jsonl` 的 UUID，或唯一前缀）、目录路径、唯一子串。补全按前缀提示会话名 / `<slug>-<n>`、数字按序号补全（`vc 2<TAB>` → `vibe-anchor-2`）、UUID 前缀按需从 pane 进程 `/proc/<pid>/fd` 解析。
+- **目标简写（tab 补全全覆盖）**：`vc <目标>`（省略 `a`）；目标支持精确会话名、省略 `va-` 前缀的 `<slug>-<n>`、纯数字短序号 `n`、Claude `session-id`（全量为 `~/.claude/projects/<slug>/<uuid>.jsonl` 的 UUID，或唯一前缀）、目录路径、唯一子串、**可执行启动器脚本**（`cc-agent-001` / `cc-*` / `claude` / `./x.sh` 等可执行路径）。补全列表合并**会话 + 脚本**（会话优先、去重）：`vc cc-opend<TAB>` → 全部 `cc-agent*` 脚本，`vc <slug>-<n><TAB>` / `vc 2<TAB>` → 会话，UUID 前缀只补 session id（不混入脚本），含 `/` 的输入只补可执行文件；`vc a <TAB>` / `vc --dry-run <TAB>` 等位置同样生效。
 
 ## 非目标 / 已知边界
 
