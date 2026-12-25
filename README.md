@@ -152,7 +152,9 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
 - **会话重绑**：会话重启/`--resume` 后 session_id 变了会自动重绑并记录 history。
 - 关键：Claude Code 默认只允许 Stop hook 连续 block **3~4 次**，`vibe-anchor` 的启动脚本已 export `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=1000`（`vibe-claude new/start` 创建的会话自动有；手动 `claude` 需自己设）。
 - **人类接管即暂停**：`vc attach` 会把该目录 pursuing 的 goal 置为 `paused`（`paused_by=human-attached`，history 记 `human-attached`），Stop hook 立刻放行，不再和人抢终端；最后一个客户端脱离（`client-detached` hook → `goal human-detach --dir`）后自动恢复 `pursuing`（history `human-released`）。多客户端共用时保持暂停，直到最后一个离开；手动 `goal pause` 不会被误恢复。
-- **上下文自愈（rotate）**：continuation prompt 带「transcript MiB / rotate 阈值（40 MiB）/ block 计数」体检行；超阈值时追加【上下文将满】段——先落证据/achieve，再 `goal rotate`：清 transcript 基线 → kill 旧会话 → 按 registry 记录同 key 重建（启动脚本带 `--continue`），goal 进度与任务全保留。
+- **API 重试不打扰**：`status.rs` 识别 Claude Code 的 API 自动重试为 `State::Retrying`（`vc list` / TUI 显示 `[retrying] API 重试中（503 ... retrying in 19s · attempt 50/100）`）；watchdog 返回 `ok`（不投递、不 rotate、不按 Esc），`keep` 也跳过；`Goal paused after 3 automatic retries` 视为 `idle`（不是 retrying）。
+- **上下文自愈（rotate）**：continuation prompt 带「transcript MiB / rotate 阈值（40 MiB）/ block 计数」体检行；超阈值时追加【上下文将满】段——先落证据/achieve，再 `goal rotate`：**归档旧 transcript 到 `.vibe-anchor/goal/archive/` → 写 `.vibe-anchor/goal/handoff.md`（目标/当前任务/验收标准/已有证据/已完成要点/下一步）→ kill 旧会话 → 同 key 重建，且启动脚本带 `--va-fresh`（去掉 `--continue/-c/--resume`，不再复灌旧历史）**；新会话的 SessionStart/Stop hook 续跑提示首段会要求【先读交接记录】`handoff.md`，goal 进度与任务全保留。
+- **watchdog 投递去重 + 退避**：`GoalState.recent_deliveries` 记录最近投递（kind+digest+ts，最多 20 条）；同一条续跑指令（同 kind+digest）在 `DELIVERY_DEDUP_SECS=600s` 内只发一次（动作 `ok` + note `deduped：...`）；nudge 等待阈值按 `turns_since_progress` 退避（每 3 轮 +600s，最多 +1200s），会话越停滞灌得越稀。
 - **死循环保护**：连续 block ≥ 30 轮且距上次实质进展（evidence/achieve）≥ 45 分钟 → 自动 `paused`（history `auto-paused`），放行并提示人去检查，不会无限烧 token。
 - **兜底驱动 `goal watchdog`**：`--once`（默认）/`--loop`（`--iterations N`，0=常驻）扫 registry 中 pursuing goal 的目录会话：
   - `dead`（pane 已退出）→ 报告并提示 `vibe-anchor ensure` 重建；
@@ -167,6 +169,7 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
   ≥15 轮加【严重停滞】（本轮必须有可验证推进，否则 block）；剩余 turns ≤3 加【预算将尽】提示先收尾。
 - **交付报告**：goal 达成（achieved）时自动生成 `.vibe-anchor/goal/report.md`（目标/任务/每条验收标准与证据/validate/耗时/过程记录）；
   `goal report [--print]` 可随时生成/打印。
+- **自审清单与证据加固**：continuation prompt 带【自审清单】（逐条对照验收标准 / 回归检查跑全量测试 / 边界与错误处理 / 无遗留 TODO / 证据与标准一一对应可复核）；`goal evidence` 额外拒绝敷衍长句（「全部完成了，测试也通过了，没问题」）、重复单字符（`11111111`/`aaaaaaaa`）、无任何可复核锚点（<24 字且无路径/命令/数字）的证据。自动验收（tag/hook）的任务在 state 标 `auto_achieved`，`status` 显示 `[achieved/auto]`，交付报告标题同样标注，并新增「质量摘要」表（验收覆盖/证据条/validate 轮数/完成方式）与证据偏少时的复核提示。
 - **任务质量校验**：`task-add` 对无 criteria/validate 的任务给出警告；`goal start` 启动时检查并提示弱任务。
 - `vibe-anchor goal uninstall` 可移除斜线命令与 Stop hook（Stop 与 SessionStart 一起清）。
 
@@ -251,6 +254,7 @@ Claude Code 的 Bash 工具是非交互子 shell，且继承了父会话的 `TMU
 
 | STATE | 判据 |
 |---|---|
+| `retrying` | 底部活跃区出现 API 自动重试：`503 Service temporarily unavailable · retrying in 28s · attempt 39/100`、`retrying in 1 min (1/3)`、`Goal still active · retrying in 15 min (3/3)`、中文`正在重试`。**优先于 working 判断**（重试屏底部同样有 `esc to interrupt`）；只看底部 3 行活跃区且必须以 UI 状态符号 `✻/∷/●` 或 API 错误措辞开头，所以历史输出里提过 retrying 不会误判；`Goal paused after 3 automatic retries ... send a message to continue` 是已停止重试的 `idle`，不算 `retrying`。watchdog / keep 对 `retrying` **不投递、不打断、不 rotate**（打断会丢掉正在重试的回合，灌消息也解决不了 503） |
 | `working` | 底部出现 `esc to interrupt`（含 `/goal active` 时 DETAIL 标 `/goal 运行中`） |
 | `idle` | 出现 `bypass permissions` / `shift+tab` / `❯` 输入框 |
 | `waiting` | 出现 `Do you want to proceed` / `Enter to confirm` 等确认提示 |

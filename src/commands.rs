@@ -2163,6 +2163,22 @@ fn cmd_keep(ctx: &mut Ctx, args: KeepArgs) -> Result<i32, String> {
             ));
             continue;
         }
+        // 2.5) API 自动重试中：不要打断/不要灌消息（打断反而丢掉正在重试的回合）
+        if matches!(st.state, State::Retrying) {
+            actions.push((
+                name,
+                "retrying".into(),
+                format!(
+                    "ok（{}，不打扰；API 恢复后会自动继续）",
+                    if st.detail.is_empty() {
+                        "API 重试"
+                    } else {
+                        st.detail.as_str()
+                    }
+                ),
+            ));
+            continue;
+        }
         // 3) idle 超过阈值：发 continue
         if matches!(st.state, State::Idle) && age >= args.stall_secs as i64 {
             let act = if args.dry_run {

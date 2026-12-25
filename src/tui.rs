@@ -627,6 +627,7 @@ fn collect_dirs(node: &TreeNode, path: &str, out: &mut HashSet<String>) {
 fn state_color(s: State) -> &'static str {
     match s {
         State::Working => "\x1b[33m",
+        State::Retrying => "\x1b[36m",
         State::Idle => "\x1b[32m",
         State::Waiting => "\x1b[35m",
         State::Dead => "\x1b[31m",
@@ -641,22 +642,24 @@ fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
     buf.push_str("\x1b[H\x1b[2J");
 
     // 顶部：标题 + 状态统计 + 过滤
-    let mut cnt = [0usize; 5];
+    let mut cnt = [0usize; 6];
     for r in &ui.rows {
         match r.state {
             State::Working => cnt[0] += 1,
             State::Idle => cnt[1] += 1,
             State::Waiting => cnt[2] += 1,
             State::Dead => cnt[3] += 1,
-            State::Unknown => cnt[4] += 1,
+            State::Retrying => cnt[4] += 1,
+            State::Unknown => cnt[5] += 1,
         }
     }
     let mut title_line = format!(
-        " vibe-anchor  共 {} 个会话  ● working {}  ● idle {}  ● waiting {}  ● dead {}  [{}]",
+        " vibe-anchor  共 {} 个会话  ● working {}  ● idle {}  ● waiting {}  ● retrying {}  ● dead {}  [{}]",
         ui.rows.len(),
         cnt[0],
         cnt[1],
         cnt[2],
+        cnt[4],
         cnt[3],
         ui.view.label()
     );

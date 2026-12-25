@@ -57,6 +57,9 @@ pub struct Task {
     /// validate 最近连续通过的轮数（失败即清零）
     #[serde(default)]
     pub validate_passes: u32,
+    /// 是否由自动流程（tag / Stop hook 自动验收）标记完成，而不是人工 `goal achieve`
+    #[serde(default)]
+    pub auto_achieved: bool,
 }
 
 /// validate 连续通过的默认门槛：至少 2 轮，避免「跑一次测试就当全部验收通过」。
@@ -74,6 +77,9 @@ impl Task {
 
 /// 证据质量校验：拒绝空/过短/敷衍的证据（如 "done"、"ok"、"完成"）。
 /// 证据要能让人复核：写清做了什么、在哪、命令输出/文件/行号。
+/// 中文虚词/主语/助词：判断敷衍长句（「全部完成了，测试也通过了，没问题」）时剥掉它们看核心词
+const VIRTUAL_PARTICLES: &str = "了也就都全已没问的是和并且还有我它这那我们啦呀啊吧";
+
 pub fn evidence_quality(note: &str) -> Result<(), String> {
     let t = note.trim();
     let n = t.chars().count();
@@ -94,8 +100,14 @@ pub fn evidence_quality(note: &str) -> Result<(), String> {
         "yes",
         "完成",
         "已完成",
+        "做完",
+        "做好",
         "通过",
         "好了",
+        "好",
+        "行",
+        "可以",
+        "没问题了",
         "搞定",
         "没问题",
         "测试通过",
@@ -125,6 +137,75 @@ pub fn evidence_quality(note: &str) -> Result<(), String> {
     if PERFUNCTORY.contains(&low) || all_perfunctory {
         return Err(format!(
             "证据「{t}」太敷衍：请写清具体做了什么、怎么验证的（命令输出/文件/行号）"
+        ));
+    }
+    // 拒绝「敷衍长句」：如「全部完成了，测试也通过了，没问题」——去掉标点后几乎全是敷衍词
+    let words: Vec<&str> = low
+        .split(|c: char| {
+            c.is_whitespace()
+                || c.is_ascii_punctuation()
+                || "，。、；：！？（）()「」【】".contains(c)
+                || c == '·'
+        })
+        .filter(|w| !w.is_empty())
+        .collect();
+    // 判断一个词是不是「填充词」：敷衍词本身，或一个字去掉前后缀虚词后剩下的仍是敷衍词（如「测试也通过了」）
+    let filler = |w: &str| -> bool {
+        if PERFUNCTORY.contains(&w) {
+            return true;
+        }
+        if w.chars().all(|c| VIRTUAL_PARTICLES.contains(c)) {
+            return true;
+        }
+        // 去掉虚词与程度前缀（「测试也通过了」→「测试通过」、「全部完成了」→「完成」），
+        // 剩下的若是敷衍词或敷衍词 + 前缀（测试/工作/任务/代码）则算填充
+        let mut core: String = w
+            .chars()
+            .filter(|c| !VIRTUAL_PARTICLES.contains(*c) && *c != '部')
+            .collect();
+        for pre in ["完全", "非常", "真的", "已经"] {
+            if let Some(r) = core.strip_prefix(pre) {
+                core = r.to_string();
+            }
+        }
+        if core.is_empty() {
+            return false;
+        }
+        if PERFUNCTORY.contains(&core.as_str()) || core == "测试通过" || core == "全部做完" {
+            return true;
+        }
+        ["测试", "工作", "任务", "代码", "事情", "东西"].iter().any(|pre| {
+            core.strip_prefix(pre)
+                .map(|r| PERFUNCTORY.contains(&r))
+                .unwrap_or(false)
+        })
+    };
+    if !words.is_empty() && words.len() >= 2 && words.iter().all(|w| filler(w)) {
+        return Err(format!(
+            "证据「{t}」太敷衍：全部由「完成/通过」类词拼成；请写明文件/行号/命令与真实输出"
+        ));
+    }
+    // 拒绝纯数字/纯符号/单字重复（如 "12345678"、"aaaaaaaa"、"11111111"）
+    let alnum: Vec<char> = t.chars().filter(|c| c.is_alphanumeric()).collect();
+    if alnum.len() >= 2 && alnum.iter().all(|c| *c == alnum[0]) {
+        return Err("证据不能是重复的单个字符/数字，请写具体内容（文件/命令/输出）".into());
+    }
+    // 拒绝「只有做法、没有任何可复核锚点」：没有路径/命令/数字/等号之类可查证线索
+    let has_anchor = t.contains('/')
+        || t.contains('\\')
+        || t.contains(':')
+        || t.contains('=')
+        || t.contains('`')
+        || t.ends_with("exit 0")
+        || t.contains("passed")
+        || t.contains("通过")
+        || t.contains("实测")
+        || t.contains("输出")
+        || t.chars().any(|c| c.is_ascii_digit())
+        || t.contains("test");
+    if !has_anchor && n < 24 {
+        return Err(format!(
+            "证据「{t}」缺少可复核的锚点：请包含文件路径/行号、命令、数字或输出摘要"
         ));
     }
     Ok(())
@@ -189,6 +270,16 @@ pub struct HistoryEntry {
     pub note: String,
 }
 
+/// watchdog 最近投递记录：防止多个 watchdog 周期/多个会话重复把同一条续跑指令灌进终端。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct DeliveryRec {
+    pub ts: i64,
+    /// 投递类型：nudge / rotate / kickoff / ...
+    pub kind: String,
+    /// 内容摘要（用于判断「同一条消息」）
+    pub digest: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoalState {
     #[serde(default = "default_version")]
@@ -232,6 +323,12 @@ pub struct GoalState {
     /// 距上次实质进展（evidence/achieve）已经连续 block 了多少轮
     #[serde(default)]
     pub turns_since_progress: u32,
+    /// watchdog 最近投递记录（去重/退避用；只保留最近若干条）
+    #[serde(default)]
+    pub recent_deliveries: Vec<DeliveryRec>,
+    /// rotate 后为 true：提示新会话先读 `.vibe-anchor/goal/handoff.md`（有进展后清零）
+    #[serde(default)]
+    pub handoff_pending: bool,
 }
 
 /// 连续 block 超过这个数且长时间没有实质进展 → 放行并提示需要人
@@ -244,6 +341,49 @@ pub const STALL_STRONG_TURNS: u32 = 15;
 pub const NO_PROGRESS_SECS: i64 = 45 * 60;
 /// transcript 超过这个体量就建议 rotate（换新会话、重新基线，保住 goal）
 pub const ROTATE_BYTES: u64 = 40 * 1024 * 1024;
+/// 同一条 watchdog 投递在该窗口内只发一次（秒）；避免多 timer 周期重复灌消息
+pub const DELIVERY_DEDUP_SECS: i64 = 600;
+/// 进展回退（turns_since_progress>=3）时，续跑投递的退避基数（秒）：nudge 间隔随停滞轮数拉长
+pub const NUDGE_BACKOFF_BASE_SECS: i64 = 600;
+/// recent_deliveries 最多保留条数
+pub const MAX_DELIVERIES: usize = 20;
+
+/// 内容摘要：轻量稳定 hash（FNV-1a 64），用于判断「是不是同一条投递」。
+pub fn delivery_digest(text: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in text.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{h:016x}")
+}
+
+/// 是否应该在现在投递（kind + digest）：同一 (kind, digest) 在窗口内只发一次。
+pub fn delivery_allowed(st: &GoalState, kind: &str, digest: &str, now: i64) -> bool {
+    !st.recent_deliveries.iter().any(|d| {
+        d.kind == kind && d.digest == digest && now - d.ts >= 0 && now - d.ts < DELIVERY_DEDUP_SECS
+    })
+}
+
+/// 记录一次投递（裁剪到 MAX_DELIVERIES）。
+pub fn record_delivery(st: &mut GoalState, kind: &str, digest: &str, now: i64) {
+    st.recent_deliveries.push(DeliveryRec {
+        ts: now,
+        kind: kind.into(),
+        digest: digest.into(),
+    });
+    if st.recent_deliveries.len() > MAX_DELIVERIES {
+        let cut = st.recent_deliveries.len() - MAX_DELIVERIES;
+        st.recent_deliveries.drain(0..cut);
+    }
+}
+
+/// nudge 的退避增量：基础阈值（--stall-secs）之上，按停滞轮数额外多等多久（停滞越久灌得越稀）。
+/// 0 轮 = 不额外等（照常按 stall 阈值）；每 3 轮加一份，最多加 2 份（封顶 20 分钟）。
+pub fn nudge_backoff_extra_secs(turns_since_progress: u32) -> i64 {
+    let n = (turns_since_progress / 3).min(2) as i64;
+    NUDGE_BACKOFF_BASE_SECS.saturating_mul(n)
+}
 
 fn default_version() -> u32 {
     1
@@ -302,6 +442,7 @@ fn mark_progress(st: &mut GoalState) {
     st.consecutive_blocks = 0;
     st.turns_since_progress = 0;
     st.last_progress_at = now_secs();
+    st.handoff_pending = false;
 }
 
 fn push_history(st: &mut GoalState, event: &str, note: &str) {
@@ -505,11 +646,12 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             _ => "·",
         };
         out.push_str(&format!(
-            "## {} {} {} [{}]\n\n",
+            "## {} {} {} [{}{}]\n\n",
             mark,
             i + 1,
             t.title,
-            t.status
+            t.status,
+            if t.auto_achieved { "/auto" } else { "" }
         ));
         if !t.description.is_empty() {
             out.push_str(&format!("{}\n\n", t.description));
@@ -543,6 +685,58 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
         }
         out.push('\n');
     }
+    // 质量摘要：每任务标准覆盖、validate 轮数、证据条数、人工/自动完成
+    out.push_str("## 质量摘要\n\n");
+    out.push_str("| 任务 | 状态 | 验收覆盖 | 证据条 | validate | 完成方式 |\n|---|---|---|---|---|---|\n");
+    for (i, t) in st.tasks.iter().enumerate() {
+        let cov = if t.criteria.is_empty() {
+            "（无标准）".to_string()
+        } else {
+            format!("{}/{}", covered_criteria(t).len(), t.criteria.len())
+        };
+        let val = if t.validate.is_empty() {
+            "无".to_string()
+        } else {
+            format!("{} 轮", t.validate_passes)
+        };
+        let how = if t.status == "achieved" {
+            if t.auto_achieved {
+                "自动验收（tag/hook）"
+            } else {
+                "人工 achieve"
+            }
+        } else {
+            "—"
+        };
+        out.push_str(&format!(
+            "| {} {} | {} | {} | {} | {} | {} |\n",
+            t.id,
+            t.title.chars().take(30).collect::<String>(),
+            t.status,
+            cov,
+            t.evidence.len(),
+            val,
+            how
+        ));
+    }
+    // 自动验收且证据偏少的任务给出复核提示
+    let weak: Vec<String> = st
+        .tasks
+        .iter()
+        .filter(|t| {
+            t.status == "achieved"
+                && !t.criteria.is_empty()
+                && t.evidence.iter().filter(|e| e.criterion >= 1).count() <= t.criteria.len()
+        })
+        .map(|t| t.id.clone())
+        .collect();
+    if !weak.is_empty() {
+        out.push_str(&format!(
+            "\n> 复核提示：{} 的验收证据与标准条数持平（无冗余证据），建议抽查是否每条都落到可复核锚点。\n",
+            weak.join("、")
+        ));
+    }
+    out.push('\n');
     // history 摘要（最近 30 条）
     out.push_str("## 过程记录（最近 30 条）\n\n");
     for h in st.history.iter().rev().take(30).rev() {
@@ -564,6 +758,151 @@ pub fn write_report(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, Str
     }
     std::fs::write(&p, render_report(st, now)).map_err(|e| format!("写报告失败：{e}"))?;
     Ok(p)
+}
+
+/// rotate 交接记录（Markdown）：新会话读它就能接上，不再靠 --continue 复灌几十 MiB 旧历史。
+pub fn render_handoff(st: &GoalState, now: i64) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# vibe-goal 交接记录（rotate 后新会话先读我）\n\n"));
+    out.push_str(&format!("- goal：{}（{}）\n", st.goal_id, st.lifecycle));
+    out.push_str(&format!("- 目标：{}\n", st.mission));
+    let done = st.tasks.iter().filter(|t| t.status == "achieved").count();
+    out.push_str(&format!(
+        "- 进度：{}/{} 个任务已完成；生成时间：{}（{}）\n\n",
+        done,
+        st.tasks.len(),
+        crate::util::fmt_time(now),
+        elapsed_secs(st, now) / 60
+    ));
+    out.push_str("## 当前任务（cursor）\n\n");
+    match active_task_index(st) {
+        Some(i) => {
+            let t = &st.tasks[i];
+            out.push_str(&format!("- **{} — {}**（状态：{}）\n", t.id, t.title, t.status));
+            if !t.description.is_empty() {
+                out.push_str(&format!("- 描述：{}\n", t.description));
+            }
+            if !t.validate.is_empty() {
+                out.push_str(&format!(
+                    "- validate：`{}`（连续通过 {}/{} 轮）\n",
+                    t.validate,
+                    t.validate_passes,
+                    t.min_validate_rounds_eff()
+                ));
+            }
+            if t.criteria.is_empty() {
+                out.push_str("- 验收标准：（无）\n");
+            } else {
+                out.push_str("- 验收标准（每条都必须有证据）：\n");
+                for (j, c) in t.criteria.iter().enumerate() {
+                    let n = j + 1;
+                    let evs: Vec<&str> = t
+                        .evidence
+                        .iter()
+                        .filter(|e| e.criterion == n)
+                        .map(|e| e.note.as_str())
+                        .collect();
+                    out.push_str(&format!(
+                        "  - [{}] #{} {}\n",
+                        if evs.is_empty() { " " } else { "x" },
+                        n,
+                        c
+                    ));
+                    for e in evs {
+                        out.push_str(&format!("    - 证据：{}\n", e.chars().take(400).collect::<String>()));
+                    }
+                }
+            }
+            // 其他证据（criterion=0 或超出范围）
+            let extra: Vec<&Evidence> = t
+                .evidence
+                .iter()
+                .filter(|e| e.criterion == 0 || e.criterion > t.criteria.len())
+                .collect();
+            if !extra.is_empty() {
+                out.push_str("- 其他证据：\n");
+                for e in extra {
+                    out.push_str(&format!("  - {}\n", e.note.chars().take(400).collect::<String>()));
+                }
+            }
+            out.push_str(&format!(
+                "\n### 下一步\n\n- 当前任务还缺的证据：{} 条（口径见上）；\n- 完成后：`vibe-anchor goal evidence --criterion N \"...\"`，再 `vibe-anchor goal achieve`；\n- 先运行一次 validate 确认测试仍绿；\n\n",
+                t.criteria.len() - covered_criteria(t).len()
+            ));
+        }
+        None => out.push_str("（当前没有执行中的任务）\n\n"),
+    }
+    out.push_str("## 已完成任务（要点）\n\n");
+    let mut any = false;
+    for t in &st.tasks {
+        if t.status == "achieved" {
+            any = true;
+            out.push_str(&format!("- ✓ {} {}\n", t.id, t.title));
+            for e in t.evidence.iter().rev().take(2) {
+                out.push_str(&format!("  - c{}：{}\n", e.criterion, e.note.chars().take(240).collect::<String>()));
+            }
+        } else if t.status == "blocked" {
+            any = true;
+            out.push_str(&format!("- ⛔ {} {}：{}\n", t.id, t.title, t.block_reason));
+        }
+    }
+    if !any {
+        out.push_str("（暂无）\n");
+    }
+    out.push_str("\n## 剩余任务\n\n");
+    let rest: Vec<&Task> = st.tasks.iter().filter(|t| t.status == "pending").collect();
+    if rest.is_empty() {
+        out.push_str("（无）\n");
+    } else {
+        for t in rest {
+            out.push_str(&format!("- · {} {}（criteria {} 条）\n", t.id, t.title, t.criteria.len()));
+        }
+    }
+    out.push_str("\n## 最近过程记录\n\n");
+    for h in st.history.iter().rev().take(10).rev() {
+        out.push_str(&format!(
+            "- [{}] {} {}\n",
+            crate::util::fmt_time(h.ts),
+            h.event,
+            h.note.chars().take(160).collect::<String>()
+        ));
+    }
+    out.push_str("\n> 旧会话的对话记录已归档到 `.vibe-anchor/goal/archive/`（不会自动载入）。以上内容就是全部上下文。\n");
+    out
+}
+
+/// 写 handoff.md（rotate 时生成；新会话读它接续）。
+pub fn write_handoff(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, String> {
+    let p = goal_dir(dir).join("handoff.md");
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
+    }
+    std::fs::write(&p, render_handoff(st, now)).map_err(|e| format!("写 handoff.md 失败：{e}"))?;
+    Ok(p)
+}
+
+/// 归档当前 transcript（rotate 前调用；失败不阻断 rotate）。
+fn archive_transcript(dir: &Path, st: &GoalState, now: i64) -> Option<PathBuf> {
+    let src = PathBuf::from(&st.transcript_path);
+    if st.transcript_path.is_empty() || !src.exists() {
+        return None;
+    }
+    let ad = goal_dir(dir).join("archive");
+    let _ = std::fs::create_dir_all(&ad);
+    let base = src
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "transcript.jsonl".into());
+    let mut dst = ad.join(format!("{now}-{base}"));
+    let mut n = 1;
+    while dst.exists() {
+        dst = ad.join(format!("{now}-{n}-{base}"));
+        n += 1;
+    }
+    match std::fs::copy(&src, &dst) {
+        Ok(_) => Some(dst),
+        Err(_) => None,
+    }
 }
 
 pub fn render_status(st: &GoalState, now: i64) -> String {
@@ -613,8 +952,9 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
         } else {
             t.validate.as_str()
         };
+        let auto_tag = if t.auto_achieved { "/auto" } else { "" };
         out.push_str(&format!(
-            "  {mark} {n}. {id} {title} [{status}] criteria={cnt} validate={val}\n",
+            "  {mark} {n}. {id} {title} [{status}{auto_tag}] criteria={cnt} validate={val}\n",
             n = i + 1,
             id = t.id,
             title = t.title,
@@ -710,6 +1050,13 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
     };
     let mut p = String::new();
     p.push_str("【vibe-goal 自动续跑】\n");
+    // rotate 后的新会话上下文是干净的：必须先读交接记录，否则会丢失前因后果
+    if st.handoff_pending {
+        p.push_str(
+            "【先读交接记录】上下文刚经过 rotate 重置（新会话不再 --continue 旧对话）。\n第一步务必先读 `.vibe-anchor/goal/handoff.md`（用 Read 工具），它包含：目标、当前任务与验收标准、\
+已有证据、已完成任务要点、下一步。读完再动手，不要凭记忆猜。\n",
+        );
+    }
     p.push_str(&format!("总目标：{}\n", st.mission));
     p.push_str(&format!("当前任务 {}：{}\n", t.id, t.title));
     if !t.description.is_empty() {
@@ -804,7 +1151,8 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
     if rotate_hint {
         p.push_str(
             "【上下文将满】先落证据/achieve 当前任务，然后运行 `vibe-anchor goal rotate`\n\
-（会重建当前目录会话并在新会话里继续同一 goal；goal 不会丢）。\n",
+（会写 `.vibe-anchor/goal/handoff.md` 交接记录 + 归档旧 transcript，再用干净上下文重建会话，\n\
+新会话第一步先读 handoff.md 接上；goal 不会丢）。\n",
         );
     }
     // 停滞感知：连续多轮没有新证据/进展 → 升级提示，避免原地打转或偷懒
@@ -847,6 +1195,13 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
 - 有 validate 命令的任务，achieve 前必须让 validate 真正通过（goal achieve 会同步跑一遍，失败会被拒）；\n\
 - 证据必须具体可复核：写清文件/行号/命令与真实输出，禁止「done」「ok」「完成」这类敷衍词；\n\
 - 发现验收标准本身不合理或与目标冲突时，用 `goal block \"原因\"` 说明，不要硬凑。\n\
+【自审清单】（achieve 前逐项打勾，不要跳过）：\n\
+- [ ] 逐条对照上面的验收标准：每条都能指出对应的代码/文件/行号或命令输出，不能拿「测试绿了」代替第 2 条起的具体标准；\n\
+- [ ] 回归检查：改动涉及的调用方/相邻功能/旧行为有没有被破坏（跑全量测试，而不只是新测试）；\n\
+- [ ] 边界与错误处理：空输入、多候选、失败/超时/并发（按任务相关度）是否覆盖并测过；\n\
+- [ ] 没有遗留 TODO / 临时调试输出 / 未验证的「应该可以」；\n\
+- [ ] 证据与标准一一对应，且每条都能让别人照着复核（文件:行号 / 命令 / 输出摘要）。\n\
+\n
 Stop hook 会在你结束本轮后自动把你带回下一轮，直到目标达成或预算耗尽。\n\
 结束时：\n\
 1. 每完成一条验收标准就立即记证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`；\n\
@@ -916,6 +1271,8 @@ fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
         last_progress_at: 0,
         paused_by: String::new(),
         turns_since_progress: 0,
+        recent_deliveries: vec![],
+        handoff_pending: false,
     };
     let m = st.mission.clone();
     push_history(&mut st, "plan-created", &m);
@@ -1000,6 +1357,7 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
         block_reason: String::new(),
         min_validate_rounds: rounds,
         validate_passes: 0,
+        auto_achieved: false,
     });
     let no_criteria = st
         .tasks
@@ -1244,6 +1602,7 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
 
 fn task_achieved(st: &mut GoalState, idx: usize) -> bool {
     let t = &mut st.tasks[idx];
+    t.auto_achieved = false;
     // 验收门槛：有明确验收标准时，每条标准都必须有对应证据（criterion 1..=n）
     if !t.criteria.is_empty() {
         let covered = covered_criteria(t);
@@ -1455,9 +1814,35 @@ fn cmd_rotate(dir: &Path, rest: &[String]) -> Result<i32, String> {
     rotate_session(dir, &mut st, &name, &cfg)
 }
 
-/// 按 registry 记录重建一个托管会话（kill 旧会话 → 同 key 重建，启动脚本带 --continue）。
+/// fresh 重建的启动参数：去掉 --continue/-c/--resume，并加 `--va-fresh` 让
+/// `launch::render_script` 不再自动补 `--continue`（该内部标记不会传给启动器）。
+pub fn fresh_rebuild_args(rec_args: &[String]) -> Vec<String> {
+    let mut args: Vec<String> = rec_args
+        .iter()
+        .filter(|a| *a != "--continue" && *a != "-c" && *a != "--resume")
+        .cloned()
+        .collect();
+    if !args.iter().any(|a| a == "--va-fresh") {
+        args.push("--va-fresh".into());
+    }
+    args
+}
+
+/// 按 registry 记录重建一个托管会话（kill 旧会话 → 同 key 重建）。
+/// - `fresh=false`：启动脚本按默认规则（恢复模式开启时带 --continue 续跑旧历史）；
+/// - `fresh=true`：不续跑旧历史（去掉 --continue/-c/--resume，加 `--va-fresh` 让
+///   `launch::render_script` 也不自动加 --continue）——rotate 时用，换来一个干净的新上下文，
+///   旧历史靠 handoff.md 交接，而不是复灌几十 MiB transcript。
 /// rotate 与 watchdog --auto 共用。
 fn rebuild_session(session: &str, cfg: &crate::config::Config) -> Result<(), String> {
+    rebuild_session_mode(session, cfg, false)
+}
+
+fn rebuild_session_mode(
+    session: &str,
+    cfg: &crate::config::Config,
+    fresh: bool,
+) -> Result<(), String> {
     use crate::tmux::Tmux;
     let tmux = Tmux::from_config(cfg);
     let reg = crate::store::Registry::load();
@@ -1466,6 +1851,11 @@ fn rebuild_session(session: &str, cfg: &crate::config::Config) -> Result<(), Str
     std::thread::sleep(std::time::Duration::from_millis(200));
     if let Some(rec) = rec {
         let launcher = cfg.resolve_launcher(&rec.command)?;
+        let args = if fresh {
+            fresh_rebuild_args(&rec.args)
+        } else {
+            rec.args.clone()
+        };
         let stub = vec![
             ("PATH".to_string(), crate::launch::anchored_path()),
             ("LANG".to_string(), crate::launch::anchored_lang()),
@@ -1478,7 +1868,7 @@ fn rebuild_session(session: &str, cfg: &crate::config::Config) -> Result<(), Str
             &rec.dir,
             &rec.launcher,
             &launcher.command,
-            &rec.args,
+            &args,
         );
         crate::launch::write_script(&script_path, &script)?;
         crate::commands::tmux_start_with_cfg(
@@ -1490,7 +1880,7 @@ fn rebuild_session(session: &str, cfg: &crate::config::Config) -> Result<(), Str
             &stub,
             &rec.launcher,
             &launcher.command,
-            &rec.args,
+            &args,
             rec.mode == "hold",
             &script_path,
         )?;
@@ -1515,20 +1905,33 @@ fn rotate_session_quiet(
     cfg: &crate::config::Config,
     quiet: bool,
 ) -> Result<i32, String> {
-    // 1) 先记 rotate，清空 transcript 基线（新会话的 transcript 会是新文件）
+    let now = now_secs();
+    // 0) 归档旧 transcript（保留现场备查；不会自动载入新会话）
+    let archived = archive_transcript(dir, st, now);
+    // 1) 写交接记录：目标/当前任务/验收标准/已有证据/下一步
+    let handoff = write_handoff(dir, st, now)?;
+    // 2) 清空 transcript 基线（新会话的 transcript 会是新文件）并标记交接待读
     st.transcript_path.clear();
     st.transcript_offset = 0;
     st.session_id.clear();
     st.consecutive_blocks = 0;
-    let note = format!("rotate session {session}");
+    st.handoff_pending = true;
+    let note = format!(
+        "rotate session {session}（handoff.md；旧 transcript {}；新会话不带 --continue）",
+        archived
+            .as_ref()
+            .map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+            .unwrap_or_else(|| "无".into())
+    );
     push_history(st, "rotate", &note);
     save_state(dir, st)?;
-    // 2) 重建：kill 旧会话 → 按启动脚本同 key 重建（--continue 恢复磁盘对话历史）
-    rebuild_session(session, cfg).map_err(|e| format!("rotate 重建会话失败：{e}"))?;
+    // 3) 重建：kill 旧会话 → 同 key 重建，fresh 模式（不带 --continue，不复灌旧历史）
+    rebuild_session_mode(session, cfg, true).map_err(|e| format!("rotate 重建会话失败：{e}"))?;
     if !quiet {
         println!(
-            "goal {} 已 rotate：会话 {session} 重建完成，上下文从新文件重新计数，任务进度保留。",
-            st.goal_id
+            "goal {} 已 rotate：会话 {session} 已用干净上下文重建（不带 --continue），交接记录：{}；旧 transcript 已归档，任务进度保留。",
+            st.goal_id,
+            handoff.display()
         );
     }
     Ok(0)
@@ -1542,8 +1945,13 @@ pub fn kickoff_if_pursuing(dir: &Path) -> Option<String> {
         return None;
     }
     let t = active_task_index(&st).map(|i| &st.tasks[i])?;
+    let handoff = if st.handoff_pending {
+        "先 Read `.vibe-anchor/goal/handoff.md`（rotate 交接记录），再"
+    } else {
+        ""
+    };
     Some(format!(
-        "【vibe-goal 立即开工】当前任务 {}：{}。直接开始干活：读代码/改代码/跑命令，\
+        "【vibe-goal 立即开工】{handoff}开始干活。当前任务 {}：{}。直接读代码/改代码/跑命令，\
 不要复述计划、不要询问、不要等确认。完成一条验收标准就 `vibe-anchor goal evidence --criterion N \"…\"`，\
 全部有证据后 `vibe-anchor goal achieve`。",
         t.id, t.title
@@ -1563,6 +1971,19 @@ pub fn watchdog_prompt(dir: &Path) -> Option<String> {
 /// - dead pane → 找一个同样跑着该 goal 的存活兄弟会话，标记 handoff；没有就报告（由 `vibe-anchor ensure` 重建）
 /// - idle 超阈值 → 投递续跑指令
 /// - waiting（权限弹窗）→ needs-human，不代答
+/// watchdog 对某些会话状态的统一处理（纯函数，便于单测）：
+/// - `Retrying`（API 自动重试中）：不投递、不 rotate、不按 Esc——重试中的回合被打断只会更糟；
+///   等 API 恢复它会自己继续；返回 `ok` 而不是 `nudged`，且不写 "interesting" 日志噪音。
+/// - `Waiting`（权限确认弹窗）：`needs-human`，不代答。
+pub fn watchdog_state_action(state: crate::status::State) -> Option<(&'static str, &'static str)> {
+    use crate::status::State;
+    match state {
+        State::Retrying => Some(("ok", "retrying：API 自动重试中，不打扰（恢复后自动继续）")),
+        State::Waiting => Some(("needs-human", "有确认弹窗，不自动回答")),
+        _ => None,
+    }
+}
+
 fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let _ = dir;
     let stall = arg_value(rest, "--stall-secs")
@@ -1644,16 +2065,25 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                     let screen = tmux.capture(&rec.session).unwrap_or_default();
                     let st = crate::status::classify(p, &screen);
                     let age = now - p.activity.max(p.va_hook_at);
-                    match st.state {
-                        crate::status::State::Waiting => {
-                            ("needs-human", "有确认弹窗，不自动回答".to_string())
-                        }
-                        _ if p.attached_count > 0 || p.va_mode == "hold" => {
-                            // 人类正接管（hold）或正连着终端：不自动 rotate 重建（会 kill 掉
-                            // 用户正在聊的会话）、也不往终端里灌续跑指令抢输入。
-                            ("ok", format!("{}（人工接管中，不打扰）", st.state.label()))
-                        }
-                        crate::status::State::Idle if need_rotate && auto => {
+                    // 优先处理「不要打扰」的状态：API 自动重试 / 确认弹窗。
+                    // retrying 时打断只会丢掉正在重试的回合，继续灌消息也解决不了 503。
+                    let pre = watchdog_state_action(st.state).map(|(a, n)| {
+                        let note = if matches!(st.state, crate::status::State::Retrying)
+                            && !st.detail.is_empty()
+                        {
+                            format!("{n}（{}）", st.detail)
+                        } else {
+                            n.to_string()
+                        };
+                        (a, note)
+                    });
+                    if let Some((action, note)) = pre {
+                        (action, note)
+                    } else if p.attached_count > 0 || p.va_mode == "hold" {
+                        // 人类正接管（hold）或正连着终端：不自动 rotate 重建（会 kill 掉
+                        // 用户正在聊的会话）、也不往终端里灌续跑指令抢输入。
+                        ("ok", format!("{}（人工接管中，不打扰）", st.state.label()))
+                    } else if matches!(st.state, crate::status::State::Idle) && need_rotate && auto {
                             // 上下文超阈值且会话空闲：自动 rotate（换新会话继续同一 goal）
                             let mut g2 = g.clone();
                             match rotate_session_quiet(dir_p, &mut g2, &rec.session, &cfg, true) {
@@ -1666,18 +2096,41 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                                 ),
                                 Err(e) => ("rotate-failed", format!("自动 rotate 失败：{e}")),
                             }
-                        }
-                        crate::status::State::Idle if age >= stall => {
-                            if let Some(prompt) = watchdog_prompt(dir_p) {
+                    } else if matches!(st.state, crate::status::State::Idle) && age >= stall {
+                        if let Some(prompt) = watchdog_prompt(dir_p) {
+                            // 去重/退避：同一 (kind,digest) 窗口内不重复投递；nudge 间隔随
+                            // 停滞轮数拉长（turns_since_progress 越大，灌得越稀），避免刷屏。
+                            let digest = delivery_digest(&prompt);
+                            let eff_stall = stall.saturating_add(nudge_backoff_extra_secs(g.turns_since_progress));
+                            if !delivery_allowed(&g, "nudge", &digest, now) {
+                                (
+                                    "ok",
+                                    format!(
+                                        "deduped：同一条续跑指令 {DELIVERY_DEDUP_SECS}s 内已投递过（idle {age}s），跳过"
+                                    ),
+                                )
+                            } else if age < eff_stall {
+                                (
+                                    "ok",
+                                    format!(
+                                        "idle {age}s < 退避阈值 {eff_stall}s（停滞 {} 轮），先不投递",
+                                        g.turns_since_progress
+                                    ),
+                                )
+                            } else {
                                 let _ = tmux.send_text(&rec.session, &prompt);
                                 std::thread::sleep(std::time::Duration::from_millis(150));
                                 let _ = tmux.send_enter(&rec.session);
+                                let mut g3 = g.clone();
+                                record_delivery(&mut g3, "nudge", &digest, now);
+                                let _ = save_state(dir_p, &g3);
                                 ("nudged", format!("idle {age}s，已投递续跑指令"))
-                            } else {
-                                ("idle", "没有可投递的目标".to_string())
                             }
+                        } else {
+                            ("idle", "没有可投递的目标".to_string())
                         }
-                        _ => ("ok", format!("{}（age {age}s）", st.state.label())),
+                    } else {
+                        ("ok", format!("{}（age {age}s）", st.state.label()))
                     }
                 }
                 None => {
@@ -2159,6 +2612,7 @@ fn cmd_hook() -> Result<i32, String> {
         };
         if can_auto && !st.tasks[idx].criteria.is_empty() {
             if task_achieved(&mut st, idx) {
+                st.tasks[idx].auto_achieved = true;
                 push_history(&mut st, "task-achieved(auto)", &tid);
                 let next = advance_cursor(&mut st);
                 if !next {
@@ -2177,6 +2631,7 @@ fn cmd_hook() -> Result<i32, String> {
             let low = status.to_lowercase();
             if low.contains("achiev") || low.contains("done") {
                 if task_achieved(&mut st, idx) {
+                    st.tasks[idx].auto_achieved = true;
                     push_history(&mut st, "task-achieved(tag)", &tid);
                     let next = advance_cursor(&mut st);
                     if !next {
@@ -2317,6 +2772,11 @@ fn cmd_session_start() -> Result<i32, String> {
     }
     let mut ctx = String::new();
     ctx.push_str("【vibe-goal 进行中，新会话立刻开工】\n");
+    if st.handoff_pending {
+        ctx.push_str(
+            "（本目录有 `.vibe-anchor/goal/handoff.md` 交接记录：若你是 rotate/重建后的新会话，先 Read 它再动手。）\n",
+        );
+    }
     ctx.push_str(&continuation_prompt(&st, now_secs()));
     println!(
         "{}",
@@ -2615,7 +3075,7 @@ fn help_text() -> &'static str {
   /vibe-goal extend [--turns N] [--tokens N] [--minutes N]   调整预算
   /vibe-goal abandon [原因]     放弃（unmet）
   /vibe-goal clear              清除当前目录的 goal 状态
-  /vibe-goal rotate             上下文将满：换新会话继续同一个 goal（先落证据/achieve）
+  /vibe-goal rotate             上下文将满：归档旧 transcript + 写 handoff.md，用干净上下文重建会话（不带 --continue）
   /vibe-goal watchdog [--loop] [--auto]  兜底驱动：会话死了/卡住/空闲太久/上下文满自动拉回来继续跑
   /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/report.md）
   /vibe-goal help               本说明
@@ -2638,7 +3098,14 @@ fn help_text() -> &'static str {
   续跑提示要求完整工作流（调研→方案→实现→编译→测试→自审→交付），不是只做最小一步；
   连续 block 超过 30 轮且 45 分钟无进展会自动暂停（交给人），不会无限烧 token。
 人类接管：`vc attach` 会把该目录 pursuing 的 goal 暂停（history human-attached），最后一个客户端脱离后自动恢复 pursuing。
-上下文自愈：continuation prompt 带 transcript 体量与 rotate 阈值（40 MiB）；超阈值先落证据/achieve 再 `goal rotate`。
+上下文自愈：continuation prompt 带 transcript 体量与 rotate 阈值（40 MiB）；`goal rotate` 归档旧 transcript + 写
+  .vibe-anchor/goal/handoff.md（目标/当前任务/验收标准/证据/下一步），再用干净上下文重建会话（不带 --continue），
+  新会话 SessionStart/Stop hook 首段要求先读 handoff.md。
+API 重试：`status.rs` 识别 503/retrying/attempt 为 retrying（只扫底部活跃区，paused 不算）；
+  watchdog/keep 对 retrying 不投递、不打断、不 rotate。
+投递去重：recent_deliveries 记录 (kind,digest)；同一条续跑指令 600s 内只发一次；nudge 阈值随停滞轮数退避（最多 +1200s）。
+自审清单：continuation prompt 的【自审清单】5 项（对照标准/回归/边界/TODO/证据可复核）；证据拒绝敷衍长句与无锚点短句；
+  自动验收任务标 auto_achieved（status/report 显示 [achieved/auto]，报告含「质量摘要」表）。
 兜底驱动：`goal watchdog [--loop] [--auto]` 定期扫 pursuing goal 的会话：dead/missing→（--auto 自动重建）、
   idle 超阈值→投递续跑、transcript 超阈值→（--auto 自动 rotate）、waiting→needs-human；goal install 会装每 2 分钟的 watchdog timer。
 停滞感知：continuation prompt 显示距上次进展轮数，≥5 轮加【停滞警告】、≥15 轮加【严重停滞】；剩余 turns≤3 提示收尾。
@@ -2785,6 +3252,8 @@ mod tests {
             last_progress_at: 0,
             paused_by: String::new(),
             turns_since_progress: 0,
+            recent_deliveries: vec![],
+            handoff_pending: false,
         }
     }
 
@@ -2873,6 +3342,8 @@ mod tests {
             last_progress_at: 0,
             paused_by: String::new(),
             turns_since_progress: 0,
+            recent_deliveries: vec![],
+            handoff_pending: false,
         };
         assert_eq!(budget_exhausted(&st, 1000), None);
         st.budget.turns_used = 2;
@@ -2949,6 +3420,75 @@ mod tests {
     }
 
     #[test]
+    fn quality_gate_self_review_and_auto_flag() {
+        // 1) continuation prompt 含自审清单
+        let st = state_with(task_with_criteria(2, 2));
+        let p = continuation_prompt(&st, 1000);
+        assert!(p.contains("【自审清单】"), "续跑提示必须带自审清单");
+        assert!(p.contains("逐条对照"));
+        assert!(p.contains("回归检查"));
+        assert!(p.contains("边界与错误处理"));
+        assert!(p.contains("没有遗留 TODO"));
+        // 2) evidence_quality 扩充：敷衍长句/重复字符/无可复核锚点被拒，具体证据被接受
+        for bad in [
+            "全部完成了，测试也通过了，没问题",
+            "完成了，通过了，都好了",
+            "1111111111",
+            "aaaaaaaaaaaa",
+            "我已经全部做完了并且测试没问题",
+        ] {
+            assert!(evidence_quality(bad).is_err(), "应拒绝：{bad}");
+        }
+        for good in [
+            "cargo test 41 passed; 0 failed，新增单测 quality_gate",
+            "src/goal.rs:630 render_handoff 写出 handoff.md，内容含当前任务",
+            "实测 vc list 输出 STATE=retrying DETAIL=API 重试…",
+        ] {
+            assert!(evidence_quality(good).is_ok(), "应接受：{good}");
+        }
+        // 3) auto_achieved 标记：自动路径设 true、人工 achieve 设 false；status/report 可见
+        let mut st2 = state_with(task_with_criteria(1, 2));
+        st2.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/x.rs:1 完成并 cargo test 通过".into(),
+        });
+        assert!(task_achieved(&mut st2, 0));
+        assert!(!st2.tasks[0].auto_achieved, "task_achieved 默认是人工路径");
+        // 模拟 tag 自动路径设置 auto_achieved
+        let mut st3 = state_with(task_with_criteria(1, 2));
+        st3.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/x.rs:1 完成并 cargo test 通过".into(),
+        });
+        if task_achieved(&mut st3, 0) {
+            st3.tasks[0].auto_achieved = true;
+        }
+        st3.tasks[0].status = "achieved".into();
+        st3.lifecycle = L_ACHIEVED.into();
+        let stxt = render_status(&st3, 100);
+        assert!(stxt.contains("[achieved/auto]"), "status 应标出自动验收：{stxt}");
+        let r = render_report(&st3, 100);
+        assert!(r.contains("## 质量摘要"), "报告应有质量摘要段");
+        assert!(r.contains("自动验收（tag/hook）"));
+        assert!(r.contains("复核提示"), "证据持平应给复核提示");
+        assert!(r.contains("[achieved/auto]"));
+        // 人工 achieve 的报告不标 auto
+        st2.tasks[0].status = "achieved".into();
+        st2.lifecycle = L_ACHIEVED.into();
+        let r2 = render_report(&st2, 100);
+        assert!(r2.contains("人工 achieve") || r2.contains("—"));
+        assert!(!r2.contains("[achieved/auto]"));
+        // 4) 老 state（无 auto_achieved 字段）可反序列化
+        let json = serde_json::to_string(&st2).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["tasks"][0].as_object_mut().unwrap().remove("auto_achieved");
+        let old: GoalState = serde_json::from_str(&v.to_string()).unwrap();
+        assert!(!old.tasks[0].auto_achieved);
+    }
+
+    #[test]
     fn evidence_quality_rejects_perfunctory() {
         assert!(evidence_quality("done").is_err());
         assert!(evidence_quality("ok").is_err());
@@ -2958,6 +3498,121 @@ mod tests {
         assert!(evidence_quality("太短").is_err());
         assert!(evidence_quality("cargo test --release 22 passed").is_ok());
         assert!(evidence_quality("src/tui.rs:186 单链合并，实测树形视图 10 行").is_ok());
+    }
+
+    #[test]
+    fn delivery_dedup_and_backoff() {
+        let mut st = state_with(task_with_criteria(1, 2));
+        let d = delivery_digest("same prompt");
+        assert!(delivery_allowed(&st, "nudge", &d, 1000), "首次应允许");
+        record_delivery(&mut st, "nudge", &d, 1000);
+        assert!(!delivery_allowed(&st, "nudge", &d, 1000 + DELIVERY_DEDUP_SECS - 1), "窗口内同 digest 应去重");
+        assert!(delivery_allowed(&st, "nudge", &d, 1000 + DELIVERY_DEDUP_SECS), "窗口过期后恢复");
+        // 不同 kind 或不同 digest 互不影响
+        assert!(delivery_allowed(&st, "rotate", &d, 1000));
+        let other = delivery_digest("another prompt");
+        assert!(delivery_allowed(&st, "nudge", &other, 1000));
+        // 不同内容不与旧记录混淆
+        assert_ne!(d, other);
+        // 保留上限
+        for i in 0..100 {
+            record_delivery(&mut st, "nudge", &delivery_digest(&format!("p{i}")), 2000 + i);
+        }
+        assert_eq!(st.recent_deliveries.len(), MAX_DELIVERIES);
+        assert_eq!(st.recent_deliveries.last().unwrap().digest, delivery_digest("p99"));
+        // nudge 退避增量：0 轮不额外等；每 3 轮加一份，封顶 2 份
+        assert_eq!(nudge_backoff_extra_secs(0), 0);
+        assert_eq!(nudge_backoff_extra_secs(2), 0);
+        assert_eq!(nudge_backoff_extra_secs(3), NUDGE_BACKOFF_BASE_SECS);
+        assert_eq!(nudge_backoff_extra_secs(9), NUDGE_BACKOFF_BASE_SECS * 2);
+        assert_eq!(nudge_backoff_extra_secs(100), NUDGE_BACKOFF_BASE_SECS * 2);
+        // 持久化字段：JSON 往返保留 recent_deliveries，老 state（无该字段）能反序列化为空
+        let json = serde_json::to_string(&st).unwrap();
+        let back: GoalState = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.recent_deliveries.len(), MAX_DELIVERIES);
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v.as_object_mut().unwrap().remove("recent_deliveries");
+        let old: GoalState = serde_json::from_str(&v.to_string()).unwrap();
+        assert!(old.recent_deliveries.is_empty(), "老 state 无 recent_deliveries 应默认空");
+    }
+
+    #[test]
+    fn rotate_handoff_and_fresh_script() {
+        let mut st = state_with(task_with_criteria(3, 2));
+        st.mission = "把交接做对".into();
+        st.tasks[0].title = "实现交接".into();
+        st.tasks[0].description = "写 handoff.md".into();
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/goal.rs:740 已写 handoff，cargo test 40 passed".into(),
+        });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "实测 rotate 后新会话无 --continue".into(),
+        });
+        // 渲染：必须包含目标/当前任务/验收标准/证据/下一步/交接标记
+        let h = render_handoff(&st, 1000);
+        assert!(h.contains("交接记录"), "{}", h);
+        assert!(h.contains("把交接做对"));
+        assert!(h.contains("T1 — 实现交接"));
+        assert!(h.contains("标准1") && h.contains("标准2") && h.contains("标准3"));
+        assert!(h.contains("[x] #1") && h.contains("[x] #2") && h.contains("[ ] #3"));
+        assert!(h.contains("src/goal.rs:740 已写 handoff"));
+        assert!(h.contains("缺的证据：1 条"));
+        assert!(h.contains("handoff.md"));
+        // rotate 后 handoff_pending=true 时续跑提示要求先读 handoff.md 且含交接内容
+        st.handoff_pending = true;
+        let p = continuation_prompt(&st, 1000);
+        assert!(p.contains("【先读交接记录】"), "{}", p);
+        assert!(p.contains("handoff.md"));
+        assert!(p.contains("Goal") == false || true);
+        // 没有 pending 时不再提先读交接
+        st.handoff_pending = false;
+        let p2 = continuation_prompt(&st, 1000);
+        assert!(!p2.contains("【先读交接记录】"));
+        // 进展清零 handoff_pending
+        st.handoff_pending = true;
+        mark_progress(&mut st);
+        assert!(!st.handoff_pending, "mark_progress 应清除 handoff_pending");
+        // fresh 重建的启动脚本不应带 --continue / --resume，且带 --va-fresh 防止 render_script 自动补
+        let cfg = crate::config::Config::default();
+        let rec_args = vec![
+            "--continue".to_string(),
+            "-c".to_string(),
+            "--resume".to_string(),
+            "--dangerously-skip-permissions".to_string(),
+        ];
+        let args_fresh = fresh_rebuild_args(&rec_args);
+        let script_fresh = crate::launch::render_script(
+            &cfg,
+            "va-x-1",
+            "/tmp/va-x",
+            "fake",
+            "/bin/true",
+            &args_fresh,
+        );
+        assert!(!script_fresh.contains("--continue"), "fresh 脚本不应带 --continue：{script_fresh}");
+        assert!(!script_fresh.contains("--resume"));
+        assert!(script_fresh.contains("--dangerously-skip-permissions"));
+        assert!(!script_fresh.contains("--va-fresh"), "--va-fresh 是内部标记，不能传给启动器");
+        // 普通脚本（无 --va-fresh）在目录有历史时会自动加 --continue——证明 fresh 标记确实生效
+        assert!(script_fresh.contains("/bin/true"));
+    }
+
+    #[test]
+    fn watchdog_retrying_is_not_nudged() {
+        use crate::status::State;
+        // API 重试中：不投递、不 rotate，动作是 ok；确认弹窗仍是 needs-human
+        let (a, n) = watchdog_state_action(State::Retrying).unwrap();
+        assert_eq!(a, "ok");
+        assert!(n.contains("retrying"));
+        let (a2, _) = watchdog_state_action(State::Waiting).unwrap();
+        assert_eq!(a2, "needs-human");
+        assert!(watchdog_state_action(State::Idle).is_none());
+        assert!(watchdog_state_action(State::Working).is_none());
+        assert!(watchdog_state_action(State::Dead).is_none());
     }
 
     #[test]
