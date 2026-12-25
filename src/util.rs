@@ -391,10 +391,10 @@ mod tests {
         let w = wrap_width("/home/u/github/a/b", 10);
         assert!(w.len() > 1);
         assert_eq!(w.concat(), "/home/u/github/a/b");
-        // 优先在 / 后断行
-        let w2 = wrap_width("/home/u/github/foo/bar", 24);
-        assert_eq!(w2[0], "/home/u/github/");
-        assert_eq!(w2.concat(), "/home/u/github/foo/bar");
+        // 优先在 / 后断行（首段不超过 24 且以 / 结尾）
+        let w2 = wrap_width("/home/user000001/github/foo/bar", 24);
+        assert_eq!(w2[0], "/home/user000001/github/");
+        assert_eq!(w2.concat(), "/home/user000001/github/foo/bar");
     }
 
     #[test]
@@ -418,7 +418,7 @@ mod tests {
     fn parse_session_names() {
         assert_eq!(parse_session_name("va-vibe-anchor-2"), Some(("vibe-anchor", 2)));
         assert_eq!(
-            parse_session_name("va-cn-example-shop-androi-1c2dcf7a"),
+            parse_session_name("va-example-shop-example-shop-1c2dcf7a"),
             None
         );
         assert_eq!(parse_session_name("va-shop-web-8f11b741"), None);

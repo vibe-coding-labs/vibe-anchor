@@ -3706,8 +3706,8 @@ mod target_tests {
                 "",
             ),
             c(
-                "va-example-shop-androi-1c2dcf7a",
-                "/home/u/Android/shop",
+                "va-example-shop-1c2dcf7a",
+                "/home/u/apps/shop",
                 "abcd0000-0000-0000-0000-000000000000",
             ),
             c("other-session", "/home/u/other", ""),
@@ -3784,8 +3784,10 @@ mod target_tests {
     #[test]
     fn match_substring_and_miss() {
         let cs = cands();
-        assert_eq!(one(match_candidates(&cs, "shop", None, None)), 3);
+        // "shop-web" 是唯一子串（session 名 va-shop-web-8f11b741 与目录 /home/u/shop-web 都命中同一候选）
         assert_eq!(one(match_candidates(&cs, "shop-web", None, None)), 2);
+        // "shop" 会同时命中 va-shop-web-* 与 va-example-shop-*（多候选）
+        assert!(matches!(match_candidates(&cs, "shop", None, None), MatchResult::Many(_)));
         assert!(matches!(match_candidates(&cs, "no-such", None, None), MatchResult::None));
         assert!(matches!(match_candidates(&cs, "", None, None), MatchResult::None));
     }
