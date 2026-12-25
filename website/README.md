@@ -14,7 +14,9 @@ npm run preview    # http://127.0.0.1:41734/vibe-anchor/ 预览构建产物
 
 ## 部署
 
-GitHub Actions workflow：`.github/workflows/deploy-website.yml`（push main 且改动 `website/**` 时 `npm ci && npm run build` 并部署到 GitHub Pages）。仓库 Pages 基路径 `/vibe-anchor/` 已在 `vite.config.ts` 的 `base` 配置。
+当前线上地址：<https://vibe-coding-labs.github.io/vibe-anchor/>
+
+GitHub Actions workflow：`.github/workflows/deploy-website.yml`（push main 且改动 `website/**` 时 `npm ci && npm run build` 并部署到 GitHub Pages，也可 `gh workflow run deploy-website.yml` 手动触发）。仓库 Pages 基路径 `/vibe-anchor/` 已在 `vite.config.ts` 的 `base` 配置；Pages 以 `build_type=workflow` 启用。
 
 ## 页面结构
 

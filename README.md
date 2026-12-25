@@ -16,7 +16,7 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 
 ## 官网 & 产品价值
 
-- **官网**：`website/`（TypeScript + React + Ant Design + Vite），含演示动画与产品价值介绍；本地 `cd website && npm install && npm run dev`，或 `npm run build` 后部署 GitHub Pages（`.github/workflows/deploy-website.yml`）。
+- **官网**：<https://vibe-coding-labs.github.io/vibe-anchor/>（源码 `website/`，TypeScript + React + Ant Design + Vite，含演示动画与产品价值介绍）；本地 `cd website && npm install && npm run dev`，或 `npm run build` 后由 `.github/workflows/deploy-website.yml` 部署 GitHub Pages。
 - **为什么需要 vibe-anchor**：AI 编程 CLI 很猛，但「挂在终端里」很难受——SSH 断线回合就没了、终端不敢关、十几个目录会话管不过来、模型 503 重试时被灌消息、长任务上下文撑爆、AI 说「完成了」却没有可复核证据。vibe-anchor 用独立 tmux server 锚定会话 + 状态机 + watchdog + 内置 goal 闭环把这些一一兜住。
 - **还能展现的价值**：多会话并行与一表总览；无人值守闭环（goal + watchdog + systemd timer 三层兜底）；方法论驱动的质量控制（TDD/根因调试/重构/审查模板 + 分级门控）；可追溯交付物（report.md / audit.json / retro.md / handoff.md）；多 AI 工具统一入口（Claude Code / Codex / OpenCode / Gemini / 自定义脚本与 cc-* 包装器）。
 
