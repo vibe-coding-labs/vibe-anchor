@@ -1,8 +1,11 @@
 import { useEffect } from 'react';
 import { Anchor, Layout } from 'antd';
 import Hero from './sections/Hero';
+import StatsBanner from './sections/StatsBanner';
+import ScrollProgress from './components/ScrollProgress';
 import Problem from './sections/Problem';
 import Capabilities from './sections/Capabilities';
+import Architecture from './sections/Architecture';
 import GoalSection from './sections/GoalSection';
 import MethodologySection from './sections/MethodologySection';
 import UseCases from './sections/UseCases';
@@ -37,6 +40,7 @@ export default function App() {
 
   return (
     <Layout className="site-layout">
+      <ScrollProgress />
       <Header className="site-header">
         <div className="site-header-inner">
           <a className="brand" href="#top">
@@ -46,6 +50,7 @@ export default function App() {
           <nav className="site-nav">
             <a href="#problem">解决什么</a>
             <a href="#capabilities">核心能力</a>
+            <a href="#architecture">架构</a>
             <a href="#usecases">场景</a>
             <a href="#goal">Goal 闭环</a>
             <a href="#methodology">方法论</a>
@@ -59,8 +64,10 @@ export default function App() {
       <Content>
         <div id="top" />
         <Hero />
+        <StatsBanner />
         <Problem />
         <Capabilities />
+        <Architecture />
         <UseCases />
         <GoalSection />
         <MethodologySection />
@@ -79,6 +86,7 @@ export default function App() {
         items={[
           { key: 'problem', href: '#problem', title: '解决什么' },
           { key: 'capabilities', href: '#capabilities', title: '核心能力' },
+          { key: 'architecture', href: '#architecture', title: '架构' },
           { key: 'usecases', href: '#usecases', title: '使用场景' },
           { key: 'goal', href: '#goal', title: 'Goal 闭环' },
           { key: 'methodology', href: '#methodology', title: '方法论' },

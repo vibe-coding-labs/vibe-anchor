@@ -1,4 +1,5 @@
 import { Button, message } from 'antd';
+import { LazyHero3D } from '../components/LazyScene';
 import TerminalDemo from '../components/TerminalDemo';
 
 const INSTALL = './install.sh   # 或: cargo build --release && cp target/release/vibe-anchor ~/.local/bin/';
@@ -51,7 +52,10 @@ export default function Hero() {
           </div>
         </div>
         <div className="hero-visual">
-          <TerminalDemo />
+          <LazyHero3D />
+          <div className="hero-term">
+            <TerminalDemo />
+          </div>
         </div>
       </div>
     </section>

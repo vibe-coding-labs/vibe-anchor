@@ -22,11 +22,13 @@ GitHub Actions workflow：`.github/workflows/deploy-website.yml`（push main 且
 
 | 区块 | 组件 | 内容 |
 |---|---|---|
-| 首屏 | `sections/Hero.tsx` + `components/TerminalDemo.tsx` | 一句话价值 + 安装命令复制 + **终端动画**（列表/接管/断线重连循环） |
+| 首屏 | `sections/Hero.tsx` + `components/Hero3D.tsx` + `components/TerminalDemo.tsx` | 一句话价值 + 安装命令复制 + **3D 终端锚定世界**（Three.js：锚点装置 + 6 块悬浮终端屏 + 数据流粒子 + 鼠标视差）+ 终端动画 |
+| 数字横幅 | `sections/StatsBanner.tsx` | 4 状态 / 6 方法论 / 3 个 3D 场景 / 13 内置 AI CLI / 0 外部请求 |
 | 解决什么 | `sections/Problem.tsx` | 6 个痛点卡（断线/不敢关/多会话/卡死空转/上下文爆/假验收） |
 | 使用场景 | `sections/UseCases.tsx` | 4 个场景（过夜长任务/多项目并行/SSH 偶断/多工具混用） |
-| 核心能力 | `sections/Capabilities.tsx` + `components/SshDemo.tsx` | **SSH 断线→tmux 续跑→重连接管**时序动画 + 6 张能力卡 |
-| Goal 闭环 | `sections/GoalSection.tsx` + `components/GoalDemo.tsx` | **任务阶段/validate/证据/achieve 闭环动画** + 6 个支柱 |
+| 核心能力 | `sections/Capabilities.tsx` + `components/Pipeline3D.tsx` + `components/SshDemo.tsx` | **3D SSH 断线→tmux 续跑→重连接管**（连线断红闪烁 / 数据包消失 / 会话继续自转）+ 时序动画 + 6 张能力卡 |
+| 架构 | `sections/Architecture.tsx` | 纯 SVG 四层架构图（客户端 / tmux / 状态 / 引擎） |
+| Goal 闭环 | `sections/GoalSection.tsx` + `components/Goal3D.tsx` + `components/GoalDemo.tsx` | **3D 门控轨道**（阶段门控→validate→证据→achieve 依次点亮，红门屏障）+ 任务列表动画 + 6 个支柱 |
 | 方法论与分级 | `sections/MethodologySection.tsx` | 6 套方法论模板 Tabs + strict/standard/light 三档门控规则 |
 | 支持的工具 | `sections/ToolsSection.tsx` | Claude Code / Codex / OpenCode / Gemini / 其他 CLI / 自定义脚本 |
 | 价值对比 | `sections/ValueCompare.tsx` | 9 行「裸跑 vs vibe-anchor」对比表 + 4 张「还能展现的价值」卡 |
@@ -35,15 +37,20 @@ GitHub Actions workflow：`.github/workflows/deploy-website.yml`（push main 且
 | 命令速查 | `sections/CommandCheatsheet.tsx` | 16 条常用命令分组（开工/协同/Goal/排障） |
 | 常见问题 | `sections/Faq.tsx` | 6 个 FAQ 折叠面板（tmux 区别/抢占/上下文/retrying/工具/安全） |
 
-## 动画与约束
+## 动画与 3D
 
-- 3 个演示动画都是**纯 React + CSS 动画**，无外部视频/GIF/字体/CDN（零外部请求，加载只有 5 个同源请求）。
-- `prefers-reduced-motion: reduce`：CSS 关闭动画/过渡，组件 `matchMedia` 切静态帧。
-- 响应式：桌面 1280 / 移动 390 均无横向溢出；窄屏自动隐藏顶部导航与侧边 Anchor。
+- **3 个 3D 场景（Three.js 0.170）**：`src/three/hero3d.ts` / `pipeline3d.ts` / `goal3d.ts`，共用 `src/three/sceneBase.ts` 底座；
+  纹理全部用 CanvasTexture 现场绘制，不加载任何外部模型/贴图；`three` 拆为独立 chunk 并经 `LazyScene` 按需加载。
+- **2D 动画**：`TerminalDemo`（列表/接管循环）、`SshDemo`（6 步时序）、`GoalDemo`（任务列表闭环）。
+- **质感**：滚动进度条、标题渐变动画、卡片 hover 3D tilt + 光晕、滚动入场 stagger。
+- **降级与性能**：WebGL 失败显示 `.scene3d-fallback` 文案；不会卸载页面其他内容；IntersectionObserver 不可见时暂停 rAF；`prefers-reduced-motion` 只渲染静态一帧。
+- **约束**：零外部请求；响应式 1280/390 无横向溢出；窄屏隐藏顶部导航与侧边 Anchor。
 
 ## 验证
 
 ```bash
 npm run build
-# 可选：启 preview 后用 Playwright 冒烟（无 console error / 无外部请求 / 各 section 存在）
+# preview 起在 127.0.0.1:41734 后，Playwright 冒烟（WebGL/swiftshader）：
+# 无 console error、无溢出、零外部请求、12+ section、3 个 3D canvas 均已 ready、3 个 2D 动画根
+python3 scripts/smoke.py
 ```

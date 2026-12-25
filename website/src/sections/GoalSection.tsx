@@ -1,4 +1,5 @@
 import GoalDemo from '../components/GoalDemo';
+import { LazyGoal3D } from '../components/LazyScene';
 import { Tag } from 'antd';
 
 const PILLARS = [
@@ -21,14 +22,16 @@ export default function GoalSection() {
             /vibe-goal 把目标拆成任务，Stop hook 每轮自动把你带回循环；但「做完了」不算完——阶段、validate、证据、审查都过才放行。
           </p>
         </div>
-        <div className="demo-grid" style={{ gridTemplateColumns: '1fr' }}>
-          <div className="demo-card is-wide reveal">
+        <div className="grid-2" style={{ marginBottom: 22 }}>
+          <div className="demo-card reveal">
+            <LazyGoal3D className="scene3d-tall" />
+            <h3>3D · 门控轨道</h3>
+            <p>阶段门控 → validate 连续轮次 → 证据 → achieve 依次点亮；未通过的门是红色屏障，全部通过时粒子上升。</p>
+          </div>
+          <div className="demo-card reveal">
             <GoalDemo />
-            <h3>看一次完整的 T1 闭环</h3>
-            <p>
-              阶段从 research 推进到 verify；validate 要连续通过（跑一次不算）；证据逐条对应验收标准；
-              <code>goal achieve</code> 同步再跑 validate，失败直接拒绝。
-            </p>
+            <h3>任务列表版</h3>
+            <p>真实任务清单视角：阶段进度、validate 轮数、证据条数与运行日志。</p>
           </div>
         </div>
         <div className="grid-3" style={{ marginTop: 22 }}>

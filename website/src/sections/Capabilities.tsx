@@ -1,5 +1,6 @@
 import { Card, Tag } from 'antd';
 import SshDemo from '../components/SshDemo';
+import { LazyPipeline3D } from '../components/LazyScene';
 
 const CAPS = [
   {
@@ -49,12 +50,21 @@ export default function Capabilities() {
           <h2 className="section-title">把「终端里跑 AI」变成一件稳的事</h2>
           <p className="section-lead">底层是 tmux + 一个单文件 Rust CLI；上层是状态机、Watchdog、Goal 闭环。</p>
         </div>
-        <div className="demo-card is-wide reveal" style={{ marginBottom: 22 }}>
-          <SshDemo />
+        <div className="grid-2" style={{ marginBottom: 22 }}>
+          <div className="demo-card reveal">
+            <LazyPipeline3D className="scene3d-tall" />
+            <h3>3D · SSH 断线 → 会话仍在跑 → 重连接管</h3>
+            <p>连线上数据包流动；断线时连线变红闪烁、数据包消失，但锚点里的会话立方体继续自转；重连后恢复。</p>
+          </div>
+          <div className="demo-card reveal">
+            <SshDemo />
+            <h3>时序版</h3>
+            <p>同一过程的 6 步时间轴版本。</p>
+          </div>
         </div>
         <div className="grid-3">
           {CAPS.map((c, i) => (
-            <Card key={c.title} className="reveal" style={{ '--delay': `${i * 0.04}s` } as React.CSSProperties} bordered>
+            <Card key={c.title} className="reveal" style={{ '--delay': `${i * 0.04}s` } as React.CSSProperties} variant="outlined">
               <span className="card-icon">
                 <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
                   {c.icon}
