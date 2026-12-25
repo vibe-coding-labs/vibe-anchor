@@ -11,7 +11,7 @@ pass=0
 TMP="$(mktemp -d /tmp/va-comp-e2e.XXXXXX)"
 trap 'rm -rf "$TMP"; kill "${uuid_pid:-0}" 2>/dev/null; rm -rf /tmp/va-comp-uuid' EXIT
 mkdir -p "$TMP/home/.local/bin" "$TMP/bin"
-for n in claude cc-agent cc-agent-001 cc-agent-002 cc-code cc-code-003; do
+for n in claude codex opencode gemini cc-agent cc-agent-001 cc-agent-002 cc-code cc-code-003; do
   printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/$n"; chmod +x "$TMP/bin/$n"
 done
 export HOME="$TMP/home"
@@ -63,8 +63,11 @@ check "UUID 前缀 11111111" "11111111-2222-3333-4444-555555555555" vc 11111111
 # 3) 子命令后 / 选项后
 check "vc a 后补脚本" "cc-agent,cc-agent-001" vc a cc-opend
 check "vc --dry-run 后补脚本" "cc-agent-001" vc --dry-run cc-agent-001
-# 4) 裸位置同时含子命令与会话/脚本
+# 4) 裸位置同时含子命令与会话/脚本/内置 AI CLI
 check "vc 空 TAB 含子命令与会话/脚本" "list,attach,vibe-anchor-2,cc-agent-001" vc ""
+check "内置 AI CLI codex/opencode 可补全" "codex,opencode" vc ""
+check "内置 AI CLI 前缀 code<TAB>" "codex" vc code
+check "内置 AI CLI 前缀 open<TAB>" "opencode" vc open
 # 5) 路径脚本只补可执行
 check "路径脚本 ./ 只补可执行" "./install.sh" vc ./
 # 6) UUID 前缀只补 UUID、不混脚本

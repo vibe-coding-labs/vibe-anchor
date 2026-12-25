@@ -19,16 +19,19 @@ _va_subcommands() {
     goal doctor config help
 }
 
-# 启动器列表：PATH 与 ~/.local/bin 里的 claude 与 cc-*（跳过 .bak）
+# 启动器列表：PATH 与 ~/.local/bin 里的内置 AI CLI（claude/codex/opencode/gemini/…）与 cc-*（跳过 .bak）
 _va_launchers() {
-  local cur="$1" d f n
+  local cur="$1" d f n b
   local dirs=("$HOME/.local/bin" "$HOME/bin")
-  local IFS=':'
+  local _old_ifs="$IFS"
+  IFS=':'
   for d in $PATH; do dirs+=("$d"); done
+  IFS="$_old_ifs"
   local -A seen=()
+  local -a builtin_ai=(claude codex opencode gemini qwen aider cursor-agent amp droid goose crush kimi cline)
   for d in "${dirs[@]}"; do
     [[ -n "$d" && -d "$d" ]] || continue
-    for f in "$d"/claude "$d"/cc-*; do
+    for f in "$d"/cc-*; do
       [[ -f "$f" && -x "$f" ]] || continue
       n="${f##*/}"
       case "$n" in
@@ -38,10 +41,18 @@ _va_launchers() {
       seen[$n]=1
       printf '%s\n' "$n"
     done
+    for b in "${builtin_ai[@]}"; do
+      f="$d/$b"
+      [[ -f "$f" && -x "$f" ]] || continue
+      [[ -z "${seen[$b]:-}" ]] || continue
+      seen[$b]=1
+      printf '%s\n' "$b"
+    done
   done | sort -u | while IFS= read -r n; do
     [[ -z "$cur" || "$n" == "$cur"* ]] && printf '%s\n' "$n"
   done
 }
+
 
 # 路径形式的启动器脚本（./run.sh、/abs/x.sh 等）：只补可执行文件（目录不补）。
 _va_path_scripts() {

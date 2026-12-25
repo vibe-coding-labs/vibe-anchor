@@ -3220,8 +3220,14 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
         Ok(v) => lines.push(("tmux".into(), true, v)),
         Err(e) => lines.push(("tmux".into(), false, e)),
     }
-    // claude 与常用启动器
-    for name in ["claude", "cc-opencode", "cc-agent", "cc-code"] {
+    // 内置 AI CLI（claude/codex/opencode/gemini…）与常用 cc-* 包装器
+    for name in crate::config::BUILTIN_AI_CLIS {
+        match which(name) {
+            Some(p) => lines.push((name.to_string(), true, p)),
+            None => lines.push((name.to_string(), false, "不在 PATH（可选）".into())),
+        }
+    }
+    for name in ["cc-opencode", "cc-agent", "cc-code"] {
         match which(name) {
             Some(p) => lines.push((name.into(), true, p)),
             None => lines.push((name.into(), false, "不在 PATH".into())),
@@ -3437,7 +3443,7 @@ fn find_launchers() -> Vec<String> {
         };
         for e in rd.flatten() {
             let n = e.file_name().to_string_lossy().to_string();
-            if !n.starts_with("cc-") {
+            if !n.starts_with("cc-") && !crate::config::is_builtin_ai_cli(&n) {
                 continue;
             }
             if n.ends_with(".bak") || n.contains(".bak-") || n.contains(".bak.") {

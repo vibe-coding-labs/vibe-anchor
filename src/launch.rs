@@ -35,8 +35,13 @@ pub const STRIP_ENV: &[&str] = &[
 
 /// 该目录在 Claude 的 ~/.claude/projects 下是否已有对话记录（用于决定能不能 --continue）。
 pub fn has_continue_target(dir: &str) -> bool {
+    has_continue_target_in(dir, &home_dir())
+}
+
+/// 同上，显式指定 HOME（便于单测不改进程环境）。
+pub fn has_continue_target_in(dir: &str, home: &str) -> bool {
     let slug = dir.replace('/', "-");
-    let p = PathBuf::from(home_dir())
+    let p = PathBuf::from(home)
         .join(".claude")
         .join("projects")
         .join(slug);
@@ -113,6 +118,27 @@ pub fn anchored_lang() -> String {
     "C.UTF-8".into()
 }
 
+/// 启动器是否 Claude Code 家族（claude / cc-* 包装器）：续跑用 --continue，且无历史时不能加。
+pub fn is_claude_family(launcher_name: &str, launcher_cmd: &str) -> bool {
+    let b = |s: &str| s.rsplit('/').next().unwrap_or(s).to_string();
+    let n = format!("{} {}", b(launcher_name), b(launcher_cmd));
+    n.split_whitespace()
+        .any(|w| w == "claude" || w.starts_with("cc-"))
+}
+
+/// 按启动器名/命令给出续跑参数（委托 config::resume_args_for，命令路径优先取 basename）。
+pub fn resume_args_for_launcher(launcher_name: &str, launcher_cmd: &str) -> &'static [&'static str] {
+    let a = cfg_resume_args(launcher_name);
+    if !a.is_empty() {
+        return a;
+    }
+    cfg_resume_args(launcher_cmd)
+}
+
+fn cfg_resume_args(name: &str) -> &'static [&'static str] {
+    crate::config::resume_args_for(name)
+}
+
 /// 生成启动脚本内容。
 pub fn render_script(
     cfg: &Config,
@@ -122,20 +148,24 @@ pub fn render_script(
     launcher_cmd: &str,
     extra_args: &[String],
 ) -> String {
-    // 续跑参数在最前（与启动器自身默认参数不冲突）
+    // 续跑参数在最前（与启动器自身默认参数不冲突）；不同 AI CLI 的续跑语法不同：
+    // claude/cc-* → --continue；codex → resume --last；opencode → --continue；gemini → --resume；
+    // 未知 CLI → 不自动加（避免它把 --continue 当未知参数报错）。
     let fresh = extra_args.iter().any(|a| a == "--va-fresh");
     let mut all_args: Vec<String> = Vec::new();
     let wants_continue = extra_args.iter().any(|a| a == "--continue" || a == "-c");
     let explicit_resume = extra_args.iter().any(|a| a == "--resume");
+    let has_user_resume = wants_continue || explicit_resume;
+    let resume_args = resume_args_for_launcher(launcher_name, launcher_cmd);
     if cfg.default.resume
         && !fresh
-        && !explicit_resume
+        && !has_user_resume
+        && !resume_args.is_empty()
         && (wants_continue || has_continue_target(dir))
-        && !extra_args.iter().any(|a| a == "--continue" || a == "-c")
     {
-        // 只有该目录真的存在历史对话时才 --continue，否则 claude 会直接报
-        // "No conversation found to continue" 退出
-        all_args.push("--continue".into());
+        // 只有该目录真的存在历史对话时才加续跑参数（claude 无历史会直接报错退出；
+        // codex/opencode 同样先要求 has_continue_target 才续，避免首启带错参数）。
+        all_args.extend(resume_args.iter().map(|a| a.to_string()));
     }
     all_args.extend(cfg.default.args.iter().cloned());
     all_args.extend(extra_args.iter().filter(|a| *a != "--va-fresh").cloned());
@@ -220,4 +250,48 @@ pub fn config_env(cfg: &Config) -> HashMap<String, String> {
         m.insert(k.clone(), v.clone());
     }
     m
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn render_script_resume_args_per_launcher() {
+        let cfg = Config::default();
+        let tmp = std::env::temp_dir().join(format!("va-launch-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj = tmp.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        let dir = proj.to_string_lossy().to_string();
+        // 在 HOME 下建一个假的 claude projects 记录，验证 has_continue_target_in 判据
+        let slug = dir.replace('/', "-");
+        let hist = tmp.join(".claude").join("projects").join(&slug);
+        std::fs::create_dir_all(&hist).unwrap();
+        assert!(!has_continue_target_in(&dir, &tmp.to_string_lossy()), "空项目目录不该有历史");
+        std::fs::write(hist.join("s.jsonl"), "{}\n").unwrap();
+        assert!(has_continue_target_in(&dir, &tmp.to_string_lossy()));
+
+        // 当前进程 HOME 下本项目目录没有 claude 历史（测试临时目录）→ 不应加续跑参数；
+        // 续跑参数本身在 render_script 里由 resume_args_for_launcher 决定，这里验证映射与 fresh 行为。
+        let r = |name: &str, cmd: &str| render_script(&cfg, "va-t-1", &dir, name, cmd, &[]);
+        let s_unk = r("weird-cli", "weird-cli");
+        assert!(s_unk.contains("exec 'weird-cli'"), "{s_unk}");
+        assert!(!s_unk.contains("--continue"));
+        let s_fresh = render_script(&cfg, "va-t-1", &dir, "codex", "codex", &["--va-fresh".to_string()]);
+        assert!(!s_fresh.contains("resume"), "{s_fresh}");
+        assert!(!s_fresh.contains("--va-fresh"), "{s_fresh}");
+        // 直接验证映射表
+        assert_eq!(resume_args_for_launcher("claude", "claude"), &["--continue"]);
+        assert_eq!(resume_args_for_launcher("cc-opencode-001", "cc-opencode-001"), &["--continue"]);
+        assert_eq!(resume_args_for_launcher("codex", "codex"), &["resume", "--last"]);
+        assert_eq!(resume_args_for_launcher("opencode", "opencode"), &["--continue"]);
+        assert_eq!(resume_args_for_launcher("gemini", "gemini"), &["--resume"]);
+        assert!(resume_args_for_launcher("weird-cli", "weird-cli").is_empty());
+        assert!(is_claude_family("claude", "claude"));
+        assert!(is_claude_family("cc-agent-001", "cc-agent-001"));
+        assert!(!is_claude_family("codex", "codex"));
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

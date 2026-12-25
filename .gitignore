@@ -2,3 +2,5 @@
 **/*.rs.bk
 *.swp
 .DS_Store
+website/node_modules/
+website/dist/

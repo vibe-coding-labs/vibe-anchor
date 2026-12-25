@@ -123,6 +123,31 @@ pub fn retry_detail(tail: &str) -> Option<String> {
     ))
 }
 
+/// 屏幕是否像 Codex CLI TUI（标志：Ask Codex / /model to change / gpt-* 状态行 / "Codex" 标题）。
+pub fn is_codex_screen(tail: &str) -> bool {
+    let low = tail.to_lowercase();
+    low.contains("ask codex")
+        || low.contains("/model to change")
+        || low.contains("openai codex")
+        || low.contains("? for shortcuts")
+        || (low.contains("codex") && (low.contains("esc to ") || low.contains("working")))
+}
+
+/// Codex 底部状态行特征：`gpt-<ver>-<name> high · /path` / `codex` 字样。
+pub fn looks_like_codex_footer(tail: &str) -> bool {
+    let low = tail.to_lowercase();
+    low.contains("gpt-") && low.contains(" · /") || low.contains("codex")
+}
+
+/// 屏幕是否像 OpenCode TUI（标志：Ask anything / opencode 状态行 / tab agents / ctrl+p commands）。
+pub fn is_opencode_screen(tail: &str) -> bool {
+    let low = tail.to_lowercase();
+    low.contains("ask anything")
+        || low.contains("tab agents")
+        || low.contains("ctrl+p commands")
+        || low.contains("opencode")
+}
+
 /// 判断屏幕是否处于「等人操作」的确认界面。
 fn matches_waiting(low: &str) -> bool {
     const PATTERNS: &[&str] = &[
@@ -139,6 +164,17 @@ fn matches_waiting(low: &str) -> bool {
         "do you want to allow",
         "esc to cancel · tab to",
         "esc to cancel · enter to",
+        // Codex CLI 权限/信任确认
+        "do you trust the contents of this directory",
+        "press enter to continue",
+        "yes, continue",
+        "would you like to",
+        "approval requested",
+        "waiting for approval",
+        // OpenCode 权限确认
+        "permission required",
+        "allow once",
+        "allow always",
     ];
     PATTERNS.iter().any(|p| low.contains(p))
 }
@@ -200,12 +236,43 @@ pub fn classify(pane: &PaneInfo, screen: &str) -> Status {
     if low.contains("esc to interrupt") {
         let detail = if low.contains("/goal active") {
             "/goal 运行中".into()
+        } else if low.contains("ask codex") || low.contains("codex") {
+            "运行中（Codex）".into()
+        } else if low.contains("opencode") {
+            "运行中（OpenCode）".into()
         } else {
             "运行中".into()
         };
         return Status {
             state: State::Working,
             detail,
+            mode,
+            idle_since: None,
+            status_line,
+        };
+    }
+    // Codex TUI 进行中：底部 hint 出现 `esc to cancel · esc to queue`（Codex 独有）或
+    // 状态行 "Working" + Codex 特征（gpt-* 模型行 / codex 字样）。
+    // 注意：Claude 的 waiting 弹窗也有 `esc to cancel · tab to`，所以这里只认 Codex 专属组合。
+    let codex_like = is_codex_screen(&tail) || looks_like_codex_footer(&tail);
+    if codex_like
+        && (low.contains("esc to queue")
+            || low.contains("esc to cancel · esc to queue")
+            || (low.contains("working") && (low.contains("thinking") || low.contains("›"))))
+    {
+        return Status {
+            state: State::Working,
+            detail: "运行中（Codex）".into(),
+            mode,
+            idle_since: None,
+            status_line,
+        };
+    }
+    // OpenCode 进行中：底部 hint 含 "esc interrupt" / "ctrl+c interrupt" / 状态 "Working"
+    if is_opencode_screen(&tail) && (low.contains("esc interrupt") || low.contains("ctrl+c interrupt") || low.contains("esc to interrupt")) {
+        return Status {
+            state: State::Working,
+            detail: "运行中（OpenCode）".into(),
             mode,
             idle_since: None,
             status_line,
@@ -228,6 +295,32 @@ pub fn classify(pane: &PaneInfo, screen: &str) -> Status {
         return Status {
             state: State::Idle,
             detail: "等待指令".into(),
+            mode,
+            idle_since: Some(last),
+            status_line,
+        };
+    }
+    // Codex TUI 空闲：「› Ask Codex to do anything」输入框 + 底部模型/目录状态行
+    if is_codex_screen(&tail)
+        && (low.contains("ask codex to do anything")
+            || low.contains("? for shortcuts")
+            || (tail.contains('›') && low.contains("/model to change")))
+    {
+        let last = pane.activity.max(pane.va_hook_at);
+        return Status {
+            state: State::Idle,
+            detail: "等待指令（Codex）".into(),
+            mode,
+            idle_since: Some(last),
+            status_line,
+        };
+    }
+    // OpenCode 空闲：「Ask anything」输入框 / 底部 hint（tab agents 等）
+    if is_opencode_screen(&tail) && (low.contains("ask anything") || low.contains("tab agents") || low.contains("ctrl+p commands")) {
+        let last = pane.activity.max(pane.va_hook_at);
+        return Status {
+            state: State::Idle,
+            detail: "等待指令（OpenCode）".into(),
             mode,
             idle_since: Some(last),
             status_line,
@@ -283,6 +376,38 @@ mod tests {
         let st = classify(&p, "");
         assert_eq!(st.state, State::Dead);
         assert!(st.detail.contains('1'));
+    }
+
+    #[test]
+    fn codex_and_opencode_states() {
+        // Codex 空闲：真实探针屏幕（信任目录确认后的主界面）
+        let codex_idle = "⚠ MCP startup incomplete (failed: codex_apps)\n\n› Ask Codex to do anything\n\n  gpt-5.6-luna high · /tmp/va-cx-dir\n";
+        let st = classify(&pane(), codex_idle);
+        assert_eq!(st.state, State::Idle, "{st:?}");
+        assert!(st.detail.contains("Codex"), "{}", st.detail);
+        // Codex 首屏（loading / model to change）
+        let codex_boot = "│ >_ OpenAI Codex (v0.153.4) │\n│ model: loading /model to change │\n› Ask Codex to do anything\n  ? for shortcuts\n";
+        assert_eq!(classify(&pane(), codex_boot).state, State::Idle);
+        // Codex 信任目录确认弹窗 → waiting
+        let codex_trust = "Do you trust the contents of this directory? Working with untrusted contents comes with higher risk of prompt injection.\n› 1. Yes, continue\n  2. No, quit\nPress enter to continue\n";
+        assert_eq!(classify(&pane(), codex_trust).state, State::Waiting);
+        // Codex 进行中（底部 hint esc to cancel / Working）
+        let codex_working = "• Thinking about the request\n  Working\n  esc to cancel · esc to queue\n  gpt-5.6-luna high · /tmp/va-cx-dir\n";
+        assert_eq!(classify(&pane(), codex_working).state, State::Working);
+        // OpenCode 空闲
+        let oc_idle = "  Ask anything...\n\n  tab agents  ctrl+p commands\n";
+        let st2 = classify(&pane(), oc_idle);
+        assert_eq!(st2.state, State::Idle, "{st2:?}");
+        assert!(st2.detail.contains("OpenCode"));
+        // OpenCode 进行中
+        let oc_working = "  ⠋ Thinking...\n  esc interrupt\n  tab agents  ctrl+p commands\n";
+        assert_eq!(classify(&pane(), oc_working).state, State::Working);
+        // 普通文本（含 opencode 字样但非 TUI）不误判为 idle
+        let junk = "this is just a log line mentioning opencode\nand another line\n";
+        assert_ne!(classify(&pane(), junk).state, State::Idle);
+        // Codex 的 esc to interrupt 通用路径也认
+        let codex_esc = "some output\n  Ask Codex · esc to interrupt\n";
+        assert_eq!(classify(&pane(), codex_esc).state, State::Working);
     }
 
     #[test]

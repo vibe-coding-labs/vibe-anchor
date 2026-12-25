@@ -9,8 +9,16 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 - 平时在 SSH/mosh 里开 Claude Code，终端一断、SSH 一掉，回合就没了。
 - `vibe-anchor` 把每个 Claude Code 会话托管在本机 **独立的 tmux server** 里（默认 socket `va`，不干扰 `default` server 上已有的几十个 session），终端只是一个可随时进出、可随时换的客户端。
 - **隔离键 = 目录的绝对路径**。同一目录可以绑定**多个**会话（每次 `vc new` 新建一个）；会话名形如 `va-<短slug>-<序号>`（slug ≤12 字符、序号 1,2,3…，方便手敲，如 `va-vibe-anchor-1`）。
-- 启动器直接用你 PATH 上的快捷命令：`claude`、`cc-opencode`、`cc-agent`、`cc-code`、`cc-opencode-001`…（全部 `cc-*` 包装器原样走，等价于你在终端里直接敲它）。
+- 启动器直接用你 PATH 上的快捷命令：内置 AI CLI（`claude`、`codex`、`opencode`、`gemini`、`qwen`、`aider`、`cursor-agent`、`amp`、`droid`、`goose`、`crush`、`kimi`、`cline`）与 `cc-*` 包装器（`cc-opencode`、`cc-agent`、`cc-code`、`cc-opencode-001`…）；全部原样走，等价于你在终端里直接敲它。
+- **续跑参数按工具自动适配**：`claude`/`cc-*` → `--continue`；`codex` → `resume --last`；`opencode` → `--continue`；`gemini` → `--resume`；未知 CLI 不自动加（`--fresh` 强制新会话）。
+- 支持任意 CLI 工具与自定义脚本：把命令名写进 `--dir` 同级位置（`vc new ./my-agent.sh`）或 `[launchers]` 别名；`vc <可执行脚本>` 直接建会话。
 - 状态机：`auto`（无人值守）与 `hold`（人类接管）。`attach` 进入即 `hold`，离开后自动恢复进入前的模式。
+
+## 官网 & 产品价值
+
+- **官网**：`website/`（TypeScript + React + Ant Design + Vite），含演示动画与产品价值介绍；本地 `cd website && npm install && npm run dev`，或 `npm run build` 后部署 GitHub Pages（`.github/workflows/deploy-website.yml`）。
+- **为什么需要 vibe-anchor**：AI 编程 CLI 很猛，但「挂在终端里」很难受——SSH 断线回合就没了、终端不敢关、十几个目录会话管不过来、模型 503 重试时被灌消息、长任务上下文撑爆、AI 说「完成了」却没有可复核证据。vibe-anchor 用独立 tmux server 锚定会话 + 状态机 + watchdog + 内置 goal 闭环把这些一一兜住。
+- **还能展现的价值**：多会话并行与一表总览；无人值守闭环（goal + watchdog + systemd timer 三层兜底）；方法论驱动的质量控制（TDD/根因调试/重构/审查模板 + 分级门控）；可追溯交付物（report.md / audit.json / retro.md / handoff.md）；多 AI 工具统一入口（Claude Code / Codex / OpenCode / Gemini / 自定义脚本与 cc-* 包装器）。
 
 ## 安装到本机（已执行）
 
@@ -53,6 +61,22 @@ vc cc-agent-001                 # 没匹配到会话 → 自动识别为启动�
                                      # 优先级：会话（名/短号/session-id 前缀/目录/子串） > 启动器脚本
 vc va-vibe-anchor-2 --dry-run        # 选项照常可用（--no-hold / --release-on-exit / --json 等）
 ```
+
+### 支持的 AI 工具
+
+vibe-anchor 本质是「把任意终端 TUI 程序锚在 tmux 里 + 多会话/自动续跑/状态识别」，所以不绑定 Claude Code：
+
+| 工具 | 启动方式 | 续跑参数 | 状态识别 |
+|---|---|---|---|
+| Claude Code（`claude` / `cc-*` 包装器） | `vc new claude` | `--continue` | 完整（working/idle/waiting/retrying、`/goal active`） |
+| Codex（`codex`） | `vc new codex` 或 `vc codex` | `codex resume --last` | TUI（idle/working/waiting，见状态表） |
+| OpenCode（`opencode`） | `vc new opencode` | `--continue` | idle/working |
+| Gemini CLI（`gemini`） | `vc new gemini` | `--resume` | 通用 idle/working |
+| 其他 AI CLI（qwen / aider / cursor-agent / amp / droid / goose / crush / kimi / cline…） | `vc new <名字>` | 不自动（可加 `--arg`） | 通用 |
+| 自定义脚本 / 包装器（`./agent.sh`、`cc-*`） | `vc new ./agent.sh`、`vc cc-agent-001` | 自定义脚本由用户控制 | 通用 |
+
+- `vibe-anchor doctor` 会列出内置 AI CLI 是否在 PATH；`vc <TAB>` 补全同时列出会话与这些启动器。
+- 新增/接入一个工具只需：它在 PATH 上有命令（或给路径/别名），`vc new <launcher>` 即可锚定；需要定制网关/模型就走 `cc-*` 包装器（任意脚本）。
 
 ### 更短的写法（日常）
 
@@ -274,6 +298,11 @@ Claude Code 的 Bash 工具是非交互子 shell，且继承了父会话的 `TMU
 | `idle` | 出现 `bypass permissions` / `shift+tab` / `❯` 输入框 |
 | `waiting` | 出现 `Do you want to proceed` / `Enter to confirm` 等确认提示 |
 | `dead` | tmux pane 进程已退出（`remain-on-exit on`，带退出码） |
+
+非 Claude 工具（Codex / OpenCode 等）的状态判据：
+- **Codex TUI**：`idle` = 底部有 `› Ask Codex to do anything` / `? for shortcuts` / `/model to change`；`working` = 底部 hint 出现 `esc to queue`（Codex 独有）或 `Working` + `gpt-* … · /path` 状态行；`waiting` = `Do you trust the contents of this directory?` / `Press enter to continue` 等确认弹窗。detail 标 `（Codex）`。
+- **OpenCode**：`idle` = `Ask anything` / `tab agents` / `ctrl+p commands`；`working` = `esc interrupt` / `ctrl+c interrupt` / `Thinking`。detail 标 `（OpenCode）`。
+- 其他 CLI / 自定义脚本：沿用通用判据（`esc to interrupt` → working；`❯`/`bypass permissions` → idle），识别不了时显示 `unknown`（不误停，watchdog 只按 idle 才投递）。
 
 ## 7×24 保障
 

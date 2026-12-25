@@ -150,7 +150,8 @@ impl Config {
     }
 
     /// 把 `--laser` / `@laser` 解析为启动器命令。
-    /// 约定：`@别名` 查 [launchers]；`cc-*` / `claude` 直接作为 PATH 上的命令；
+    /// 约定：`@别名` 查 [launchers]；`claude` / 内置 AI CLI（codex / opencode / gemini / …）/
+    /// `cc-*` 包装器 / 含 `/` 的可执行路径直接作为 PATH 上的命令；
     /// 其他名字如果 [launchers] 里配了也走别名。
     pub fn resolve_launcher(&self, spec: &str) -> Result<Launcher, String> {
         let spec = spec.trim();
@@ -167,7 +168,10 @@ impl Config {
             });
         }
         if !raw_name.starts_with('@')
-            && (name == "claude" || name.starts_with("cc-") || name.contains('/'))
+            && (name == "claude"
+                || is_builtin_ai_cli(&name)
+                || name.starts_with("cc-")
+                || name.contains('/'))
         {
             return Ok(Launcher {
                 name: name.clone(),
@@ -176,9 +180,53 @@ impl Config {
             });
         }
         Err(format!(
-            "未知启动器 `{name}`：请用 claude / cc-xxx（PATH 上的命令），或写成 @别名，或在 {} 的 [launchers] 里定义",
+            "未知启动器 `{name}`：请用内置 AI CLI（{}）/ claude / cc-xxx 包装器（PATH 上的命令），或写成 @别名，或在 {} 的 [launchers] 里定义",
+            BUILTIN_AI_CLIS.join(" / "),
             config_path().display()
         ))
+    }
+}
+
+/// 内置支持的非 Claude AI 编程 CLI（直接敲名字即可当启动器；也可用 cc-* 包装器走自定义网关）。
+/// 列表里是常见工具的命令名；实际存在与否由 `which` 决定。
+pub const BUILTIN_AI_CLIS: &[&str] = &[
+    "claude",
+    "codex",
+    "opencode",
+    "gemini",
+    "qwen",
+    "aider",
+    "cursor-agent",
+    "amp",
+    "droid",
+    "goose",
+    "crush",
+    "kimi",
+    "cline",
+];
+
+/// 名字是否是内置支持的 AI CLI 命令名。
+pub fn is_builtin_ai_cli(name: &str) -> bool {
+    BUILTIN_AI_CLIS.contains(&name)
+}
+
+/// 按启动器（命令名或 `cc-*` 包装器名）给出「续跑上一次对话」的参数序列。
+/// - claude / cc-*（Claude Code 包装器）→ `["--continue"]`
+/// - codex → `["resume", "--last"]`（codex 不接受 --continue；`resume --last` 续最近会话）
+/// - opencode → `["--continue"]`（`-c/--continue` 继续上次会话）
+/// - gemini → `["--resume"]`（gemini CLI 用 -r/--resume 续最近会话）
+/// - 其他未知 CLI → 空（宁可不自动续跑，也不要传一个它会当未知参数报错的 flag）
+pub fn resume_args_for(launcher_name: &str) -> &'static [&'static str] {
+    let base = launcher_name.split('/').next_back().unwrap_or(launcher_name);
+    let base = base.split_whitespace().next().unwrap_or(base);
+    if base == "claude" || base.starts_with("cc-") {
+        return &["--continue"];
+    }
+    match base {
+        "codex" => &["resume", "--last"],
+        "opencode" => &["--continue"],
+        "gemini" => &["--resume"],
+        _ => &[],
     }
 }
 
@@ -213,6 +261,31 @@ mod tests {
         let l = cfg.resolve_launcher("cc-opencode").unwrap();
         assert_eq!(l.command, "cc-opencode");
         assert!(cfg.resolve_launcher("nonsense").is_err());
+    }
+
+    #[test]
+    fn builtin_ai_clis_resolve() {
+        let cfg = Config::default();
+        for n in ["codex", "opencode", "gemini", "claude", "cc-opencode-001", "./x.sh"] {
+            assert!(cfg.resolve_launcher(n).is_ok(), "应接受启动器 {n}");
+        }
+        // 未知名字被拒绝，错误里列出可用 CLI
+        let e = cfg.resolve_launcher("nonsense").unwrap_err();
+        assert!(e.contains("codex"), "错误应提示可用 CLI：{e}");
+        // @别名 仍优先于内置名单（用户可用别名覆盖）
+        let mut cfg2 = Config::default();
+        cfg2.launchers.insert("codex".into(), "/opt/my-codex".into());
+        assert_eq!(cfg2.resolve_launcher("codex").unwrap().command, "/opt/my-codex");
+        assert!(!cfg2.resolve_launcher("@codex").is_err());
+        // 续跑参数按启动器映射
+        assert_eq!(resume_args_for("claude"), &["--continue"]);
+        assert_eq!(resume_args_for("cc-opencode-001"), &["--continue"]);
+        assert_eq!(resume_args_for("codex"), &["resume", "--last"]);
+        assert_eq!(resume_args_for("opencode"), &["--continue"]);
+        assert_eq!(resume_args_for("gemini"), &["--resume"]);
+        assert!(resume_args_for("some-unknown-cli").is_empty());
+        // 路径形式也能识别 basename
+        assert_eq!(resume_args_for("/usr/local/bin/codex"), &["resume", "--last"]);
     }
 
     #[test]
