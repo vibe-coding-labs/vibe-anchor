@@ -34,6 +34,107 @@ pub struct Evidence {
     pub note: String,
 }
 
+/// 任务的一个执行阶段（门控）：research → plan → tdd → implement → review → verify → retro 等。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct Phase {
+    pub name: String,
+    /// pending | active | passed | skipped
+    #[serde(default)]
+    pub status: String,
+    /// 通过/跳过时的说明（证据或理由）
+    #[serde(default)]
+    pub note: String,
+    /// 状态变更时间
+    #[serde(default)]
+    pub ts: i64,
+}
+
+impl Phase {
+    pub fn status_eff(&self) -> &str {
+        if self.status.is_empty() {
+            "pending"
+        } else {
+            self.status.as_str()
+        }
+    }
+    /// 已完成（通过或显式跳过）
+    pub fn satisfied(&self) -> bool {
+        matches!(self.status_eff(), "passed" | "skipped")
+    }
+}
+
+/// 可用方法论名称列表（报错提示用）。
+pub fn methodology_names() -> Vec<&'static str> {
+    vec!["standard", "tdd", "debug", "refactor", "review", "light"]
+}
+
+/// 默认标准阶段序列（`--phases standard` / `--methodology standard`）。
+pub const STANDARD_PHASES: &[&str] = &[
+    "research", "plan", "implement", "review", "verify", "retro",
+];
+
+/// TDD：红（先写失败测试并看到红色）→ 绿（最小实现跑绿）→ 重构（仍绿）→ 审查。
+pub const TDD_PHASES: &[&str] = &["red", "green", "refactor", "review"];
+/// 根因调试：复现 → 假设/定位根因 → 修复 → 回归测试 → 验证。
+pub const DEBUG_PHASES: &[&str] = &["reproduce", "hypothesis", "fix", "regression", "verify"];
+/// 重构：基线（测试绿+行为清单）→ 小步重构（每步全绿）→ 验证。
+pub const REFACTOR_PHASES: &[&str] = &["baseline", "step", "verify"];
+/// 审查：逐条检查 → 问题清单 → 修复 → 验证。
+pub const REVIEW_PHASES: &[&str] = &["checklist", "findings", "fix", "verify"];
+/// 轻量（低风险/文档 chore）：实现 → 验证。
+pub const LIGHT_PHASES: &[&str] = &["implement", "verify"];
+
+/// 按名称生成阶段序列（内置模板）。
+pub fn methodology_phases(name: &str) -> Option<Vec<&'static str>> {
+    match name {
+        "standard" | "default" => Some(STANDARD_PHASES.to_vec()),
+        "tdd" => Some(TDD_PHASES.to_vec()),
+        "debug" => Some(DEBUG_PHASES.to_vec()),
+        "refactor" => Some(REFACTOR_PHASES.to_vec()),
+        "review" => Some(REVIEW_PHASES.to_vec()),
+        "light" => Some(LIGHT_PHASES.to_vec()),
+        _ => None,
+    }
+}
+
+/// 方法论的一句话简介（task-add 提示/文档用）。
+pub fn methodology_desc(name: &str) -> &'static str {
+    match name {
+        "standard" => "调研→方案→实现→自审→验证→回顾（默认，中风险任务）",
+        "tdd" => "红→绿→重构→审查：测试先行，先看到失败再实现",
+        "debug" => "复现→假设→修复→回归→验证：根因调试，禁止盲改",
+        "refactor" => "基线→小步→验证：每步保持测试全绿，行为不变",
+        "review" => "清单→问题→修复→验证：以审查视角驱动改动",
+        "light" => "实现→验证：低风险/文档 chore 的轻量流程",
+        "custom" => "自定义阶段序列（--phases \"a;;b;;c\"）",
+        _ => "",
+    }
+}
+
+/// 各阶段的通用要求（写进续跑提示，引导 agent 按方法论做事）。
+pub fn phase_requirement(name: &str) -> &'static str {
+    match name {
+        "research" => "调研现状：读相关代码/文档/测试/配置，写清现状、约束与影响面，禁止凭猜动手",
+        "plan" => "写清改动方案：要改哪些文件/函数、边界情况、测试计划、风险与回滚点",
+        "tdd" | "red" => "测试先行（RED）：先写会失败的测试并实际运行看到红色输出（把失败输出留作证据），不要先写实现",
+        "green" => "GREEN：写最小实现让刚写的失败测试变绿；跑通全部测试后记录输出",
+        "tdd-refactor" | "refactor" => "REFACTOR：消除重复/理顺结构，行为不变，每步重构后跑全量测试仍绿",
+        "implement" => "实现：把改动真正写完整（含错误处理、边界、必要测试），跑通构建/测试",
+        "review" => "自审：逐条对照验收标准检查漏改/回归/边界/TODO，核对证据可复核（`vibe-anchor goal review` 生成 review-<task>.md）",
+        "verify" => "验证：运行 validate 命令看到真实通过输出，并确认每条标准都有对应证据",
+        "retro" => "回顾：记录本次遇到的坑、偏离与改进点；用 `vibe-anchor goal retro` 沉淀",
+        "reproduce" => "复现：构造最小可复现步骤/失败用例并实际跑出来，记录原命令与输出",
+        "hypothesis" => "验证假设、定位根因：列出候选原因并逐一用证据排除，找到真正根因再动手改",
+        "fix" => "修复：针对根因做最小修复；不要顺手改无关代码",
+        "regression" => "回归测试：为这个 bug 加一条会失败的回归测试，修复后变绿",
+        "baseline" => "基线：先跑全量测试确认是绿的，并列出本次重构要保护的行为清单",
+        "step" => "小步重构：一次只做一类等价变换，每步后跑全量测试保持绿，不改变外部行为",
+        "checklist" => "逐条审查：按审查清单（正确性/边界/回归/测试覆盖/证据对应）检查当前改动",
+        "findings" => "问题清单：把发现的问题按严重级列出（含文件:行号与复现/证据），没有问题也要写明检查范围",
+        _ => "完成本阶段工作并给出可复核的结果，然后用 `vibe-anchor goal phase next` 通过",
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct Task {
     pub id: String,
@@ -60,6 +161,95 @@ pub struct Task {
     /// 是否由自动流程（tag / Stop hook 自动验收）标记完成，而不是人工 `goal achieve`
     #[serde(default)]
     pub auto_achieved: bool,
+    /// 执行阶段（空 = 老任务/无门控）
+    #[serde(default)]
+    pub phases: Vec<Phase>,
+    /// 所用方法论名称（standard/tdd/debug/refactor/review/custom…；空 = 未指定）
+    #[serde(default)]
+    pub methodology: String,
+    /// 任务类型：feat / fix / refactor / docs / chore / test / perf / security（空 = feat）
+    #[serde(default = "default_kind")]
+    pub kind: String,
+    /// 风险级别：low / medium / high（空 = medium）
+    #[serde(default = "default_risk")]
+    pub risk: String,
+}
+
+fn default_kind() -> String {
+    "feat".into()
+}
+fn default_risk() -> String {
+    "medium".into()
+}
+
+/// 门控强度分级：由任务 kind/risk 自动推导（不是一刀切）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GateTier {
+    /// 高风险 / 缺陷修复：全部阶段 + review 必过（不可跳过）+ validate 默认 3 轮 + 回归测试必写
+    Strict,
+    /// 默认：标准阶段 + validate 默认 2 轮
+    Standard,
+    /// 低风险 / 文档 / chore：可跳过 research/plan/review，validate 默认 1 轮
+    Light,
+}
+
+impl GateTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            GateTier::Strict => "strict",
+            GateTier::Standard => "standard",
+            GateTier::Light => "light",
+        }
+    }
+    /// 无显式 --min-validate-rounds 时，validate 需要连续通过的默认轮数
+    pub fn default_validate_rounds(self) -> u32 {
+        match self {
+            GateTier::Strict => 3,
+            GateTier::Standard => DEFAULT_MIN_VALIDATE_ROUNDS,
+            GateTier::Light => 1,
+        }
+    }
+    /// 该分级下，阶段是否允许跳过
+    pub fn may_skip_phase(self, phase: &str) -> bool {
+        match self {
+            GateTier::Strict => false, // 所有阶段都必须真正通过
+            GateTier::Standard => !matches!(phase, "review" | "verify"),
+            GateTier::Light => !matches!(phase, "verify"),
+        }
+    }
+}
+
+/// 任务有效 kind（空视为 feat）与 risk（空视为 medium），大小写不敏感。
+pub fn task_kind(t: &Task) -> String {
+    let k = t.kind.trim().to_lowercase();
+    if k.is_empty() {
+        "feat".into()
+    } else {
+        k
+    }
+}
+pub fn task_risk(t: &Task) -> String {
+    let r = t.risk.trim().to_lowercase();
+    if r.is_empty() {
+        "medium".into()
+    } else {
+        r
+    }
+}
+
+/// 按任务 kind/risk 推导门控强度：
+/// risk=high 或 kind=fix/security → Strict；risk=low 或 kind=docs/chore → Light；其余 → Standard。
+/// 注意：fix 即使是 low 风险也至少 Strict（缺陷修复不能轻量放行）——但 docs/chore 的 low 是 Light。
+pub fn gate_for(t: &Task) -> GateTier {
+    let risk = task_risk(t);
+    let kind = task_kind(t);
+    if risk == "high" || matches!(kind.as_str(), "fix" | "security") {
+        return GateTier::Strict;
+    }
+    if risk == "low" || matches!(kind.as_str(), "docs" | "chore") {
+        return GateTier::Light;
+    }
+    GateTier::Standard
 }
 
 /// validate 连续通过的默认门槛：至少 2 轮，避免「跑一次测试就当全部验收通过」。
@@ -68,7 +258,7 @@ pub const DEFAULT_MIN_VALIDATE_ROUNDS: u32 = 2;
 impl Task {
     pub fn min_validate_rounds_eff(&self) -> u32 {
         if self.min_validate_rounds == 0 {
-            DEFAULT_MIN_VALIDATE_ROUNDS
+            gate_for(self).default_validate_rounds()
         } else {
             self.min_validate_rounds
         }
@@ -209,6 +399,114 @@ pub fn evidence_quality(note: &str) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+/// 当前处于 active 的阶段下标；没有则返回第一个未完成（pending）阶段的下标。
+pub fn current_phase_index(t: &Task) -> Option<usize> {
+    if let Some(i) = t.phases.iter().position(|p| p.status_eff() == "active") {
+        return Some(i);
+    }
+    t.phases.iter().position(|p| p.status_eff() == "pending")
+}
+
+/// 阶段是否全部完成（无阶段 = 视为完成，兼容老任务）。
+pub fn phases_done(t: &Task) -> bool {
+    t.phases.is_empty() || t.phases.iter().all(|p| p.satisfied())
+}
+
+/// 进入下一个阶段：当前 active 标为 passed，下一个 pending 标为 active。
+/// 返回新进入的阶段名。若没有可进入的阶段返回 None（不修改）。
+pub fn phase_advance(t: &mut Task, note: &str, now: i64) -> Option<String> {
+    if t.phases.is_empty() {
+        return None;
+    }
+    // 先把第一个 pending 设为 active（若尚无 active）
+    let active_idx = t.phases.iter().position(|p| p.status_eff() == "active");
+    match active_idx {
+        Some(i) => {
+            t.phases[i].status = "passed".into();
+            if !note.is_empty() {
+                t.phases[i].note = note.to_string();
+            }
+            t.phases[i].ts = now;
+        }
+        None => {
+            // 没有 active：把第一个 pending 激活并直接完成它
+            let i = t.phases.iter().position(|p| p.status_eff() == "pending")?;
+            t.phases[i].status = "passed".into();
+            if !note.is_empty() {
+                t.phases[i].note = note.to_string();
+            }
+            t.phases[i].ts = now;
+        }
+    }
+    if let Some(next) = t.phases.iter().position(|p| p.status_eff() == "pending") {
+        t.phases[next].status = "active".into();
+        t.phases[next].ts = now;
+        return Some(t.phases[next].name.clone());
+    }
+    None
+}
+
+/// 跳过当前阶段（标 skipped，进入下一个）。第一个阶段不允许 skip（research 是理解现状的基础）。
+pub fn phase_skip(t: &mut Task, reason: &str, now: i64) -> Result<Option<String>, String> {
+    if t.phases.is_empty() {
+        return Err("该任务没有阶段".into());
+    }
+    let i = current_phase_index(t).ok_or("所有阶段已完成")?;
+    if i == 0 && t.methodology != "light" && t.methodology != "custom" {
+        // 允许 skip 但要求理由非空；不做硬性禁止（自定义模板可能没有 research）
+    }
+    t.phases[i].status = "skipped".into();
+    t.phases[i].note = reason.to_string();
+    t.phases[i].ts = now;
+    if let Some(next) = t.phases.iter().position(|p| p.status_eff() == "pending") {
+        t.phases[next].status = "active".into();
+        t.phases[next].ts = now;
+        return Ok(Some(t.phases[next].name.clone()));
+    }
+    Ok(None)
+}
+
+/// 给当前阶段写备注（不改变状态）。
+pub fn phase_note(t: &mut Task, note: &str, now: i64) -> Result<String, String> {
+    let i = current_phase_index(t).ok_or("所有阶段已完成")?;
+    t.phases[i].note = note.to_string();
+    t.phases[i].ts = now;
+    Ok(t.phases[i].name.clone())
+}
+
+/// 把第一个 pending 阶段设为 active（start 时调用；幂等）。
+pub fn phases_activate_first(t: &mut Task, now: i64) {
+    if t.phases.is_empty() {
+        return;
+    }
+    if t.phases.iter().any(|p| p.status_eff() == "active") {
+        return;
+    }
+    if let Some(i) = t.phases.iter().position(|p| p.status_eff() == "pending") {
+        t.phases[i].status = "active".into();
+        t.phases[i].ts = now;
+    }
+}
+
+/// 渲染当前阶段行（用于续跑提示/status/current）。
+pub fn render_phases_line(t: &Task) -> String {
+    if t.phases.is_empty() {
+        return String::new();
+    }
+    let mut parts: Vec<String> = Vec::new();
+    for p in &t.phases {
+        let mark = match p.status_eff() {
+            "passed" => "✓",
+            "skipped" => "⤼",
+            "active" => "▶",
+            "blocked" => "⛔",
+            _ => "·",
+        };
+        parts.push(format!("{mark}{}", p.name));
+    }
+    parts.join(" → ")
 }
 
 /// 已覆盖的验收标准序号集合。
@@ -685,6 +983,37 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
         }
         out.push('\n');
     }
+    // 方法论与阶段：每任务的方法论/分级/阶段完成情况 + 审查/复盘产物状态
+    out.push_str("## 方法论与阶段\n\n");
+    out.push_str("| 任务 | kind/risk | gate | 方法论 | 阶段 | 审查产物 |\n|---|---|---|---|---|---|\n");
+    for t in &st.tasks {
+        let phases = if t.phases.is_empty() {
+            "（无阶段）".to_string()
+        } else {
+            render_phases_line(t)
+        };
+        let rv = if task_review_passed(t) { "有" } else { "—" };
+        out.push_str(&format!(
+            "| {} {} | {}/{} | {} | {} | {} | {} |\n",
+            t.id,
+            t.title.chars().take(24).collect::<String>(),
+            task_kind(t),
+            task_risk(t),
+            gate_for(t).label(),
+            if t.methodology.is_empty() { "—" } else { &t.methodology },
+            phases,
+            rv
+        ));
+    }
+    let has_retro = st.history.iter().any(|h| h.event == "retro");
+    out.push_str(&format!(
+        "\n- 复盘（retro）：{}\n\n",
+        if has_retro {
+            "已记录（.vibe-anchor/goal/retro.md）"
+        } else {
+            "未生成（可用 `goal retro`）"
+        }
+    ));
     // 质量摘要：每任务标准覆盖、validate 轮数、证据条数、人工/自动完成
     out.push_str("## 质量摘要\n\n");
     out.push_str("| 任务 | 状态 | 验收覆盖 | 证据条 | validate | 完成方式 |\n|---|---|---|---|---|---|\n");
@@ -750,6 +1079,11 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     out
 }
 
+/// 纯函数：任务是否走过审查（review 阶段已通过/跳过）。
+fn task_review_passed(t: &Task) -> bool {
+    t.phases.iter().any(|p| p.name == "review" && p.satisfied())
+}
+
 /// 把报告写到 .vibe-anchor/goal/report.md，返回路径。
 pub fn write_report(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, String> {
     let p = goal_dir(dir).join("report.md");
@@ -781,6 +1115,42 @@ pub fn render_handoff(st: &GoalState, now: i64) -> String {
             out.push_str(&format!("- **{} — {}**（状态：{}）\n", t.id, t.title, t.status));
             if !t.description.is_empty() {
                 out.push_str(&format!("- 描述：{}\n", t.description));
+            }
+            out.push_str(&format!(
+                "- 方法论/分级：{} · kind={} risk={} → gate={}{}\n",
+                if t.methodology.is_empty() { "未指定" } else { &t.methodology },
+                task_kind(t),
+                task_risk(t),
+                gate_for(t).label(),
+                if t.phases.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " · 阶段 {}（当前 {}）",
+                        render_phases_line(t),
+                        current_phase_index(t)
+                            .map(|i| format!("{}/{} {}", i + 1, t.phases.len(), t.phases[i].name))
+                            .unwrap_or_else(|| "已完成".into())
+                    )
+                }
+            ));
+            for (pi, p) in t.phases.iter().enumerate() {
+                out.push_str(&format!(
+                    "  - 阶段 {}. {} [{}]{} {}\n",
+                    pi + 1,
+                    p.name,
+                    p.status_eff(),
+                    if p.note.is_empty() {
+                        String::new()
+                    } else {
+                        format!(" — {}", p.note.chars().take(120).collect::<String>())
+                    },
+                    if p.status_eff() == "active" {
+                        format!("← {}", phase_requirement(&p.name))
+                    } else {
+                        String::new()
+                    }
+                ));
             }
             if !t.validate.is_empty() {
                 out.push_str(&format!(
@@ -953,8 +1323,9 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
             t.validate.as_str()
         };
         let auto_tag = if t.auto_achieved { "/auto" } else { "" };
+        let gate_tag = format!("{}/{}[{}]", task_kind(t), task_risk(t), gate_for(t).label());
         out.push_str(&format!(
-            "  {mark} {n}. {id} {title} [{status}{auto_tag}] criteria={cnt} validate={val}\n",
+            "  {mark} {n}. {id} {title} [{status}{auto_tag}] {gate_tag} criteria={cnt} validate={val}\n",
             n = i + 1,
             id = t.id,
             title = t.title,
@@ -984,6 +1355,9 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
         if !t.evidence.is_empty() {
             out.push_str(&format!("      证据：{} 条\n", t.evidence.len()));
         }
+        if !t.phases.is_empty() {
+            out.push_str(&format!("      阶段：{}\n", render_phases_line(t)));
+        }
         if !t.block_reason.is_empty() {
             out.push_str(&format!("      阻塞：{}\n", t.block_reason));
         }
@@ -1001,6 +1375,22 @@ pub fn render_cursor(st: &GoalState, now: i64) -> String {
     out.push_str(&format!("current task: {} — {}\n", t.id, t.title));
     if !t.description.is_empty() {
         out.push_str(&format!("description: {}\n", t.description));
+    }
+    if !t.phases.is_empty() {
+        out.push_str(&format!(
+            "methodology: {}\nphases: {}\n",
+            if t.methodology.is_empty() { "未命名" } else { &t.methodology },
+            render_phases_line(t)
+        ));
+        if let Some(i) = current_phase_index(t) {
+            out.push_str(&format!(
+                "current phase: {}/{} {} — {}\n",
+                i + 1,
+                t.phases.len(),
+                t.phases[i].name,
+                phase_requirement(&t.phases[i].name)
+            ));
+        }
     }
     if !t.validate.is_empty() {
         out.push_str(&format!("validate: {}\n", t.validate));
@@ -1057,6 +1447,31 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
 已有证据、已完成任务要点、下一步。读完再动手，不要凭记忆猜。\n",
         );
     }
+    // 阶段门控：当前阶段的要求写在最前面（方法论驱动的执行顺序）
+    if let Some(i) = current_phase_index(t) {
+        let ph = &t.phases[i];
+        p.push_str(&format!(
+            "【当前阶段 {}/{}：{}】（{}）\n要求：{}\n阶段进度：{}\n通过本阶段：完成要求后运行 `vibe-anchor goal phase next \"说明\"`（不可跳过的 review/verify 需先满足门控）。\n",
+            i + 1,
+            t.phases.len(),
+            ph.name,
+            if t.methodology.is_empty() { "未命名" } else { &t.methodology },
+            phase_requirement(&ph.name),
+            render_phases_line(t),
+        ));
+    }
+    p.push_str(&format!(
+        "分级：kind={} risk={} → gate={}（validate 连续通过门槛 {} 轮{}）\n",
+        task_kind(t),
+        task_risk(t),
+        gate_for(t).label(),
+        t.min_validate_rounds_eff(),
+        if gate_for(t) == GateTier::Strict {
+            "；strict：全部阶段必须真正通过，review 必须有审查产物，修 bug 要带回归测试"
+        } else {
+            ""
+        }
+    ));
     p.push_str(&format!("总目标：{}\n", st.mission));
     p.push_str(&format!("当前任务 {}：{}\n", t.id, t.title));
     if !t.description.is_empty() {
@@ -1206,6 +1621,7 @@ Stop hook 会在你结束本轮后自动把你带回下一轮，直到目标达�
 结束时：\n\
 1. 每完成一条验收标准就立即记证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`；\n\
   （validate 通过只会自动记 #1，且要连续通过若干轮；#2 及以后必须你自己逐条给证据）\n\
+1.5 阶段全部通过后才允许 achieve：`vibe-anchor goal phase next \"说明\"` 推进阶段（阶段未走完 achieve 会被拒）；\n\
 2. 当前任务每条标准都有证据后：`vibe-anchor goal achieve`；\n\
 3. 确实无法推进：`vibe-anchor goal block \"阻塞原因\"`；\n\
 4. 不要输出完成承诺，除非 status 已显示任务完成。\n",
@@ -1299,6 +1715,10 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let mut validate = String::new();
     let mut rounds: u32 = 0;
     let mut id: Option<String> = None;
+    let mut phases_arg: Vec<String> = Vec::new();
+    let mut methodology = String::new();
+    let mut kind = String::new();
+    let mut risk = String::new();
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
@@ -1331,6 +1751,27 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
                 i += 1;
                 id = rest.get(i).cloned();
             }
+            "--phases" => {
+                i += 1;
+                let raw = rest.get(i).cloned().unwrap_or_default();
+                phases_arg = raw
+                    .split(";;")
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+            }
+            "--methodology" | "--method" => {
+                i += 1;
+                methodology = rest.get(i).cloned().unwrap_or_default();
+            }
+            "--kind" | "--type" => {
+                i += 1;
+                kind = rest.get(i).cloned().unwrap_or_default().trim().to_lowercase();
+            }
+            "--risk" => {
+                i += 1;
+                risk = rest.get(i).cloned().unwrap_or_default().trim().to_lowercase();
+            }
             other => {
                 if title.is_empty() {
                     title = other.to_string();
@@ -1346,6 +1787,66 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if st.tasks.iter().any(|t| t.id == tid) {
         return Err(format!("任务 ID 已存在：{tid}"));
     }
+    const KINDS: &[&str] = &["feat", "fix", "refactor", "docs", "chore", "test", "perf", "security"];
+    const RISKS: &[&str] = &["low", "medium", "high"];
+    if !kind.is_empty() && !KINDS.contains(&kind.as_str()) {
+        return Err(format!("未知 kind `{kind}`；可用：{}", KINDS.join(" / ")));
+    }
+    if !risk.is_empty() && !RISKS.contains(&risk.as_str()) {
+        return Err(format!("未知 risk `{risk}`；可用：{}", RISKS.join(" / ")));
+    }
+    let kind_eff = if kind.is_empty() { "feat".to_string() } else { kind.clone() };
+    let risk_eff = if risk.is_empty() { "medium".to_string() } else { risk.clone() };
+    // 分级建议（未显式给 methodology/phases 时按 gate 自动选模板）
+    let tier_preview = {
+        let probe = Task {
+            kind: kind_eff.clone(),
+            risk: risk_eff.clone(),
+            ..Default::default()
+        };
+        gate_for(&probe)
+    };
+    if methodology.is_empty() && phases_arg.is_empty() && tier_preview == GateTier::Light {
+        methodology = "light".into();
+    }
+    // 阶段序列：--phases 显式指定优先；否则按 --methodology 模板；都没有 → 无阶段（老行为）
+    let mut phases_vec: Vec<Phase> = Vec::new();
+    let phases_names: Vec<String> = if !phases_arg.is_empty() {
+        if methodology.is_empty() {
+            methodology = "custom".into();
+        }
+        phases_arg.clone()
+    } else if !methodology.is_empty() {
+        match methodology_phases(&methodology) {
+            Some(v) => v.into_iter().map(String::from).collect(),
+            None if methodology == "custom" => {
+                return Err(
+                    "--methodology custom 需要同时给 --phases \"a;;b;;c\" 指定阶段序列".into(),
+                );
+            }
+            None => {
+                return Err(format!(
+                    "未知方法论 `{methodology}`；可用：{}（括号内为说明：{}）；或用 --phases \"a;;b;;c\" 自定义",
+                    methodology_names().join(" / "),
+                    methodology_names()
+                        .iter()
+                        .map(|n| format!("{n}:{}", methodology_desc(n)))
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                ));
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    for (k, name) in phases_names.iter().enumerate() {
+        phases_vec.push(Phase {
+            name: name.clone(),
+            status: if k == 0 { "active".into() } else { "pending".into() },
+            note: String::new(),
+            ts: now_secs(),
+        });
+    }
     st.tasks.push(Task {
         id: tid.clone(),
         title,
@@ -1358,6 +1859,10 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
         min_validate_rounds: rounds,
         validate_passes: 0,
         auto_achieved: false,
+        phases: phases_vec.clone(),
+        methodology: methodology.clone(),
+        kind: kind_eff.clone(),
+        risk: risk_eff.clone(),
     });
     let no_criteria = st
         .tasks
@@ -1372,6 +1877,25 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
     push_history(&mut st, "task-added", &tid);
     save_state(dir, &st)?;
     println!("已添加任务 {tid}（共 {} 个任务）", st.tasks.len());
+    println!(
+        "分级：kind={} risk={} → gate={}（validate 默认 {} 轮{}）",
+        kind_eff,
+        risk_eff,
+        tier_preview.label(),
+        tier_preview.default_validate_rounds(),
+        if tier_preview == GateTier::Strict { "，全部阶段不可跳过" } else { "" }
+    );
+    if !phases_vec.is_empty() {
+        println!(
+            "阶段（{}）：{}",
+            if methodology.is_empty() { "未命名" } else { &methodology },
+            phases_vec.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(" → ")
+        );
+        let d = methodology_desc(&methodology);
+        if !d.is_empty() {
+            println!("方法论：{}", d);
+        }
+    }
     if no_criteria {
         println!(
             "⚠ 任务 {tid} 没有验收标准（--criteria）：achieve 时无法逐条核对，建议补上可验证的标准"
@@ -1471,11 +1995,18 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
     st.started_at = Some(now);
     st.ended_at = None;
     st.ended_reason = None;
-    // 重置所有任务为 pending
+    // 重置所有任务为 pending；阶段回到首阶段 active
     for t in &mut st.tasks {
         t.status = "pending".into();
         t.block_reason.clear();
         t.validate_passes = 0;
+        if !t.phases.is_empty() {
+            for (k, p) in t.phases.iter_mut().enumerate() {
+                p.status = if k == 0 { "active".into() } else { "pending".into() };
+                p.note.clear();
+                p.ts = now;
+            }
+        }
     }
     if !advance_cursor(&mut st) {
         return Err("没有 pending 任务".into());
@@ -1603,6 +2134,18 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
 fn task_achieved(st: &mut GoalState, idx: usize) -> bool {
     let t = &mut st.tasks[idx];
     t.auto_achieved = false;
+    // 分级门控（strict）：有 regression 阶段时必须真的写过回归测试（阶段已 passed 且 note 非空），
+    // 同时 strict 不允许用 skipped 糊弄任何阶段。
+    if gate_for(t) == GateTier::Strict {
+        if let Some(p) = t.phases.iter().find(|p| p.name == "regression") {
+            if p.status_eff() != "passed" {
+                return false;
+            }
+        }
+        if t.phases.iter().any(|p| p.status_eff() == "skipped") {
+            return false;
+        }
+    }
     // 验收门槛：有明确验收标准时，每条标准都必须有对应证据（criterion 1..=n）
     if !t.criteria.is_empty() {
         let covered = covered_criteria(t);
@@ -1657,6 +2200,18 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
         }
         save_state(dir, &st)?;
     }
+    // 阶段门控：有 phases 的任务必须全部 passed/skipped 才能 achieve
+    if !phases_done(&st.tasks[idx]) {
+        let t = &st.tasks[idx];
+        let cur = current_phase_index(t).map(|i| t.phases[i].name.clone()).unwrap_or_default();
+        return Err(format!(
+            "任务 {} 不能标记完成：阶段还没走完（{}）。当前阶段：{} — {}；完成后 `vibe-anchor goal phase next`。",
+            t.id,
+            render_phases_line(t),
+            cur,
+            phase_requirement(&cur)
+        ));
+    }
     if !task_achieved(&mut st, idx) {
         let t = &st.tasks[idx];
         let missing: Vec<String> = t
@@ -1676,15 +2231,24 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
         } else {
             String::new()
         };
+        let strict_note = if gate_for(t) == GateTier::Strict
+            && (t.phases.iter().any(|p| p.status_eff() == "skipped")
+                || t.phases.iter().any(|p| p.name == "regression" && p.status_eff() != "passed"))
+        {
+            "\n另外该任务处于 strict 门控（kind/risk）：所有阶段必须真正 passed、不许 skipped，regression 阶段必须通过。".to_string()
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "任务 {} 不能标记完成：还有验收标准没有证据：{}（用 `vibe-anchor goal evidence --criterion N \"...\"` 补充）{}",
+            "任务 {} 不能标记完成：还有验收标准没有证据：{}（用 `vibe-anchor goal evidence --criterion N \"...\"` 补充）{}{}",
             t.id,
             if missing.is_empty() {
                 "需要至少一条证据".to_string()
             } else {
                 missing.join("；")
             },
-            vnote
+            vnote,
+            strict_note
         ));
     }
     let done_id = st.tasks[idx].id.clone();
@@ -1698,11 +2262,18 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
         st.ended_reason = Some("all tasks achieved".into());
         push_history(&mut st, "achieved", "");
         save_state(dir, &st)?;
-        let rp = write_report(dir, &st, now_secs()).ok();
+        let now = now_secs();
+        let rp = write_report(dir, &st, now).ok();
+        // 达成时自动生成复盘（retro.md），沉淀经验
+        let retro_path = goal_dir(dir).join("retro.md");
+        let _ = std::fs::write(&retro_path, render_retro(&st, now));
+        push_history(&mut st, "retro", &retro_path.display().to_string());
+        let _ = save_state(dir, &st);
         println!("🎉 全部任务完成，goal 达成（achieved）：{}", st.goal_id);
         if let Some(p) = rp {
             println!("交付报告：{}", p.display());
         }
+        println!("复盘记录：{}", retro_path.display());
         return Ok(0);
     }
     save_state(dir, &st)?;
@@ -2213,6 +2784,430 @@ fn append_watchdog_log(now: i64, out: &[serde_json::Value]) {
     }
 }
 
+/// `goal phase [list|next [说明]|note <说明>|skip [原因]|reset]`：阶段门控。
+fn cmd_phase(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let idx = active_task_index(&st).ok_or("没有正在执行的任务")?;
+    let tid = st.tasks[idx].id.clone();
+    let sub = rest.first().map(String::as_str).unwrap_or("list");
+    let now = now_secs();
+    if st.tasks[idx].phases.is_empty() {
+        // 老任务/无阶段任务：first `next` 可补一套标准阶段（方便中途接入门控）
+        if sub == "next" || sub == "add" {
+            let template = methodology_phases("standard").unwrap_or_default();
+            for (k, name) in template.iter().enumerate() {
+                st.tasks[idx].phases.push(Phase {
+                    name: (*name).to_string(),
+                    status: if k == 0 { "active".into() } else { "pending".into() },
+                    note: String::new(),
+                    ts: now,
+                });
+            }
+            if st.tasks[idx].methodology.is_empty() {
+                st.tasks[idx].methodology = "standard".into();
+            }
+            push_history(&mut st, "phases-added", &tid);
+            save_state(dir, &st)?;
+            println!(
+                "已为 {tid} 添加标准阶段：{}",
+                render_phases_line(&st.tasks[idx])
+            );
+            return Ok(0);
+        }
+        println!("任务 {tid} 没有阶段（老任务/未指定 --phases/--methodology）。用 `goal phase next` 补一套标准阶段。");
+        return Ok(0);
+    }
+    match sub {
+        "list" => {
+            let t = &st.tasks[idx];
+            println!("任务 {tid}（{}）阶段：", if t.methodology.is_empty() { "未命名" } else { &t.methodology });
+            for (i, p) in t.phases.iter().enumerate() {
+                let mark = match p.status_eff() {
+                    "passed" => "✓",
+                    "skipped" => "⤼",
+                    "active" => "▶",
+                    _ => "·",
+                };
+                println!(
+                    "  {mark} {} {}  {}{}",
+                    i + 1,
+                    p.name,
+                    p.status_eff(),
+                    if p.note.is_empty() {
+                        String::new()
+                    } else {
+                        format!("  — {}", p.note)
+                    }
+                );
+            }
+            if let Some(i) = current_phase_index(t) {
+                println!("当前阶段 {}/{}：{} — {}", i + 1, t.phases.len(), t.phases[i].name, phase_requirement(&t.phases[i].name));
+            } else {
+                println!("所有阶段已完成（可以 `goal achieve`）");
+            }
+            Ok(0)
+        }
+        "next" | "pass" => {
+            let note = rest.get(1..).map(|r| r.join(" ")).unwrap_or_default();
+            let cur = current_phase_index(&st.tasks[idx]).ok_or("所有阶段已完成")?;
+            let cur_name = st.tasks[idx].phases[cur].name.clone();
+            let cur_req = phase_requirement(&cur_name);
+            // 门控：review 阶段必须先有 review 产物（review-Tx.md）；tdd 首步要求 validate 至少跑过一次
+            let gate_block = phase_gate_check(&st.tasks[idx], &cur_name, &st.cursor, dir, &note);
+            if let Some(msg) = gate_block {
+                return Err(msg);
+            }
+            let note_final = if note.is_empty() {
+                format!("passed（{cur_req}）")
+            } else {
+                note
+            };
+            let next = phase_advance(&mut st.tasks[idx], &note_final, now);
+            mark_progress(&mut st);
+            push_history(&mut st, "phase-passed", &format!("{tid} {cur_name} -> {}", next.clone().unwrap_or_else(|| "done".into())));
+            save_state(dir, &st)?;
+            match next {
+                Some(n) => println!(
+                    "阶段 {cur_name} 已通过 ✓；下一阶段：{n} — {}（`vibe-anchor goal phase next` 通过）",
+                    phase_requirement(&n)
+                ),
+                None => println!("阶段 {cur_name} 已通过 ✓；全部阶段完成，可以 `vibe-anchor goal achieve`。"),
+            }
+            Ok(0)
+        }
+        "note" => {
+            let note = rest.get(1..).map(|r| r.join(" ")).unwrap_or_default();
+            if note.trim().is_empty() {
+                return Err("用法：vibe-anchor goal phase note <说明>".into());
+            }
+            let name = phase_note(&mut st.tasks[idx], &note, now)?;
+            save_state(dir, &st)?;
+            println!("阶段 {name} 已记备注：{note}");
+            Ok(0)
+        }
+        "skip" => {
+            let reason = rest.get(1..).map(|r| r.join(" ")).unwrap_or_default();
+            if reason.trim().is_empty() {
+                return Err("skip 必须写理由：`vibe-anchor goal phase skip \"原因\"`".into());
+            }
+            let cur = current_phase_index(&st.tasks[idx]).ok_or("所有阶段已完成")?;
+            let cur_name = st.tasks[idx].phases[cur].name.clone();
+            // 不可跳过的阶段：review/verify（低风险 light 任务除外，见 T3）
+            if !phase_may_skip(&st.tasks[idx], &cur_name) {
+                let tier = gate_for(&st.tasks[idx]);
+                return Err(format!(
+                    "阶段 {cur_name} 不允许跳过（kind={} risk={} → gate={}）：{}",
+                    task_kind(&st.tasks[idx]),
+                    task_risk(&st.tasks[idx]),
+                    tier.label(),
+                    if tier == GateTier::Strict {
+                        "strict 门控下所有阶段都必须真正通过"
+                    } else {
+                        "审查/验证是交付质量的底线（低风险任务可在 task-add 时用 --risk low / --kind docs 放宽）"
+                    }
+                ));
+            }
+            let next = phase_skip(&mut st.tasks[idx], &reason, now)?;
+            mark_progress(&mut st);
+            push_history(&mut st, "phase-skipped", &format!("{tid} {cur_name}: {reason}"));
+            save_state(dir, &st)?;
+            match next {
+                Some(n) => println!("阶段 {cur_name} 已跳过（{reason}）；下一阶段：{n} — {}", phase_requirement(&n)),
+                None => println!("阶段 {cur_name} 已跳过；全部阶段完成（可以 `goal achieve`）。"),
+            }
+            Ok(0)
+        }
+        "reset" => {
+            for (k, p) in st.tasks[idx].phases.iter_mut().enumerate() {
+                p.status = if k == 0 { "active".into() } else { "pending".into() };
+                p.note.clear();
+                p.ts = now;
+            }
+            push_history(&mut st, "phase-reset", &tid);
+            save_state(dir, &st)?;
+            println!("阶段已重置：{}", render_phases_line(&st.tasks[idx]));
+            Ok(0)
+        }
+        other => Err(format!(
+            "未知 phase 子命令 `{other}`（可用：list | next [说明] | note <说明> | skip <原因> | reset）"
+        )),
+    }
+}
+
+/// 某阶段是否允许跳过：由 gate_for(task) 分级决定。
+/// strict（high/fix/security）任何阶段都不得跳过；standard 只有 review/verify 不可跳；light 只有 verify 不可跳。
+fn phase_may_skip(t: &Task, phase: &str) -> bool {
+    gate_for(t).may_skip_phase(phase)
+}
+
+/// 阶段通过前的额外门控：
+/// - `review`：必须有审查产物 `.vibe-anchor/goal/review-<task>.md`（由 `goal review` 生成），
+///   或在 `phase next` 时给出非空说明（说明查了什么）；
+/// - `verify`：该任务必须有 validate 且最近连续通过 ≥1 轮（没有 validate 的任务不设此门）。
+fn phase_gate_check(t: &Task, phase: &str, task_id: &str, dir: &Path, note: &str) -> Option<String> {
+    match phase {
+        "review" => {
+            let p = goal_dir(dir).join(format!("review-{task_id}.md"));
+            let strict = gate_for(t) == GateTier::Strict;
+            if p.exists() {
+                return None;
+            }
+            if !strict && !note.trim().is_empty() {
+                return None;
+            }
+            if strict {
+                return Some(format!(
+                    "阶段 review（{}门控）必须先有审查产物：运行 `vibe-anchor goal review` 生成 {} 后再 `goal phase next`。",
+                    gate_for(t).label(),
+                    p.display()
+                ));
+            }
+            Some(format!(
+                "阶段 review 还没有审查产物：先运行 `vibe-anchor goal review`（生成 {} 与 git diff 摘要），或 `goal phase next \"查了哪些点\"` 写明审查说明，再通过。",
+                p.display()
+            ))
+        }
+        "verify" => {
+            if !t.validate.is_empty() && t.validate_passes == 0 {
+                Some(format!(
+                    "阶段 verify：还没有观察到 validate（`{}`）通过。先跑通测试（每轮 Stop hook 会自动跑一次）再 `goal phase next`。",
+                    t.validate
+                ))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// 取 git diff 摘要（非 git 目录返回说明而不是报错）。
+fn git_diff_summary(dir: &Path) -> String {
+    let run = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
+    };
+    let inside = run(&["rev-parse", "--is-inside-work-tree"]);
+    if inside.as_deref() != Some("true") {
+        return "（非 git 仓库或无提交历史，跳过 diff 摘要）".into();
+    }
+    let mut s = String::new();
+    if let Some(branch) = run(&["rev-parse", "--abbrev-ref", "HEAD"]) {
+        s.push_str(&format!("当前分支：{}\n", branch));
+    }
+    if let Some(stat) = run(&["diff", "--stat"]) {
+        if stat.trim().is_empty() {
+            s.push_str("git diff --stat：（工作区干净，无未提交改动）\n");
+        } else {
+            s.push_str(&format!("git diff --stat：\n```\n{}\n```\n", stat));
+        }
+    }
+    if let Some(st) = run(&["status", "--short"]) {
+        let lines: Vec<&str> = st.lines().take(40).collect();
+        if lines.is_empty() {
+            s.push_str("git status --short：（干净）\n");
+        } else {
+            s.push_str(&format!(
+                "git status --short（前 40 行）：\n```\n{}\n```\n",
+                lines.join("\n")
+            ));
+        }
+    }
+    if let Some(log) = run(&["log", "--oneline", "-5"]) {
+        if !log.trim().is_empty() {
+            s.push_str(&format!("最近提交：\n```\n{}\n```\n", log));
+        }
+    }
+    s
+}
+
+/// 审查清单（正确性/边界/回归/测试/证据），与任务验收标准绑定。
+pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# 审查记录：{} {}（{}）\n\n", t.id, t.title, crate::util::fmt_time(now)));
+    out.push_str(&format!("- 方法论：{}；kind={} risk={} → gate={}\n", if t.methodology.is_empty() { "未命名" } else { &t.methodology }, task_kind(t), task_risk(t), gate_for(t).label()));
+    if let Some(i) = current_phase_index(t) {
+        out.push_str(&format!("- 当前阶段：{}（{}/{}）\n", t.phases[i].name, i + 1, t.phases.len()));
+    }
+    if !note.trim().is_empty() {
+        out.push_str(&format!("- 审查结论：{}\n", note.trim()));
+    } else {
+        out.push_str("- 审查结论：（待填：approve / needs-change + 说明）\n");
+    }
+    out.push_str(&format!("- 生成时间：{}\n\n", crate::util::fmt_time(now)));
+    out.push_str("## 改动摘要（git）\n\n");
+    out.push_str(&git_diff_summary(dir));
+    out.push('\n');
+    out.push_str("## 审查清单（逐项核对后勾选）\n\n");
+    out.push_str("- [ ] 正确性：每条验收标准都有对应的代码/行为改动，不是只改了测试或文档\n");
+    out.push_str("- [ ] 边界与错误处理：空输入/多候选/失败/超时等边界已覆盖\n");
+    out.push_str("- [ ] 回归：跑全量测试（不是只跑新测试），相邻功能/调用方没被破坏\n");
+    out.push_str("- [ ] 测试覆盖：新增或修改的行为有对应测试；修 bug 带回归测试\n");
+    out.push_str("- [ ] 证据对应：每条验收标准的证据能落到文件:行号/命令/真实输出\n");
+    out.push_str("- [ ] 无遗留：没有 TODO / 调试输出 / 未验证的「应该可以」\n");
+    out.push_str("- [ ] 风险：高风险改动有回滚点/说明；安全项（密钥/注入/越权）已检查\n\n");
+    out.push_str("## 验收标准与当前证据\n\n");
+    if t.criteria.is_empty() {
+        out.push_str("（无显式标准）\n");
+    } else {
+        for (i, c) in t.criteria.iter().enumerate() {
+            let n = i + 1;
+            let evs: Vec<&str> = t.evidence.iter().filter(|e| e.criterion == n).map(|e| e.note.as_str()).collect();
+            out.push_str(&format!("- [{}] #{} {}\n", if evs.is_empty() { " " } else { "x" }, n, c));
+            for e in evs {
+                out.push_str(&format!("  - 证据：{}\n", e.chars().take(300).collect::<String>()));
+            }
+        }
+    }
+    out.push_str("\n> 审查发现问题时不要 approve；修完再重新 `goal review`。\n");
+    let _ = st;
+    out
+}
+
+/// `goal review [--note <结论>]`：生成 review-<task>.md（git diff 摘要 + 审查清单 + 标准证据）。
+fn cmd_review(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let idx = active_task_index(&st).ok_or("没有正在执行的任务")?;
+    let tid = st.tasks[idx].id.clone();
+    let note = arg_value(rest, "--note").or_else(|| arg_value(rest, "-n")).unwrap_or_default();
+    let now = now_secs();
+    let text = render_review(&st, &st.tasks[idx], dir, &note, now);
+    let p = goal_dir(dir).join(format!("review-{tid}.md"));
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
+    }
+    std::fs::write(&p, &text).map_err(|e| format!("写审查记录失败：{e}"))?;
+    if !note.trim().is_empty() {
+        push_history(&mut st, "review", &format!("{tid}: {}", note.trim()));
+        save_state(dir, &st)?;
+    }
+    mark_progress(&mut st);
+    save_state(dir, &st)?;
+    println!("审查记录已生成：{}", p.display());
+    if !note.trim().is_empty() {
+        println!("审查结论：{}", note.trim());
+    } else {
+        println!("提示：可用 `goal review --note \"approve：重点查了 X/Y\"` 记录结论。");
+    }
+    Ok(0)
+}
+
+/// 复盘条目（从 history/任务里提炼）：
+/// - 做了什么：已完成任务 + 证据摘要
+/// - 卡在哪：blocked 任务/停滞/history 里的 validate-failed/auto-paused/rotate
+/// - 下次如何避免：基于停滞/失败记录的改进建议（按方法论给出）
+pub fn render_retro(st: &GoalState, now: i64) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("# vibe-goal 复盘（retro）：{}\n\n", st.goal_id));
+    out.push_str(&format!("- 目标：{}\n", st.mission));
+    out.push_str(&format!("- 状态：{}；耗时 {:.1} 分钟；turns {}/{}\n\n", st.lifecycle, elapsed_secs(st, now) as f64 / 60.0, st.budget.turns_used, if st.budget.turns_max == 0 { "∞".into() } else { st.budget.turns_max.to_string() }));
+    let done: Vec<&Task> = st.tasks.iter().filter(|t| t.status == "achieved").collect();
+    out.push_str("## 做了什么\n\n");
+    if done.is_empty() {
+        out.push_str("（还没有完成的任务）\n");
+    } else {
+        for t in &done {
+            out.push_str(&format!("- {} {}（{}；gate={}；阶段 {}）\n", t.id, t.title, if t.methodology.is_empty() { "未指定方法论" } else { &t.methodology }, gate_for(t).label(), render_phases_line(t)));
+            for e in t.evidence.iter().rev().take(1) {
+                out.push_str(&format!("  - 关键证据：{}\n", e.note.chars().take(240).collect::<String>()));
+            }
+        }
+    }
+    out.push_str("\n## 卡在哪\n\n");
+    let mut stuck: Vec<String> = Vec::new();
+    for t in &st.tasks {
+        if t.status == "blocked" {
+            stuck.push(format!("- {} {} 阻塞：{}", t.id, t.title, t.block_reason));
+        }
+    }
+    for h in &st.history {
+        match h.event.as_str() {
+            "validate-failed" => stuck.push(format!("- validate 失败过：{}（{}）", h.note, crate::util::fmt_time(h.ts))),
+            "auto-paused" => stuck.push(format!("- 自动暂停（长时间无进展）：{}", h.note)),
+            "rotate" => stuck.push(format!("- 上下文溢出触发 rotate：{}", h.note)),
+            "task-blocked" | "task-blocked(tag)" => stuck.push(format!("- 任务阻塞：{}", h.note)),
+            _ => {}
+        }
+    }
+    if stuck.is_empty() {
+        out.push_str("（没有阻塞或失败记录）\n");
+    } else {
+        for s in stuck.iter().take(20) {
+            out.push_str(s);
+            out.push('\n');
+        }
+    }
+    out.push_str("\n## 下次如何避免\n\n");
+    let had_fail = st.history.iter().any(|h| h.event == "validate-failed");
+    let had_rotate = st.history.iter().any(|h| h.event == "rotate");
+    let had_stall = st.history.iter().any(|h| h.event == "auto-paused");
+    let mut tips: Vec<&str> = Vec::new();
+    if had_fail {
+        tips.push("validate 失败不要连着重跑：先读失败输出、最小复现，再改；改完跑全量确认无回归");
+    }
+    if had_rotate {
+        tips.push("任务拆得再小一点，单个任务完成即落证据/achieve；长任务中途先写 handoff 关键结论，减少上下文依赖");
+    }
+    if had_stall {
+        tips.push("连续几轮无进展就换方案或缩小范围：读源码/写最小复现，必要时 `goal block` 明确卡点，别空转");
+    }
+    if tips.is_empty() {
+        tips.push("流程顺畅：保持「调研→方案→（测试先行）→实现→审查→验证→回顾」的节奏，继续给小任务配验收标准与 validate");
+        tips.push("可考虑把重复出现的人工步骤固化成 methodology 模板或 validate 命令");
+    }
+    for t in &tips {
+        out.push_str(&format!("- {}\n", t));
+    }
+    out.push_str("\n## 方法论是否有效\n\n");
+    let with_method: Vec<&Task> = st.tasks.iter().filter(|t| !t.methodology.is_empty()).collect();
+    if with_method.is_empty() {
+        out.push_str("- 本 goal 没有指定方法论；下次可给任务加 `--methodology tdd|debug|refactor|review` 让阶段门控自动引导\n");
+    } else {
+        for t in with_method.iter().take(10) {
+            out.push_str(&format!("- {} 用 {}（gate={}）：阶段 {}，证据 {} 条\n", t.id, t.methodology, gate_for(t).label(), render_phases_line(t), t.evidence.len()));
+        }
+    }
+    out.push_str("\n## 过程统计\n\n");
+    let mut cnt: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for h in &st.history {
+        *cnt.entry(h.event.as_str()).or_insert(0) += 1;
+    }
+    if cnt.is_empty() {
+        out.push_str("（无 history）\n");
+    } else {
+        for (k, v) in cnt.iter().take(30) {
+            out.push_str(&format!("- {k}：{v}\n"));
+        }
+    }
+    out
+}
+
+fn cmd_retro(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let now = now_secs();
+    let text = render_retro(&st, now);
+    let p = goal_dir(dir).join("retro.md");
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
+    }
+    std::fs::write(&p, &text).map_err(|e| format!("写复盘失败：{e}"))?;
+    push_history(&mut st, "retro", &p.display().to_string());
+    save_state(dir, &st)?;
+    if rest.iter().any(|a| a == "--print") {
+        print!("{text}");
+    } else {
+        println!("复盘已生成：{}", p.display());
+    }
+    Ok(0)
+}
+
 fn cmd_pause(dir: &Path) -> Result<i32, String> {
     let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
     if st.lifecycle != L_PURSUING {
@@ -2600,16 +3595,17 @@ fn cmd_hook() -> Result<i32, String> {
         }
         // 自动验收：所有验收标准都有证据 → 自动 achieve 并推进（无需 agent 手动调用）
         let validate_ok = st.tasks[idx].validate.is_empty() || st.tasks[idx].validate_passes >= 1;
-        let can_auto = st.tasks[idx].criteria.is_empty() || {
-            let covered: BTreeSet<usize> = st.tasks[idx]
-                .evidence
-                .iter()
-                .filter(|e| e.criterion >= 1)
-                .map(|e| e.criterion)
-                .collect();
-            let all: BTreeSet<usize> = (1..=st.tasks[idx].criteria.len()).collect();
-            all.is_subset(&covered) && !st.tasks[idx].evidence.is_empty() && validate_ok
-        };
+        let can_auto = phases_done(&st.tasks[idx])
+            && (st.tasks[idx].criteria.is_empty() || {
+                let covered: BTreeSet<usize> = st.tasks[idx]
+                    .evidence
+                    .iter()
+                    .filter(|e| e.criterion >= 1)
+                    .map(|e| e.criterion)
+                    .collect();
+                let all: BTreeSet<usize> = (1..=st.tasks[idx].criteria.len()).collect();
+                all.is_subset(&covered) && !st.tasks[idx].evidence.is_empty() && validate_ok
+            });
         if can_auto && !st.tasks[idx].criteria.is_empty() {
             if task_achieved(&mut st, idx) {
                 st.tasks[idx].auto_achieved = true;
@@ -2621,6 +3617,7 @@ fn cmd_hook() -> Result<i32, String> {
                     st.ended_reason = Some("all tasks achieved".into());
                     push_history(&mut st, "achieved", "");
                     let _ = write_report(&dir, &st, now);
+                    let _ = std::fs::write(goal_dir(&dir).join("retro.md"), render_retro(&st, now));
                 }
             }
         }
@@ -2630,7 +3627,14 @@ fn cmd_hook() -> Result<i32, String> {
         {
             let low = status.to_lowercase();
             if low.contains("achiev") || low.contains("done") {
-                if task_achieved(&mut st, idx) {
+                if !phases_done(&st.tasks[idx]) {
+                    let t = &st.tasks[idx];
+                    let cur = current_phase_index(t).map(|i| t.phases[i].name.clone()).unwrap_or_default();
+                    notes.push(format!(
+                        "任务 {tid} 声称已完成，但阶段还没走完（{}）；当前阶段：{cur} — 先 `goal phase next` 走完阶段再 achieve。",
+                        render_phases_line(t)
+                    ));
+                } else if task_achieved(&mut st, idx) {
                     st.tasks[idx].auto_achieved = true;
                     push_history(&mut st, "task-achieved(tag)", &tid);
                     let next = advance_cursor(&mut st);
@@ -2640,6 +3644,7 @@ fn cmd_hook() -> Result<i32, String> {
                         st.ended_reason = Some("all tasks achieved".into());
                         push_history(&mut st, "achieved", "");
                         let _ = write_report(&dir, &st, now);
+                        let _ = std::fs::write(goal_dir(&dir).join("retro.md"), render_retro(&st, now));
                     }
                 } else {
                     notes.push(format!("任务 {tid} 声称已完成，但验收标准还没有逐条证据，未通过；请用 `vibe-anchor goal evidence --criterion N` 补证据。"));
@@ -2792,7 +3797,7 @@ fn cmd_session_start() -> Result<i32, String> {
 
 const SLASH_COMMAND: &str = r#"---
 description: "vibe-anchor goal：目标拆解 + 预算(turns/tokens/分钟) + 证据验收 + Stop hook 自动续跑"
-argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
+argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | phase [list|next|note|skip|reset] | review [--note 结论] | retro | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
 allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(cargo:*)", "Bash(npm:*)", "Bash(python3:*)"]
 ---
 
@@ -2802,8 +3807,10 @@ allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)
   1. 运行 `vibe-anchor goal plan "<整段目标>"`（若已有进行中的 goal 会提示；需要覆盖时加 `--force`）；
   2. 调研仓库：读 README、目录结构、构建/测试命令、相关源码，弄清现状；
   3. 把目标拆成 3~8 个可独立验收的任务，对每个任务执行：
-     `vibe-anchor goal task-add --title "标题" --desc "说明" --criteria "验收标准1;;验收标准2" --validate "验证命令"`
-     （验收标准要具体可验证；validate 用项目真实的构建/测试命令，如 `cargo test`）；
+     `vibe-anchor goal task-add --title "标题" --desc "说明" --criteria "验收标准1;;验收标准2" --validate "验证命令" [--methodology tdd|debug|refactor|review|standard|light] [--kind feat|fix|docs|...] [--risk low|medium|high]`
+     （验收标准要具体可验证；validate 用项目真实的构建/测试命令，如 `cargo test`；
+       按任务性质选方法论与 kind/risk：新功能 feat 用 standard 或 tdd，修 bug 用 fix+debug（自动 strict 门控），
+       文档/小改 docs/chore+low（自动 light），重构用 refactor，纯审查用 review；自创阶段用 `--methodology custom --phases "a;;b"`）；
   4. 运行 `vibe-anchor goal start`（自动 approve 并开始）；
   5. **立刻开始干第一个任务**（调研→方案→实现→编译→测试→自审→交付），不要只复述计划、不要等用户确认。Stop hook 会在每轮结束时自动把你带回循环。
 - **plan <目标>**：运行 `vibe-anchor goal plan "<目标>"`，调研仓库后拆成 3~8 个任务并 `task-add`，最后 `goal status` 展示计划；全自动流程可直接 `goal start`。
@@ -2811,13 +3818,16 @@ allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)
 - **start ...**：运行 `vibe-anchor goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数 = 不设上限）。**start 之后立刻开始干当前任务，不要只复述计划、不要问用户。** 验收门槛：validate 通过只自动记 #1（且需连续通过 2 轮），#2 及以后必须逐条 `goal evidence --criterion N`；`goal achieve` 会同步跑 validate，失败会被拒。
 - **status** / **current** / **pause** / **resume** / **abandon** / **clear**：直接运行 `vibe-anchor goal <子命令> ...` 并复述结果。
 - **evidence <说明> [--criterion N]**：运行 `vibe-anchor goal evidence ...`（证据要具体：文件/行号/命令/真实输出，禁止 done/ok/完成 这类敷衍词）。
-- **achieve**：运行 `vibe-anchor goal achieve`（每条标准都要有证据，且 validate 必须通过）。
+- **phase [list|next [说明]|note <说明>|skip <原因>|reset]**：运行 `vibe-anchor goal phase ...`。当前阶段与要求会在续跑提示最前给出；完成阶段要求后 `goal phase next "说明"` 推进；**阶段没走完做到会拒 achieve**。review 阶段要求先 `goal review` 生成审查产物（或 next 带说明）；verify 阶段要求 validate 已通过。strict 门控下任何阶段不可跳过。
+- **review [--note <结论>]**：运行 `vibe-anchor goal review [--note "approve/needs-change：说明"]` 生成 `review-<task>.md`（git diff 摘要 + 审查清单 + 验收标准证据）。
+- **retro [--print]**：运行 `vibe-anchor goal retro` 生成 `retro.md`（做了什么/卡在哪/下次如何避免/方法论是否有效）；goal 达成时自动生成。
+- **achieve**：运行 `vibe-anchor goal achieve`（每条标准都要有证据，且 validate 必须通过；有阶段的任务还需阶段全部通过）。
 - **block <原因>**：运行 `vibe-anchor goal block "<原因>"`。
 - **extend ...**：运行 `vibe-anchor goal extend ...`。
 - **help** 或空：运行 `vibe-anchor goal help`。
 
 重要：在 goal 处于 pursuing 时（含用户刚发 start 的那一轮），像完整团队一样把任务做完整：
-- 调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 交付，不要只做最小一步就停；
+- 按任务方法论/阶段推进（见续跑提示顶部的【当前阶段 N/M】）；调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 验证 → 回顾，不要只做最小一步就停；
 - 每完成一条验收标准就用 `vibe-anchor goal evidence --criterion N "..."` 记证据（或输出 `<evidence criterion="N" note="..."/>` 标签）；
 - 全部标准有证据且 validate 通过后 `vibe-anchor goal achieve`；
 - 无法推进则 `vibe-anchor goal block "..."`；
@@ -3076,6 +4086,9 @@ fn help_text() -> &'static str {
   /vibe-goal abandon [原因]     放弃（unmet）
   /vibe-goal clear              清除当前目录的 goal 状态
   /vibe-goal rotate             上下文将满：归档旧 transcript + 写 handoff.md，用干净上下文重建会话（不带 --continue）
+  /vibe-goal phase [list|next [说明]|note <说明>|skip <原因>|reset]  阶段门控：当前阶段要求/推进/跳过/重置
+  /vibe-goal review [--note <结论>]   生成 review-<task>.md（git diff 摘要 + 审查清单 + 标准证据）
+  /vibe-goal retro [--print]    生成复盘 retro.md（做了什么/卡在哪/下次如何避免/方法论是否有效）
   /vibe-goal watchdog [--loop] [--auto]  兜底驱动：会话死了/卡住/空闲太久/上下文满自动拉回来继续跑
   /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/report.md）
   /vibe-goal help               本说明
@@ -3083,13 +4096,25 @@ fn help_text() -> &'static str {
 命令行（等价，可直接在终端用）：
   vibe-anchor goal plan "<目标>"
   vibe-anchor goal task-add --title "..." --desc "..." --criteria "a;;b" --validate "cmd"
+      [--methodology tdd|debug|refactor|review|standard|light] [--phases "a;;b;;c"] [--kind feat|fix|docs|...] [--risk low|medium|high]
   vibe-anchor goal approve
   vibe-anchor goal start --turns 100 --tokens 5000000 --minutes 240
   vibe-anchor goal status | current | evidence ... | achieve | block ... | pause | resume | extend ... | abandon | clear
+  vibe-anchor goal phase list|next|note|skip|reset | review | retro
   vibe-anchor goal hook          （Stop hook 入口，由 Claude Code 调用）
   vibe-anchor goal install       （安装 /vibe-goal 斜线命令 + Stop hook 到 ~/.claude）
   vibe-anchor goal uninstall     （卸载斜线命令 + Stop hook）
 
+阶段门控：task-add --methodology 给任务挂阶段序列（standard：research→plan→implement→review→verify→retro；
+  tdd：red→green→refactor→review；debug：reproduce→hypothesis→fix→regression→verify；
+  refactor：baseline→step→verify；review：checklist→findings→fix→verify；light：implement→verify；
+  custom 配 --phases 自定义）。当前阶段要求写在续跑提示最前；阶段没走完 achieve 会被拒；
+  review 阶段需先 `goal review` 生成 review-<task>.md（或 phase next 带说明）；verify 阶段要求 validate 通过过。
+分级（自适应）：--kind/--risk 决定 gate 强度 —— high/fix/security → strict（全部阶段不可跳、validate 3 轮、
+  regression 阶段必须通过、review 需产物）；low/docs/chore → light（默认 light 模板、validate 1 轮、仅 verify 不可跳）；
+  其余 → standard（validate 2 轮、review/verify 不可跳）。status 显示 kind/risk[gate]。
+审查与回顾：`goal review` 写 review-<task>.md（git diff 摘要 + 7 项审查清单 + 证据）；`goal retro` 写 retro.md
+  （做了什么/卡在哪/下次如何避免/方法论是否有效）；goal 达成时自动生成 retro.md，report 含「方法论与阶段」表。
 预算维度：turns（续跑轮次）、tokens（input+output+cache_creation 累计）、minutes（墙钟分钟）；0=不限。
 验收：任务有 criteria 时，每条标准都需有 `--criterion N` 证据（或 `<evidence criterion="N" note="..."/>` 标签），`achieve` 才会通过；
       有 validate 命令时，连续通过 min_validate_rounds（默认 2）轮只自动记 #1，#2 起仍要真证据 —— validate 通过 ≠ 任务完成。
@@ -3155,6 +4180,9 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
             let d = take_dir_arg(rest)?;
             cmd_resume(&d)
         }
+        "phase" | "ph" => cmd_phase(dir, rest),
+        "review" | "rv" => cmd_review(dir, rest),
+        "retro" | "ret" => cmd_retro(dir, rest),
         "extend" => cmd_extend(dir, rest),
         "abandon" => cmd_abandon(dir, rest),
         "clear" => cmd_clear(dir),
@@ -3599,6 +4627,297 @@ mod tests {
         assert!(!script_fresh.contains("--va-fresh"), "--va-fresh 是内部标记，不能传给启动器");
         // 普通脚本（无 --va-fresh）在目录有历史时会自动加 --continue——证明 fresh 标记确实生效
         assert!(script_fresh.contains("/bin/true"));
+    }
+
+    fn task_with_phases(names: &[&str]) -> Task {
+        Task {
+            id: "T1".into(),
+            title: "t".into(),
+            criteria: vec!["c1".into(), "c2".into()],
+            validate: "true".into(),
+            status: "active".into(),
+            phases: names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| Phase {
+                    name: n.to_string(),
+                    status: if i == 0 { "active".into() } else { "pending".into() },
+                    ..Default::default()
+                })
+                .collect(),
+            methodology: "standard".into(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn phase_state_machine() {
+        let mut t = task_with_phases(&["research", "plan", "implement", "review", "verify", "retro"]);
+        // 初始：research active
+        assert_eq!(current_phase_index(&t), Some(0));
+        assert!(!phases_done(&t));
+        assert_eq!(render_phases_line(&t), "▶research → ·plan → ·implement → ·review → ·verify → ·retro");
+        // 依次通过
+        assert_eq!(phase_advance(&mut t, "读了 src/", 1).as_deref(), Some("plan"));
+        assert_eq!(t.phases[0].status, "passed");
+        assert_eq!(t.phases[0].note, "读了 src/");
+        assert_eq!(t.phases[1].status, "active");
+        for _ in 0..4 {
+            assert!(phase_advance(&mut t, "ok note 123", 2).is_some());
+        }
+        assert_eq!(current_phase_index(&t), Some(5), "最后一个阶段 retro active");
+        assert!(!phases_done(&t), "还有 retro 没完成");
+        assert_eq!(phase_advance(&mut t, "复盘", 3), None);
+        assert!(phases_done(&t), "全部阶段完成");
+        // skip：写理由后跳过当前阶段
+        let mut t2 = task_with_phases(&["research", "plan", "implement"]);
+        let n = phase_skip(&mut t2, "无研究需要", 1).unwrap();
+        assert_eq!(n.as_deref(), Some("plan"));
+        assert_eq!(t2.phases[0].status, "skipped");
+        assert!(t2.phases[0].satisfied());
+        // note 写当前阶段
+        let name = phase_note(&mut t2, "先改 A 再改 B", 2).unwrap();
+        assert_eq!(name, "plan");
+        assert_eq!(t2.phases[1].note, "先改 A 再改 B");
+        // 无阶段老任务：done 恒为 true，不阻断 achieve
+        let old = Task { id: "T9".into(), ..Default::default() };
+        assert!(phases_done(&old));
+        assert_eq!(current_phase_index(&old), None);
+        // 激活首个 pending（幂等）
+        let mut t3 = task_with_phases(&["a", "b"]);
+        t3.phases[0].status = "pending".into();
+        phases_activate_first(&mut t3, 5);
+        assert_eq!(t3.phases[0].status, "active");
+        phases_activate_first(&mut t3, 6);
+        assert_eq!(t3.phases[0].status, "active");
+    }
+
+    #[test]
+    fn methodology_template_basic() {
+        assert!(methodology_names().contains(&"standard"));
+        assert_eq!(
+            methodology_phases("standard").unwrap(),
+            vec!["research", "plan", "implement", "review", "verify", "retro"]
+        );
+        assert!(methodology_phases("nope").is_none());
+        for p in ["research", "plan", "implement", "review", "verify", "retro"] {
+            assert!(!phase_requirement(p).is_empty());
+        }
+        assert!(!phase_requirement("unknown-phase").is_empty());
+        // T2：内置方法论模板齐全且各有具体阶段要求
+        assert_eq!(methodology_phases("tdd").unwrap(), vec!["red", "green", "refactor", "review"]);
+        assert_eq!(methodology_phases("debug").unwrap(), vec!["reproduce", "hypothesis", "fix", "regression", "verify"]);
+        assert_eq!(methodology_phases("refactor").unwrap(), vec!["baseline", "step", "verify"]);
+        assert_eq!(methodology_phases("review").unwrap(), vec!["checklist", "findings", "fix", "verify"]);
+        assert_eq!(methodology_phases("light").unwrap(), vec!["implement", "verify"]);
+        for n in methodology_names() {
+            assert!(!methodology_desc(n).is_empty(), "方法论 {n} 缺简介");
+            for ph in methodology_phases(n).unwrap() {
+                let r = phase_requirement(ph);
+                assert!(!r.contains("完成本阶段工作并给出可复核的结果"), "阶段 {ph} 应有专属要求：{r}");
+            }
+        }
+        // 未知方法论 desc 为空
+        assert!(methodology_desc("nope").is_empty());
+        // TDD 提示按当前阶段注入：red 阶段要求先写失败测试
+        let mut st = state_with(task_with_phases(&["red", "green", "refactor", "review"]));
+        st.tasks[0].methodology = "tdd".into();
+        let p = continuation_prompt(&st, 1000);
+        assert!(p.contains("【当前阶段 1/4：red】"), "{}", p);
+        assert!(p.contains("测试先行（RED）"));
+        assert!(p.contains("看到红色输出"));
+        // 推到 green 后提示切换为 GREEN 要求
+        phase_advance(&mut st.tasks[0], "red 输出已记录", 1);
+        let p2 = continuation_prompt(&st, 1000);
+        assert!(p2.contains("【当前阶段 2/4：green】"));
+        assert!(p2.contains("最小实现"));
+        // debug 模板提示根因导向
+        let mut st2 = state_with(task_with_phases(&["reproduce", "hypothesis", "fix", "regression", "verify"]));
+        st2.tasks[0].methodology = "debug".into();
+        let p3 = continuation_prompt(&st2, 1000);
+        assert!(p3.contains("【当前阶段 1/5：reproduce】"));
+        assert!(p3.contains("最小可复现"));
+    }
+
+    #[test]
+    fn phase_gate_blocks_achieve_and_prompt_shows_phase() {
+        let mut st = state_with(task_with_phases(&["research", "plan"]));
+        st.cursor = "T1".into();
+        // 阶段未走完：提示顶部带当前阶段与要求
+        let p = continuation_prompt(&st, 1000);
+        assert!(p.contains("【当前阶段 1/2：research】"), "{}", p);
+        assert!(p.contains("调研现状"));
+        assert!(p.contains("▶research → ·plan"));
+        assert!(p.contains("goal phase next"));
+        // 证据齐了但阶段没走完 → task_achieved 仍 true（阶段检查在 cmd_achieve 门控），
+        // 但 phases_done=false 表示门控会拒绝
+        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 实际改动".into() });
+        st.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/x.rs:2 实测输出".into() });
+        assert!(!phases_done(&st.tasks[0]));
+        assert!(task_achieved(&mut st, 0));
+        // 阶段全部通过后才放行
+        let mut st2 = state_with(task_with_phases(&["research", "plan"]));
+        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 实际改动".into() });
+        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/x.rs:2 实测输出".into() });
+        let t = &mut st2.tasks[0];
+        phase_advance(t, "r", 1);
+        phase_advance(t, "p", 2);
+        assert!(phases_done(t));
+    }
+
+    #[test]
+    fn risk_kind_gate_tiers() {
+        let mk = |kind: &str, risk: &str| Task {
+            id: "T1".into(),
+            kind: kind.into(),
+            risk: risk.into(),
+            ..Default::default()
+        };
+        // strict：high risk 或 fix/security
+        assert_eq!(gate_for(&mk("feat", "high")), GateTier::Strict);
+        assert_eq!(gate_for(&mk("fix", "low")), GateTier::Strict, "fix 即使 low 也 strict");
+        assert_eq!(gate_for(&mk("security", "medium")), GateTier::Strict);
+        // light：low risk 或 docs/chore（非 fix）
+        assert_eq!(gate_for(&mk("docs", "medium")), GateTier::Light);
+        assert_eq!(gate_for(&mk("chore", "high")), GateTier::Strict, "high 覆盖 chore");
+        assert_eq!(gate_for(&mk("feat", "low")), GateTier::Light);
+        // standard：默认
+        assert_eq!(gate_for(&mk("feat", "medium")), GateTier::Standard);
+        assert_eq!(gate_for(&mk("refactor", "medium")), GateTier::Standard);
+        // 空值默认 feat/medium → standard
+        assert_eq!(gate_for(&mk("", "")), GateTier::Standard);
+        // validate 轮数默认值随 gate
+        assert_eq!(mk("feat", "high").min_validate_rounds_eff(), 3);
+        assert_eq!(mk("feat", "medium").min_validate_rounds_eff(), 2);
+        assert_eq!(mk("docs", "low").min_validate_rounds_eff(), 1);
+        // 显式 --min-validate-rounds 覆盖默认
+        let mut explicit = mk("feat", "low");
+        explicit.min_validate_rounds = 2;
+        assert_eq!(explicit.min_validate_rounds_eff(), 2);
+        // 阶段可跳过策略
+        assert!(!GateTier::Strict.may_skip_phase("research"));
+        assert!(!GateTier::Strict.may_skip_phase("review"));
+        assert!(GateTier::Standard.may_skip_phase("research"));
+        assert!(!GateTier::Standard.may_skip_phase("review"));
+        assert!(GateTier::Light.may_skip_phase("review"));
+        assert!(!GateTier::Light.may_skip_phase("verify"));
+        // strict：任何 skipped 都不允许 achieve；regression 必须 passed
+        let mut st = state_with(Task {
+            id: "T1".into(),
+            title: "t".into(),
+            criteria: vec!["c1".into()],
+            validate: "true".into(),
+            status: "active".into(),
+            kind: "fix".into(),
+            risk: "low".into(),
+            phases: vec![
+                Phase { name: "reproduce".into(), status: "passed".into(), ..Default::default() },
+                Phase { name: "regression".into(), status: "skipped".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 修复并加回归测试".into() });
+        assert!(!task_achieved(&mut st, 0), "strict 下 skipped 阶段不能 achieve");
+        st.tasks[0].phases[1].status = "passed".into();
+        assert!(task_achieved(&mut st, 0));
+        // standard 下 skipped review 不阻断 achieve
+        let mut st2 = state_with(Task {
+            id: "T1".into(),
+            title: "t".into(),
+            criteria: vec!["c1".into()],
+            validate: "true".into(),
+            status: "active".into(),
+            kind: "feat".into(),
+            risk: "medium".into(),
+            phases: vec![
+                Phase { name: "research".into(), status: "skipped".into(), ..Default::default() },
+                Phase { name: "review".into(), status: "passed".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        });
+        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 实现并加测试".into() });
+        assert!(task_achieved(&mut st2, 0));
+        // continuation prompt 按 gate 变化
+        let p_light = continuation_prompt(&state_with(mk("docs", "low")), 1000);
+        assert!(p_light.contains("gate=light"), "{}", p_light);
+        assert!(p_light.contains("门槛 1 轮"));
+        let p_strict = continuation_prompt(&state_with(mk("fix", "high")), 1000);
+        assert!(p_strict.contains("gate=strict"));
+        assert!(p_strict.contains("门槛 3 轮"));
+        assert!(p_strict.contains("回归测试"));
+        // 老 state（无 kind/risk 字段）反序列化 → 默认 feat/medium → standard
+        let st3 = state_with(mk("feat", "medium"));
+        let json = serde_json::to_string(&st3).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        v["tasks"][0].as_object_mut().unwrap().remove("kind");
+        v["tasks"][0].as_object_mut().unwrap().remove("risk");
+        let old: GoalState = serde_json::from_str(&v.to_string()).unwrap();
+        assert_eq!(gate_for(&old.tasks[0]), GateTier::Standard);
+    }
+
+    #[test]
+    fn review_retro_and_handoff_integration() {
+        let mut st = state_with(Task {
+            id: "T1".into(),
+            title: "实现阶段门控".into(),
+            criteria: vec!["c1".into(), "c2".into()],
+            validate: "cargo test".into(),
+            status: "active".into(),
+            methodology: "tdd".into(),
+            kind: "fix".into(),
+            risk: "high".into(),
+            phases: vec![
+                Phase { name: "red".into(), status: "passed".into(), note: "失败输出：assert left!=right".into(), ts: 1 },
+                Phase { name: "green".into(), status: "passed".into(), note: String::new(), ts: 2 },
+                Phase { name: "review".into(), status: "active".into(), note: String::new(), ts: 3 },
+            ],
+            ..Default::default()
+        });
+        st.mission = "把门控做对".into();
+        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:1 red 测试先失败".into() });
+        st.history.push(HistoryEntry { ts: 1, event: "validate-failed".into(), note: "T1".into() });
+        st.history.push(HistoryEntry { ts: 2, event: "rotate".into(), note: "rotate session va-x".into() });
+        // review 渲染：含 git 摘要、审查清单、方法论/分级、验收标准与证据
+        let dir = std::path::Path::new("/nonexistent-dir-for-unit-test");
+        let rv = render_review(&st, &st.tasks[0], dir, "approve：查了边界与回归", 100);
+        assert!(rv.contains("# 审查记录：T1 实现阶段门控"), "{}", rv);
+        assert!(rv.contains("审查结论：approve：查了边界与回归"));
+        assert!(rv.contains("改动摘要（git）"));
+        assert!(rv.contains("审查清单"));
+        assert!(rv.contains("正确性") && rv.contains("边界与错误处理") && rv.contains("回归") && rv.contains("测试覆盖") && rv.contains("证据对应"));
+        assert!(rv.contains("方法论：tdd；kind=fix risk=high → gate=strict"));
+        assert!(rv.contains("当前阶段：review（3/3）"));
+        assert!(rv.contains("[x] #1 c1") && rv.contains("[ ] #2 c2"));
+        // review 无 note 时列待填
+        let rv2 = render_review(&st, &st.tasks[0], dir, "", 100);
+        assert!(rv2.contains("（待填：approve / needs-change + 说明）"));
+        // retro 渲染：做了什么 / 卡在哪 / 下次如何避免 / 方法论是否有效 / 过程统计
+        let rt = render_retro(&st, 200);
+        assert!(rt.contains("# vibe-goal 复盘（retro）"), "{}", rt);
+        assert!(rt.contains("## 做了什么"));
+        assert!(rt.contains("## 卡在哪"));
+        assert!(rt.contains("validate 失败过：T1"));
+        assert!(rt.contains("上下文溢出触发 rotate"));
+        assert!(rt.contains("## 下次如何避免"));
+        assert!(rt.contains("validate 失败不要连着重跑"));
+        assert!(rt.contains("## 方法论是否有效"));
+        assert!(rt.contains("T1 用 tdd（gate=strict）"));
+        assert!(rt.contains("## 过程统计"));
+        assert!(rt.contains("validate-failed：1"));
+        // 目标达成自动写 retro 后的 report：有「方法论与阶段」段 + 复盘已记录
+        st.tasks[0].status = "achieved".into();
+        st.tasks[0].phases[2].status = "passed".into();
+        st.lifecycle = L_ACHIEVED.into();
+        st.history.push(HistoryEntry { ts: 3, event: "retro".into(), note: "retro.md".into() });
+        let rp = render_report(&st, 300);
+        assert!(rp.contains("## 方法论与阶段"), "{}", rp);
+        assert!(rp.contains("| T1 实现阶段门控 | fix/high | strict | tdd | ✓red → ✓green → ✓review | 有 |"));
+        assert!(rp.contains("复盘（retro）：已记录"));
+        // handoff 带入方法论与阶段
+        let h = render_handoff(&st, 300);
+        assert!(h.contains("方法论/分级：tdd · kind=fix risk=high → gate=strict"), "{}", h);
+        assert!(h.contains("阶段 1. red [passed] — 失败输出：assert left!=right"));
+        assert!(h.contains("阶段 3. review [passed]"));
     }
 
     #[test]

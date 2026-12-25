@@ -127,9 +127,11 @@ vibe-anchor goal install          # 安装斜线命令 ~/.claude/commands/vibe-g
 #   /vibe-goal approve                    → 批准计划
 #   /vibe-goal start --turns 100 --tokens 5m --minutes 4h
 #   /vibe-goal status | current | evidence --criterion 1 "..." | achieve | block "原因" | pause | resume | extend --tokens 5m | abandon | clear
+#   /vibe-goal phase [list|next|note|skip|reset] | review [--note 结论] | retro
 # 命令行等价：
 vibe-anchor goal plan "目标"
-vibe-anchor goal task-add --title "..." --desc "..." --criteria "标准1;;标准2" --validate "cargo test"
+vibe-anchor goal task-add --title "..." --desc "..." --criteria "标准1;;标准2" --validate "cargo test" \
+    [--methodology tdd|debug|refactor|review|standard|light] [--phases "a;;b;;c"] [--kind feat|fix|docs|...] [--risk low|medium|high]
 vibe-anchor goal approve
 vibe-anchor goal start --turns 100 --tokens 5000000 --minutes 240
 vibe-anchor goal status
@@ -171,6 +173,13 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
   `goal report [--print]` 可随时生成/打印。
 - **自审清单与证据加固**：continuation prompt 带【自审清单】（逐条对照验收标准 / 回归检查跑全量测试 / 边界与错误处理 / 无遗留 TODO / 证据与标准一一对应可复核）；`goal evidence` 额外拒绝敷衍长句（「全部完成了，测试也通过了，没问题」）、重复单字符（`11111111`/`aaaaaaaa`）、无任何可复核锚点（<24 字且无路径/命令/数字）的证据。自动验收（tag/hook）的任务在 state 标 `auto_achieved`，`status` 显示 `[achieved/auto]`，交付报告标题同样标注，并新增「质量摘要」表（验收覆盖/证据条/validate 轮数/完成方式）与证据偏少时的复核提示。
 - **任务质量校验**：`task-add` 对无 criteria/validate 的任务给出警告；`goal start` 启动时检查并提示弱任务。
+- **阶段门控（方法论工作流）**：`task-add --methodology <名>` 给任务挂阶段序列，`--phases "a;;b;;c"` 自定义（方法名记为 custom）。内置模板：`standard`（research→plan→implement→review→verify→retro）、`tdd`（red→green→refactor→review）、`debug`（reproduce→hypothesis→fix→regression→verify）、`refactor`（baseline→step→verify）、`review`（checklist→findings→fix→verify）、`light`（implement→verify）。`goal phase list|next [说明]|note <说明>|skip <原因>|reset` 控制阶段：当前阶段与要求写在续跑提示最前；**阶段没走完 `achieve` 会被拒**（hook 自动验收和 `<task-status>achieved</task-status>` 标签同样受门控）；`review` 阶段需先 `goal review` 生成 `review-<task>.md`（或 next 带说明）；`verify` 阶段要求 validate 已通过。
+- **任务分级与自适应**：`--kind`（feat/fix/refactor/docs/chore/test/perf/security）与 `--risk`（low/medium/high）推导 gate 强度，不是一刀切：
+  - `strict`（risk=high 或 kind=fix/security）：所有阶段不可跳过、`regression` 阶段必须 passed、validate 默认 3 轮、review 必须有产物；
+  - `standard`（默认）：validate 2 轮，review/verify 不可跳；
+  - `light`（risk=low 或 kind=docs/chore，且未显式给 methodology）：自动用 light 模板、validate 默认 1 轮、仅 verify 不可跳。
+  `status` 每任务显示 `kind/risk[gate]`；`goal current` 显示 methodology/phases/当前阶段；`goal task-add` 输出分级与阶段。
+- **审查与回顾**：`goal review [--note "approve/needs-change：…"]` 生成 `.vibe-anchor/goal/review-<task>.md`（git diff/status 摘要 + 7 项审查清单 + 验收标准与证据）；`goal retro [--print]` 生成 `.vibe-anchor/goal/retro.md`（做了什么/卡在哪/下次如何避免/方法论是否有效/过程统计）；goal 达成时自动生成 retro；`report.md` 增加「方法论与阶段」表；`handoff.md` 带入方法论、分级与逐阶段进度。
 - `vibe-anchor goal uninstall` 可移除斜线命令与 Stop hook（Stop 与 SessionStart 一起清）。
 
 ### 除了 /goal，让 Claude Code 持续工作的其他手段
