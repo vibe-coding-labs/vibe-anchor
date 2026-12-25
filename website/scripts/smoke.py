@@ -6,7 +6,7 @@ import sys
 from playwright.async_api import async_playwright
 
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:41734/vibe-anchor/"
-EXPECT_SECTIONS = ["problem", "capabilities", "goal", "methodology", "tools", "compare", "matrix", "quickstart"]
+EXPECT_SECTIONS = ["problem", "capabilities", "usecases", "goal", "methodology", "tools", "compare", "matrix", "quickstart", "cheatsheet", "faq"]
 
 
 async def main() -> int:

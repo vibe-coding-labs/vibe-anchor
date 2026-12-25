@@ -24,6 +24,7 @@ GitHub Actions workflow：`.github/workflows/deploy-website.yml`（push main 且
 |---|---|---|
 | 首屏 | `sections/Hero.tsx` + `components/TerminalDemo.tsx` | 一句话价值 + 安装命令复制 + **终端动画**（列表/接管/断线重连循环） |
 | 解决什么 | `sections/Problem.tsx` | 6 个痛点卡（断线/不敢关/多会话/卡死空转/上下文爆/假验收） |
+| 使用场景 | `sections/UseCases.tsx` | 4 个场景（过夜长任务/多项目并行/SSH 偶断/多工具混用） |
 | 核心能力 | `sections/Capabilities.tsx` + `components/SshDemo.tsx` | **SSH 断线→tmux 续跑→重连接管**时序动画 + 6 张能力卡 |
 | Goal 闭环 | `sections/GoalSection.tsx` + `components/GoalDemo.tsx` | **任务阶段/validate/证据/achieve 闭环动画** + 6 个支柱 |
 | 方法论与分级 | `sections/MethodologySection.tsx` | 6 套方法论模板 Tabs + strict/standard/light 三档门控规则 |
@@ -31,6 +32,8 @@ GitHub Actions workflow：`.github/workflows/deploy-website.yml`（push main 且
 | 价值对比 | `sections/ValueCompare.tsx` | 9 行「裸跑 vs vibe-anchor」对比表 + 4 张「还能展现的价值」卡 |
 | 功能矩阵 | `sections/FeatureMatrix.tsx` | 14 行能力×命令×说明表 |
 | 快速开始 | `sections/QuickStart.tsx` | 安装/新会话/裸目标/goal 命令片段（可复制） |
+| 命令速查 | `sections/CommandCheatsheet.tsx` | 16 条常用命令分组（开工/协同/Goal/排障） |
+| 常见问题 | `sections/Faq.tsx` | 6 个 FAQ 折叠面板（tmux 区别/抢占/上下文/retrying/工具/安全） |
 
 ## 动画与约束
 

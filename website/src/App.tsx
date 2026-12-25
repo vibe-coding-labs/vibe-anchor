@@ -5,6 +5,9 @@ import Problem from './sections/Problem';
 import Capabilities from './sections/Capabilities';
 import GoalSection from './sections/GoalSection';
 import MethodologySection from './sections/MethodologySection';
+import UseCases from './sections/UseCases';
+import Faq from './sections/Faq';
+import CommandCheatsheet from './sections/CommandCheatsheet';
 import ToolsSection from './sections/ToolsSection';
 import ValueCompare from './sections/ValueCompare';
 import FeatureMatrix from './sections/FeatureMatrix';
@@ -43,11 +46,13 @@ export default function App() {
           <nav className="site-nav">
             <a href="#problem">解决什么</a>
             <a href="#capabilities">核心能力</a>
+            <a href="#usecases">场景</a>
             <a href="#goal">Goal 闭环</a>
             <a href="#methodology">方法论</a>
             <a href="#tools">支持的工具</a>
             <a href="#compare">价值对比</a>
             <a href="#quickstart">快速开始</a>
+            <a href="#faq">FAQ</a>
           </nav>
         </div>
       </Header>
@@ -56,12 +61,15 @@ export default function App() {
         <Hero />
         <Problem />
         <Capabilities />
+        <UseCases />
         <GoalSection />
         <MethodologySection />
         <ToolsSection />
         <ValueCompare />
         <FeatureMatrix />
         <QuickStart />
+        <CommandCheatsheet />
+        <Faq />
       </Content>
       <Footer />
       <Anchor
@@ -71,12 +79,15 @@ export default function App() {
         items={[
           { key: 'problem', href: '#problem', title: '解决什么' },
           { key: 'capabilities', href: '#capabilities', title: '核心能力' },
+          { key: 'usecases', href: '#usecases', title: '使用场景' },
           { key: 'goal', href: '#goal', title: 'Goal 闭环' },
           { key: 'methodology', href: '#methodology', title: '方法论' },
           { key: 'tools', href: '#tools', title: '支持工具' },
           { key: 'compare', href: '#compare', title: '价值对比' },
           { key: 'matrix', href: '#matrix', title: '功能矩阵' },
           { key: 'quickstart', href: '#quickstart', title: '快速开始' },
+          { key: 'cheatsheet', href: '#cheatsheet', title: '命令速查' },
+          { key: 'faq', href: '#faq', title: 'FAQ' },
         ]}
       />
     </Layout>
