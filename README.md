@@ -129,7 +129,7 @@ vibe-anchor goal install          # 安装斜线命令 ~/.claude/commands/vibe-g
 #   /vibe-goal approve                    → 批准计划
 #   /vibe-goal start --turns 100 --tokens 5m --minutes 4h
 #   /vibe-goal status | current | evidence --criterion 1 "..." | achieve | block "原因" | pause | resume | extend --tokens 5m | abandon | clear
-#   /vibe-goal phase [list|next|note|skip|reset] | review [--note 结论] | retro
+#   /vibe-goal phase [list|next|note|skip|reset] | review [--note 结论] | retro | verify | audit
 # 命令行等价：
 vibe-anchor goal plan "目标"
 vibe-anchor goal task-add --title "..." --desc "..." --criteria "标准1;;标准2" --validate "cargo test" \
@@ -182,6 +182,9 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
   - `light`（risk=low 或 kind=docs/chore，且未显式给 methodology）：自动用 light 模板、validate 默认 1 轮、仅 verify 不可跳。
   `status` 每任务显示 `kind/risk[gate]`；`goal current` 显示 methodology/phases/当前阶段；`goal task-add` 输出分级与阶段。
 - **审查与回顾**：`goal review [--note "approve/needs-change：…"]` 生成 `.vibe-anchor/goal/review-<task>.md`（git diff/status 摘要 + 7 项审查清单 + 验收标准与证据）；`goal retro [--print]` 生成 `.vibe-anchor/goal/retro.md`（做了什么/卡在哪/下次如何避免/方法论是否有效/过程统计）；goal 达成时自动生成 retro；`report.md` 增加「方法论与阶段」表；`handoff.md` 带入方法论、分级与逐阶段进度。
+- **预算真计量**：`tokens` 统计 `input+output+cache_creation+cache_read`（cache_read 通常是最大头）；goal start 时用该项目最新 transcript 定基线（不把 start 前历史算进预算）；续跑提示/`status` 显示三轴百分比，任一 ≥80% 加【预算将尽】强提示；`watchdog` 对已耗尽预算的 pursuing goal 自动置 `budget-limited`；`extend` 后重新按新预算评估（仍有轴耗尽会报错说明还差哪轴）。
+- **validate 高质量门禁**：`achieve`（人工与 hook 自动验收同门槛）要求 validate **连续通过** `min_validate_rounds` 轮（默认 2；strict 3 / light 1），跑一次不行；validate 默认超时 **120s**（`GOAL_VALIDATE_TIMEOUT` 可覆盖，超时杀整个进程组按失败算）；失败时把末尾错误输出写进 `Task.last_validate_error` 并在续跑提示显示【validate 上次失败】；`goal install` 会把 Stop hook timeout 升到 130s（旧 15s 会误杀慢测试）。
+- **审查新鲜度 & 验收自检**：`goal review` 记录工作区改动指纹；review 之后代码再改 → `phase next` 在 review 阶段被拒，要求重新 review；`goal verify [--task Tx]` 输出逐项 PASS/FAIL（阶段/证据/validate/审查产物/strict 门控，不改状态）；证据里提到的文件路径不存在时给警告；`goal audit [--json]` 输出运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工）并写 `audit.json`，`report.md` 含「验收自检」「预算与运行审计」段。
 - `vibe-anchor goal uninstall` 可移除斜线命令与 Stop hook（Stop 与 SessionStart 一起清）。
 
 ### 除了 /goal，让 Claude Code 持续工作的其他手段

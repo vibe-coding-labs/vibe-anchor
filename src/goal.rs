@@ -173,6 +173,9 @@ pub struct Task {
     /// 风险级别：low / medium / high（空 = medium）
     #[serde(default = "default_risk")]
     pub risk: String,
+    /// 最近一次 validate 失败的错误摘要（末尾几行；通过后清空）
+    #[serde(default)]
+    pub last_validate_error: String,
 }
 
 fn default_kind() -> String {
@@ -516,6 +519,26 @@ pub fn covered_criteria(t: &Task) -> BTreeSet<usize> {
         .filter(|e| e.criterion >= 1)
         .map(|e| e.criterion)
         .collect()
+}
+
+/// validate 轮数门禁（纯函数，便于单测）：
+/// 有 validate 且有验收标准时，必须连续通过 min_validate_rounds_eff() 轮才允许 achieve；
+/// 返回 None = 放行，Some(说明) = 拒绝。
+pub fn validate_rounds_gate(t: &Task) -> Option<String> {
+    if t.validate.is_empty() || t.criteria.is_empty() {
+        return None;
+    }
+    let need = t.min_validate_rounds_eff();
+    let have = t.validate_passes;
+    if have >= need {
+        return None;
+    }
+    Some(format!(
+        "validate（`{}`）只连续通过 {have}/{need} 轮（还差 {} 轮）。每轮 Stop hook 会自动跑一次 validate，再推进 {} 轮后即可 achieve。",
+        t.validate,
+        need - have,
+        need - have
+    ))
 }
 
 /// 把一次 validate 结果应用到任务上。
@@ -868,6 +891,21 @@ pub fn parse_minutes(s: &str) -> Result<u64, String> {
     }
 }
 
+/// 规范的预算耗尽判定：返回 (轴名, 可读说明)。轴顺序 turns → tokens → minutes。
+pub fn budget_exhausted_detail(st: &GoalState, now: i64) -> Option<(&'static str, String)> {
+    let axis = budget_exhausted(st, now)?;
+    let detail = format!(
+        "budget exhausted: {axis} (turns {}/{}, tokens {}/{}, minutes {}/{})",
+        st.budget.turns_used,
+        st.budget.turns_max,
+        st.budget.tokens_used,
+        st.budget.tokens_max,
+        elapsed_secs(st, now) / 60,
+        st.budget.minutes_max
+    );
+    Some((axis, detail))
+}
+
 pub fn elapsed_secs(st: &GoalState, now: i64) -> i64 {
     let start = st.budget.started_at;
     if start <= 0 {
@@ -899,6 +937,39 @@ pub fn budget_exhausted(st: &GoalState, now: i64) -> Option<&'static str> {
         return Some("tokens");
     }
     if b.minutes_max > 0 && elapsed_secs(st, now) >= (b.minutes_max as i64) * 60 {
+        return Some("minutes");
+    }
+    None
+}
+
+/// 预算各轴的已用百分比（0-100+）；上限为 0（不限）返回 None。
+pub fn budget_pct(st: &GoalState, now: i64) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let b = &st.budget;
+    let p = |used: u64, max: u64| -> Option<u64> {
+        if max == 0 {
+            None
+        } else {
+            Some(used.saturating_mul(100) / max)
+        }
+    };
+    (
+        p(b.turns_used, b.turns_max),
+        p(b.tokens_used, b.tokens_max),
+        p(elapsed_secs(st, now).max(0) as u64, b.minutes_max.saturating_mul(60)),
+    )
+}
+
+/// 预算是否进入「将尽」区间（任一有限轴 ≥ 阈值，默认 80%）。
+pub const BUDGET_WARN_PCT: u64 = 80;
+pub fn budget_nearing_limit(st: &GoalState, now: i64) -> Option<&'static str> {
+    let (t, k, m) = budget_pct(st, now);
+    if t.map(|x| x >= BUDGET_WARN_PCT).unwrap_or(false) {
+        return Some("turns");
+    }
+    if k.map(|x| x >= BUDGET_WARN_PCT).unwrap_or(false) {
+        return Some("tokens");
+    }
+    if m.map(|x| x >= BUDGET_WARN_PCT).unwrap_or(false) {
         return Some("minutes");
     }
     None
@@ -983,6 +1054,23 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
         }
         out.push('\n');
     }
+    // 验收自检：每任务的阶段/证据/validate/strict 状态（不改状态、纯函数化；磁盘相关的 review 检查在 `goal verify`）
+    out.push_str("## 验收自检\n\n");
+    for (i, t) in st.tasks.iter().enumerate() {
+        let items = static_verify_checks(st, i);
+        out.push_str(&format!(
+            "- {} {}：{}\n",
+            t.id,
+            t.title.chars().take(30).collect::<String>(),
+            items
+                .iter()
+                .map(|it| format!("{} {} {}", if it.pass { "✓" } else { "✗" }, it.name, if it.pass { "" } else { "—" }))
+                .collect::<Vec<_>>()
+                .join(" | ")
+                .trim_end_matches(" —")
+        ));
+    }
+    out.push('\n');
     // 方法论与阶段：每任务的方法论/分级/阶段完成情况 + 审查/复盘产物状态
     out.push_str("## 方法论与阶段\n\n");
     out.push_str("| 任务 | kind/risk | gate | 方法论 | 阶段 | 审查产物 |\n|---|---|---|---|---|---|\n");
@@ -1014,6 +1102,35 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             "未生成（可用 `goal retro`）"
         }
     ));
+    // 预算与运行审计：三轴预算利用率 + 过程事件统计 + 完成方式
+    out.push_str("## 预算与运行审计\n\n");
+    {
+        let (pt, pk, pm) = budget_pct(st, now);
+        let big = |max: u64| if max == 0 { "∞".to_string() } else { max.to_string() };
+        let pct = |x: Option<u64>| x.map(|v| format!("{v}%")).unwrap_or_else(|| "不限".into());
+        out.push_str(&format!(
+            "- turns：{}/{}（{}）\n- tokens：{}/{}（{}）\n- minutes：{}/{}（{}）\n",
+            st.budget.turns_used, big(st.budget.turns_max), pct(pt),
+            st.budget.tokens_used, big(st.budget.tokens_max), pct(pk),
+            elapsed_secs(st, now) / 60, big(st.budget.minutes_max), pct(pm),
+        ));
+        let mut cnt: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for h in &st.history {
+            *cnt.entry(h.event.as_str()).or_insert(0) += 1;
+        }
+        let g = |k: &str| cnt.get(k).copied().unwrap_or(0);
+        let auto_ah = st.tasks.iter().filter(|t| t.status == "achieved" && t.auto_achieved).count();
+        let human_ah = st.tasks.iter().filter(|t| t.status == "achieved" && !t.auto_achieved).count();
+        out.push_str(&format!(
+            "- 事件：evidence {}；validate 失败 {}；rotate {}；auto-achieved {}；人工 achieve {}；blocked {}\n\n",
+            g("evidence") + g("evidence(tag)"),
+            g("validate-failed"),
+            g("rotate"),
+            auto_ah,
+            human_ah,
+            g("task-blocked") + g("task-blocked(tag)"),
+        ));
+    }
     // 质量摘要：每任务标准覆盖、validate 轮数、证据条数、人工/自动完成
     out.push_str("## 质量摘要\n\n");
     out.push_str("| 任务 | 状态 | 验收覆盖 | 证据条 | validate | 完成方式 |\n|---|---|---|---|---|---|\n");
@@ -1289,16 +1406,24 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
             max.to_string()
         }
     };
+    let (pt, pk, pm) = budget_pct(st, now);
+    let pct = |x: Option<u64>| x.map(|v| format!(" {v}%")).unwrap_or_default();
     out.push_str(&format!(
-        "budget: turns {}/{}, tokens {}/{}, minutes {}/{}（已用 {:.1}m）\n",
+        "budget: turns {}/{}{}, tokens {}/{}{}, minutes {}/{}{}（已用 {:.1}m）\n",
         b.turns_used,
         big(b.turns_max),
+        pct(pt),
         b.tokens_used,
         big(b.tokens_max),
+        pct(pk),
         elapsed_secs(st, now) / 60,
         big(b.minutes_max),
+        pct(pm),
         elapsed_secs(st, now) as f64 / 60.0
     ));
+    if let Some(axis) = budget_nearing_limit(st, now) {
+        out.push_str(&format!("⚠ 预算将尽（{axis} 已用 ≥{BUDGET_WARN_PCT}%）\n"));
+    }
     if !st.cursor.is_empty() {
         out.push_str(&format!("cursor: {}\n", st.cursor));
     }
@@ -1504,11 +1629,18 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
     if !t.validate.is_empty() {
         let need = t.min_validate_rounds_eff();
         p.push_str(&format!(
-            "验证命令（validate）：{}（连续通过 {}/{} 轮才允许自动记 #1；criterion≥2 仍须逐条真证据）\n",
+            "验证命令（validate）：{}（连续通过 {}/{} 轮才允许自动记 #1；criterion≥2 仍须逐条真证据；achieve 也要求连续通过达 {} 轮）\n",
             t.validate,
             t.validate_passes.min(need * 10),
+            need,
             need
         ));
+        if !t.last_validate_error.is_empty() {
+            p.push_str(&format!(
+                "【validate 上次失败】{}（修到它通过；失败会清零连续计数）\n",
+                t.last_validate_error
+            ));
+        }
     }
     let all_ev: Vec<String> = t
         .evidence
@@ -1522,20 +1654,24 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
             p.push('\n');
         }
     }
+    let (pt, pk, pm) = budget_pct(st, now);
+    let pct_s = |x: Option<u64>| x.map(|v| format!("（已用 {v}%）")).unwrap_or_default();
     p.push_str(&format!(
-        "预算：turns {}/{}, tokens {}/{}, 剩余时间 {} 分钟\n",
+        "预算：turns {}/{}{}，tokens {}/{}{}，minutes {}/{}{}\n",
         st.budget.turns_used,
         if st.budget.turns_max == 0 {
             "∞".into()
         } else {
             st.budget.turns_max.to_string()
         },
+        pct_s(pt),
         st.budget.tokens_used,
         if st.budget.tokens_max == 0 {
             "∞".into()
         } else {
             st.budget.tokens_max.to_string()
         },
+        pct_s(pk),
         {
             let r = remaining_minutes(st, now);
             if r < 0 {
@@ -1543,8 +1679,15 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
             } else {
                 r.to_string()
             }
-        }
+        },
+        st.budget.minutes_max,
+        pct_s(pm),
     ));
+    if let Some(axis) = budget_nearing_limit(st, now) {
+        p.push_str(&format!(
+            "【预算将尽·{axis}】已用 ≥{BUDGET_WARN_PCT}%：优先收尾当前任务（落证据/achieve），不要开新的大改动；\n如果确实还需要更多轮次/时间/预算，显式用 `vibe-anchor goal extend --turns/--tokens/--minutes` 追加并说明理由。\n"
+        ));
+    }
     // 上下文体检：transcript 体量是「还剩多少上下文余量」最直接的可观测代理
     let transcript_bytes = std::fs::metadata(&st.transcript_path)
         .map(|m| m.len())
@@ -1863,6 +2006,7 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
         methodology: methodology.clone(),
         kind: kind_eff.clone(),
         risk: risk_eff.clone(),
+        last_validate_error: String::new(),
     });
     let no_criteria = st
         .tasks
@@ -2021,6 +2165,13 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
         if let Ok(meta) = std::fs::metadata(&tp) {
             st.transcript_offset = meta.len();
         }
+    } else if let Some(tp) = newest_transcript_for(dir) {
+        // 没有 session_id（如非交互 shell 里跑 goal start）：用该项目目录最新的 transcript，
+        // 并从当前文件末尾开始计数——避免把 start 之前的对话 token 算进本次预算。
+        st.transcript_path = tp.to_string_lossy().to_string();
+        if let Ok(meta) = std::fs::metadata(&tp) {
+            st.transcript_offset = meta.len();
+        }
     }
     push_history(&mut st, "started", "");
     save_state(dir, &st)?;
@@ -2065,6 +2216,26 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
     Ok(0)
 }
 
+/// 该项目目录在 ~/.claude/projects/<slug>/ 下最新的 transcript（按 mtime）。
+/// start 时还没拿到 session_id 的情况下用它来定预算基线。
+fn newest_transcript_for(dir: &Path) -> Option<PathBuf> {
+    let slug = dir.to_string_lossy().replace('/', "-");
+    let pd = PathBuf::from(home_dir()).join(".claude").join("projects").join(slug);
+    let rd = std::fs::read_dir(&pd).ok()?;
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for e in rd.flatten() {
+        let p = e.path();
+        if p.extension().map(|x| x == "jsonl").unwrap_or(false) {
+            if let Ok(m) = e.metadata().and_then(|m| m.modified()) {
+                if best.as_ref().map(|(t, _)| m > *t).unwrap_or(true) {
+                    best = Some((m, p));
+                }
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
 fn transcript_path_for(dir: &Path, session_id: &str) -> Option<PathBuf> {
     if session_id.is_empty() {
         return None;
@@ -2076,6 +2247,50 @@ fn transcript_path_for(dir: &Path, session_id: &str) -> Option<PathBuf> {
         .join(slug)
         .join(format!("{session_id}.jsonl"));
     if p.exists() { Some(p) } else { None }
+}
+
+/// 从证据文本里抽出可能的文件路径（`src/foo.rs`、`a/b.py`、`./x/y` 等）。
+/// 只做启发式：含 `/` 且带扩展名（或前缀 ./）的 token；去掉首尾标点。
+pub fn extract_paths(note: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in note.split(|c: char| c.is_whitespace() || "，。、；：！？（）()「」【】`\"'".contains(c)) {
+        // 先去掉包裹标点（保留开头的 ./ 与结尾的 .ext）
+        let mut t = raw.trim_matches(|c: char| ",;!?()[]{}<>".contains(c));
+        // 去掉行号后缀 `path:123` / `path:12-34`
+        if let Some((head, tail)) = t.rsplit_once(':') {
+            if !tail.is_empty()
+                && tail.chars().all(|c| c.is_ascii_digit() || c == '-')
+                && head.contains('/')
+            {
+                t = head;
+            }
+        }
+        t = t.trim_end_matches(|c: char| ",.;:!?".contains(c));
+        let t = t.strip_prefix("./").unwrap_or(t);
+        if t.is_empty() || !t.contains('/') || t.starts_with("http") || t.contains("://") {
+            continue;
+        }
+        let last = t.rsplit('/').next().unwrap_or("");
+        let has_ext = last.contains('.') && !last.starts_with('.') && last.len() > 2;
+        let all_digits = t.chars().all(|c| c.is_ascii_digit() || c == '/' || c == ':');
+        if has_ext && !all_digits && !out.iter().any(|x| x == t) {
+            out.push(t.to_string());
+        }
+    }
+    out
+}
+
+/// 证据锚点检查：note 里提到的文件路径若都不存在（且文本不长到像在引用历史路径），给警告。
+/// 只警告不拒绝：容忍「规划/已删除/外部路径」类证据。
+pub fn missing_anchors(note: &str, dir: &Path) -> Vec<String> {
+    extract_paths(note)
+        .into_iter()
+        .filter(|p| {
+            let abs = PathBuf::from(p);
+            let rel = dir.join(p);
+            !abs.exists() && !rel.exists()
+        })
+        .collect()
 }
 
 fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
@@ -2128,6 +2343,13 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
         "已记录证据（{}，criterion {}）：{}",
         st.tasks[idx].id, criterion, note
     );
+    let miss = missing_anchors(&note, dir);
+    if !miss.is_empty() {
+        println!(
+            "⚠ 证据里提到的文件路径不存在（{}）；如果写错了请用正确路径重新记一条，或确认是规划/已删除路径。",
+            miss.join(", ")
+        );
+    }
     Ok(0)
 }
 
@@ -2176,29 +2398,32 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
     // （Stop hook 每轮也会跑，但 agent 手动 achieve 时不能绕过「测试是绿的」这一关）
     let validate = st.tasks[idx].validate.clone();
     if !validate.is_empty() {
-        let ok = run_validate(dir, &validate);
-        let outcome = apply_validate(&mut st.tasks[idx], ok.clone(), now_secs());
+        let (outcome, summary) = apply_validate_run(&mut st.tasks[idx], dir, &validate, now_secs());
         let passes = st.tasks[idx].validate_passes;
         let tid = st.tasks[idx].id.clone();
         match outcome {
             "recorded-c1" => push_history(
                 &mut st,
                 "validate-passed",
-                &format!(
-                    "{tid}（连续 {passes} 轮）自动记 c1：{}",
-                    ok.unwrap_or_default()
-                ),
+                &format!("{tid}（连续 {passes} 轮）自动记 c1：{summary}"),
             ),
             "failed" => {
-                push_history(&mut st, "validate-failed", &tid);
+                push_history(&mut st, "validate-failed", &format!("{tid}: {summary}"));
                 save_state(dir, &st)?;
                 return Err(format!(
-                    "任务 {tid} 不能标记完成：validate（`{validate}`）未通过。先修到它通过再 achieve。"
+                    "任务 {tid} 不能标记完成：validate（`{validate}`）未通过。先修到它通过再 achieve。输出：{summary}"
                 ));
             }
             _ => {}
         }
         save_state(dir, &st)?;
+    }
+    // validate 轮数门禁：有 validate 的任务，必须在 validate 连续通过 min_validate_rounds 轮后，
+    // 才允许人工 achieve（避免「跑一次就点完成」绕过「连续 N 轮」的防抖；validate_passes 会随失败清零）。
+    if let Some(msg) = validate_rounds_gate(&st.tasks[idx]) {
+        let tid = st.tasks[idx].id.clone();
+        save_state(dir, &st)?;
+        return Err(format!("任务 {tid} 不能标记完成：{msg}"));
     }
     // 阶段门控：有 phases 的任务必须全部 passed/skipped 才能 achieve
     if !phases_done(&st.tasks[idx]) {
@@ -2602,6 +2827,25 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
             }
             seen_dirs.push(rec.dir.clone());
             let dir_p = std::path::Path::new(&rec.dir);
+            // 预算硬检查：hook 断了没来得及结算时，watchdog 兜底把已耗尽预算的 goal 停掉
+            if let Some((axis, detail)) = budget_exhausted_detail(&g, now) {
+                let mut g2 = g.clone();
+                g2.lifecycle = L_BUDGET.into();
+                g2.ended_at = Some(now);
+                g2.ended_reason = Some(detail);
+                push_history(&mut g2, "budget-limited", &format!("watchdog: {axis}"));
+                let _ = save_state(dir_p, &g2);
+                out.push(serde_json::json!({
+                    "goal": g.goal_id,
+                    "dir": rec.dir,
+                    "session": rec.session,
+                    "cursor": g.cursor,
+                    "turns": format!("{}/{}", g.budget.turns_used, g.budget.turns_max),
+                    "action": "budget-limited",
+                    "note": format!("预算耗尽（{axis}），已自动停止自动续跑；可 goal extend 追加"),
+                }));
+                continue;
+            }
             let transcript_bytes = std::fs::metadata(&g.transcript_path)
                 .map(|m| m.len())
                 .unwrap_or(0);
@@ -2728,6 +2972,7 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                 "session": rec.session,
                 "cursor": g.cursor,
                 "turns": format!("{}/{}", g.budget.turns_used, g.budget.turns_max),
+                "tokens": format!("{}/{}", g.budget.tokens_used, g.budget.tokens_max),
                 "action": action,
                 "note": note,
             }));
@@ -2949,8 +3194,16 @@ fn phase_gate_check(t: &Task, phase: &str, task_id: &str, dir: &Path, note: &str
         "review" => {
             let p = goal_dir(dir).join(format!("review-{task_id}.md"));
             let strict = gate_for(t) == GateTier::Strict;
-            if p.exists() {
-                return None;
+            match review_state_for(dir, t, task_id) {
+                ReviewState::Fresh => return None,
+                ReviewState::Stale => {
+                    return Some(format!(
+                        "阶段 review 的审查产物已过期：review-{task_id}.md 生成之后代码又改过（改动指纹不一致）。\
+先重新运行 `vibe-anchor goal review --note \"...\"` 再 `goal phase next`。"
+                    ));
+                }
+                ReviewState::Legacy => return None,
+                ReviewState::Missing => {}
             }
             if !strict && !note.trim().is_empty() {
                 return None;
@@ -2979,6 +3232,126 @@ fn phase_gate_check(t: &Task, phase: &str, task_id: &str, dir: &Path, note: &str
         }
         _ => None,
     }
+}
+
+/// 改动指纹：git 工作区状态的稳定摘要（diff + untracked 列表 + HEAD）。非 git 目录返回 None。
+/// 用于 review 新鲜度校验：review 生成时的指纹与当前不一致 → 说明 generate 之后代码又改过，需要重审。
+pub(crate) fn worktree_fingerprint(dir: &Path) -> Option<String> {
+    let run = |args: &[&str]| -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).to_string())
+    };
+    if run(&["rev-parse", "--is-inside-work-tree"]).as_deref().map(str::trim) != Some("true") {
+        return None;
+    }
+    let mut buf = String::new();
+    buf.push_str(&run(&["rev-parse", "HEAD"]).unwrap_or_default());
+    buf.push_str(&run(&["diff"]).unwrap_or_default());
+    buf.push_str(&run(&["diff", "--cached"]).unwrap_or_default());
+    // 未跟踪文件也算改动；但 goal 自己的 .vibe-anchor 运行状态（review/retro/handoff 等）不算代码改动
+    let untracked = run(&["ls-files", "--others", "--exclude-standard"]).unwrap_or_default();
+    for l in untracked.lines() {
+        if !l.starts_with(".vibe-anchor/") {
+            buf.push_str(l);
+            buf.push('\n');
+        }
+    }
+    Some(format!("{:016x}", {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in buf.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h
+    }))
+}
+
+/// review 产物的状态：
+/// - Missing：没有 review-<task>.md；
+/// - Fresh：存在且指纹（或时间戳）与当前工作区一致；
+/// - Stale(旧指纹 → 新指纹)：review 之后工作区又改过，需要重新 review；
+/// - 非 git 仓库时退化为 mtime 比较（review 早于任务最近 evidence/phase 变更 → stale）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewState {
+    Missing,
+    Fresh,
+    Stale,
+    /// 非 git 仓库：无法取指纹，按 mtime 近似
+    Legacy,
+}
+
+/// 从 review 文件内容里解析生成的指纹行 `- 改动指纹：<hex>`。
+pub fn parse_review_fingerprint(text: &str) -> Option<String> {
+    for line in text.lines() {
+        if let Some(rest) = line.trim().strip_prefix("- 改动指纹：") {
+            let v = rest.trim();
+            if !v.is_empty() && v != "无（非 git 仓库）" {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 判断任务 review 产物是否新鲜（纯函数：传入 review 文件内容 + 当前指纹 / mtime 值）。
+/// `review_mtime` 与 `last_change_ts` 只用于非 git 仓库退化判断。
+pub fn review_freshness(
+    review_text: Option<&str>,
+    current_fp: Option<&str>,
+    review_mtime: i64,
+    last_change_ts: i64,
+) -> ReviewState {
+    let text = match review_text {
+        Some(t) => t,
+        None => return ReviewState::Missing,
+    };
+    if let (Some(fp), Some(cur)) = (parse_review_fingerprint(text), current_fp) {
+        if fp == cur {
+            return ReviewState::Fresh;
+        }
+        return ReviewState::Stale;
+    }
+    // 非 git 仓库 / 老 review 无指纹：按时间戳近似
+    if last_change_ts > 0 && review_mtime > 0 && review_mtime + 1 < last_change_ts {
+        return ReviewState::Stale;
+    }
+    ReviewState::Legacy
+}
+
+/// 任务最近一次变更时间：evidence/phase 变更的最大 ts。
+pub fn task_last_change_ts(t: &Task) -> i64 {
+    let mut m = 0i64;
+    for e in &t.evidence {
+        m = m.max(e.ts);
+    }
+    for p in &t.phases {
+        m = m.max(p.ts);
+    }
+    m
+}
+
+/// 读 review-<task>.md 的当前状态（结合磁盘内容与工作区指纹）。
+pub(crate) fn review_state_for(dir: &Path, t: &Task, task_id: &str) -> ReviewState {
+    let p = goal_dir(dir).join(format!("review-{task_id}.md"));
+    let text = match std::fs::read_to_string(&p) {
+        Ok(x) => x,
+        Err(_) => return ReviewState::Missing,
+    };
+    let mtime = std::fs::metadata(&p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let fp = worktree_fingerprint(dir);
+    review_freshness(Some(&text), fp.as_deref(), mtime, task_last_change_ts(t))
 }
 
 /// 取 git diff 摘要（非 git 目录返回说明而不是报错）。
@@ -3043,6 +3416,10 @@ pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64)
     }
     out.push_str(&format!("- 生成时间：{}\n\n", crate::util::fmt_time(now)));
     out.push_str("## 改动摘要（git）\n\n");
+    match worktree_fingerprint(dir) {
+        Some(fp) => out.push_str(&format!("- 改动指纹：{fp}\n\n")),
+        None => out.push_str("- 改动指纹：无（非 git 仓库）\n\n"),
+    }
     out.push_str(&git_diff_summary(dir));
     out.push('\n');
     out.push_str("## 审查清单（逐项核对后勾选）\n\n");
@@ -3189,6 +3566,342 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
     out
 }
 
+/// 单个验收检查项（goal verify 与 report 的「验收自检」共用）。
+#[derive(Debug, Clone)]
+pub struct CheckItem {
+    pub name: String,
+    pub pass: bool,
+    pub detail: String,
+}
+
+/// 不依赖磁盘的验收自检（report 渲染用）：阶段 / 证据 / validate / strict 门控 / 审查阶段是否已过。
+pub fn static_verify_checks(st: &GoalState, idx: usize) -> Vec<CheckItem> {
+    let t = &st.tasks[idx];
+    let mut items = Vec::new();
+    let push = |items: &mut Vec<CheckItem>, name: &str, pass: bool, detail: String| {
+        items.push(CheckItem { name: name.to_string(), pass, detail });
+    };
+    push(&mut items, "阶段", phases_done(t), if t.phases.is_empty() { "无阶段".into() } else { render_phases_line(t) });
+    let missing: Vec<usize> = (1..=t.criteria.len())
+        .filter(|n| !t.evidence.iter().any(|e| e.criterion == *n))
+        .collect();
+    let has_ev = t.criteria.is_empty() || (missing.is_empty() && t.evidence.iter().any(|e| e.criterion >= 1));
+    push(&mut items, "证据", has_ev, if t.criteria.is_empty() { "无标准".into() } else if missing.is_empty() { format!("{}/{}", t.criteria.len(), t.criteria.len()) } else { format!("缺 {:?}", missing) });
+    if t.validate.is_empty() {
+        push(&mut items, "validate", false, "无 validate".into());
+    } else if let Some(msg) = validate_rounds_gate(t) {
+        push(&mut items, "validate", false, msg);
+    } else {
+        push(&mut items, "validate", true, format!("{}/{} 轮", t.validate_passes, t.min_validate_rounds_eff()));
+    }
+    if t.phases.iter().any(|p| p.name == "review") {
+        let passed = t.phases.iter().any(|p| p.name == "review" && p.satisfied());
+        push(&mut items, "审查", passed, "review 阶段已过".into());
+    }
+    if gate_for(t) == GateTier::Strict {
+        let skipped = t.phases.iter().any(|p| p.status_eff() == "skipped");
+        let reg_bad = t.phases.iter().any(|p| p.name == "regression" && p.status_eff() != "passed");
+        push(&mut items, "strict", !skipped && !reg_bad, "阶段全过+regression".into());
+    }
+    items
+}
+
+/// 对指定任务（或当前 cursor 任务）做一次验收自检：不改任何状态，只汇总 PASS/FAIL。
+pub fn verify_checks(st: &GoalState, idx: usize, dir: &Path) -> Vec<CheckItem> {
+    let t = &st.tasks[idx];
+    let mut items = Vec::new();
+    let push = |items: &mut Vec<CheckItem>, name: &str, pass: bool, detail: String| {
+        items.push(CheckItem {
+            name: name.to_string(),
+            pass,
+            detail,
+        });
+    };
+    // 1) 阶段
+    if t.phases.is_empty() {
+        push(&mut items, "阶段", true, "无阶段（未指定方法论）".into());
+    } else {
+        let cur = current_phase_index(t);
+        push(
+            &mut items,
+            "阶段",
+            phases_done(t),
+            if phases_done(t) {
+                format!("全部完成：{}", render_phases_line(t))
+            } else {
+                format!(
+                    "未完成：{}（当前 {}）",
+                    render_phases_line(t),
+                    cur.map(|i| t.phases[i].name.clone()).unwrap_or_default()
+                )
+            },
+        );
+    }
+    // 2) 验收标准证据
+    if t.criteria.is_empty() {
+        push(&mut items, "验收证据", false, "没有验收标准（无法核对）".into());
+    } else {
+        let missing: Vec<usize> = (1..=t.criteria.len())
+            .filter(|n| !t.evidence.iter().any(|e| e.criterion == *n))
+            .collect();
+        let bad: Vec<String> = t
+            .evidence
+            .iter()
+            .filter(|e| e.criterion >= 1)
+            .filter_map(|e| evidence_quality(&e.note).err())
+            .collect();
+        let pass = missing.is_empty() && t.evidence.iter().any(|e| e.criterion >= 1) && bad.is_empty();
+        let detail = if pass {
+            format!("{}/{} 条标准都有证据（共 {} 条，质量校验通过）", t.criteria.len(), t.criteria.len(), t.evidence.len())
+        } else {
+            let mut parts = Vec::new();
+            if !missing.is_empty() {
+                parts.push(format!("缺少证据的标准：{:?}", missing));
+            }
+            if t.evidence.iter().all(|e| e.criterion == 0) {
+                parts.push("没有任何 criterion≥1 的证据".into());
+            }
+            if !bad.is_empty() {
+                parts.push(format!("{} 条证据质量不合格：{}", bad.len(), bad[0]));
+            }
+            parts.join("；")
+        };
+        push(&mut items, "验收证据", pass, detail);
+    }
+    // 3) validate 轮数
+    if t.validate.is_empty() {
+        push(&mut items, "validate", false, "没有 validate 命令".into());
+    } else if let Some(msg) = validate_rounds_gate(t) {
+        push(&mut items, "validate", false, msg);
+    } else {
+        push(
+            &mut items,
+            "validate",
+            true,
+            format!("`{}` 连续通过 {}/{} 轮", t.validate, t.validate_passes, t.min_validate_rounds_eff()),
+        );
+    }
+    // 4) 审查产物（有 review 阶段或有 review 文件的任务才查）
+    let review_phase = t.phases.iter().any(|p| p.name == "review");
+    if review_phase {
+        let rs = review_state_for(dir, t, &t.id);
+        let (pass, detail) = match rs {
+            ReviewState::Fresh => (true, "review 产物存在且新鲜".to_string()),
+            ReviewState::Missing => (false, "缺少 review-<task>.md（跑 `goal review`）".to_string()),
+            ReviewState::Stale => (false, "review 产物已过期（review 后工作区又改过，需重新 review）".to_string()),
+            ReviewState::Legacy => (true, "review 产物存在（非 git 目录，无法比对指纹）".to_string()),
+        };
+        push(&mut items, "审查产物", pass, detail);
+    }
+    // 5) 分级门控（strict）
+    if gate_for(t) == GateTier::Strict {
+        let skipped: Vec<String> = t
+            .phases
+            .iter()
+            .filter(|p| p.status_eff() == "skipped")
+            .map(|p| p.name.clone())
+            .collect();
+        let reg_bad = t
+            .phases
+            .iter()
+            .any(|p| p.name == "regression" && p.status_eff() != "passed");
+        let pass = skipped.is_empty() && !reg_bad;
+        push(
+            &mut items,
+            "strict 门控",
+            pass,
+            if pass {
+                "所有阶段 passed，regression 已通过".into()
+            } else if !skipped.is_empty() {
+                format!("strict 不允许跳过阶段：{:?}", skipped)
+            } else {
+                "regression 阶段未通过".into()
+            },
+        );
+    }
+    items
+}
+
+/// 运行审计（goal audit）：预算利用率、任务耗时/证据/validate/分级、停滞/失败/rotate 次数。
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct GoalAudit {
+    pub goal_id: String,
+    pub lifecycle: String,
+    pub generated_at: i64,
+    pub turns: AxisAudit,
+    pub tokens: AxisAudit,
+    pub minutes: AxisAudit,
+    pub tasks: Vec<TaskAudit>,
+    pub counts: std::collections::BTreeMap<String, usize>,
+    pub auto_achieved_tasks: Vec<String>,
+    pub human_achieved_tasks: Vec<String>,
+    pub evidence_total: usize,
+    pub validate_failed_total: usize,
+    pub rotate_total: usize,
+    pub stall_warn_total: usize,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AxisAudit {
+    pub used: u64,
+    pub max: u64,
+    pub pct: Option<u64>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct TaskAudit {
+    pub id: String,
+    pub title: String,
+    pub status: String,
+    pub kind: String,
+    pub risk: String,
+    pub gate: String,
+    pub methodology: String,
+    pub phases_passed: usize,
+    pub phases_total: usize,
+    pub evidence: usize,
+    pub validate_passes: u32,
+    pub min_validate_rounds: u32,
+    pub auto_achieved: bool,
+    pub block_reason: String,
+}
+
+pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
+    let b = &st.budget;
+    let (pt, pk, pm) = budget_pct(st, now);
+    let mut counts: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for h in &st.history {
+        *counts.entry(h.event.clone()).or_insert(0) += 1;
+    }
+    let tasks: Vec<TaskAudit> = st
+        .tasks
+        .iter()
+        .map(|t| TaskAudit {
+            id: t.id.clone(),
+            title: t.title.chars().take(40).collect(),
+            status: t.status.clone(),
+            kind: task_kind(t),
+            risk: task_risk(t),
+            gate: gate_for(t).label().to_string(),
+            methodology: if t.methodology.is_empty() { "—".into() } else { t.methodology.clone() },
+            phases_passed: t.phases.iter().filter(|p| p.satisfied()).count(),
+            phases_total: t.phases.len(),
+            evidence: t.evidence.len(),
+            validate_passes: t.validate_passes,
+            min_validate_rounds: t.min_validate_rounds_eff(),
+            auto_achieved: t.auto_achieved,
+            block_reason: t.block_reason.clone(),
+        })
+        .collect();
+    let auto_ah: Vec<String> = st.tasks.iter().filter(|t| t.status == "achieved" && t.auto_achieved).map(|t| t.id.clone()).collect();
+    let human_ah: Vec<String> = st.tasks.iter().filter(|t| t.status == "achieved" && !t.auto_achieved).map(|t| t.id.clone()).collect();
+    let evidence_total = st.tasks.iter().map(|t| t.evidence.len()).sum();
+    let validate_failed_total = counts.get("validate-failed").copied().unwrap_or(0);
+    let rotate_total = counts.get("rotate").copied().unwrap_or(0);
+    let stall_warn_total = st.turns_since_progress as usize;
+    GoalAudit {
+        goal_id: st.goal_id.clone(),
+        lifecycle: st.lifecycle.clone(),
+        generated_at: now,
+        turns: AxisAudit { used: b.turns_used, max: b.turns_max, pct: pt },
+        tokens: AxisAudit { used: b.tokens_used, max: b.tokens_max, pct: pk },
+        minutes: AxisAudit { used: elapsed_secs(st, now).max(0) as u64 / 60, max: b.minutes_max, pct: pm },
+        tasks,
+        counts,
+        auto_achieved_tasks: auto_ah,
+        human_achieved_tasks: human_ah,
+        evidence_total,
+        validate_failed_total,
+        rotate_total,
+        stall_warn_total,
+    }
+}
+
+pub fn render_audit(a: &GoalAudit) -> String {
+    let axis = |name: &str, x: &AxisAudit| -> String {
+        format!(
+            "{name}: {}/{}（{}）",
+            x.used,
+            if x.max == 0 { "∞".to_string() } else { x.max.to_string() },
+            x.pct.map(|p| format!("{p}%")).unwrap_or_else(|| "不限".into())
+        )
+    };
+    let mut out = String::new();
+    out.push_str(&format!("goal audit：{}（{}）\n", a.goal_id, a.lifecycle));
+    out.push_str(&format!("  {}\n  {}\n  {}\n", axis("turns", &a.turns), axis("tokens", &a.tokens), axis("minutes", &a.minutes)));
+    out.push_str(&format!(
+        "  统计：evidence {} 条；validate 失败 {} 次；rotate {} 次；连续无进展 {} 轮；auto-achieved {:?}；人工 achieve {:?}\n",
+        a.evidence_total, a.validate_failed_total, a.rotate_total, a.stall_warn_total, a.auto_achieved_tasks, a.human_achieved_tasks
+    ));
+    out.push_str("任务：\n");
+    for t in &a.tasks {
+        out.push_str(&format!(
+            "  - {} {} [{}] {}/{}[{}] {} 阶段 {}/{} 证据 {} validate {}/{} {}\n",
+            t.id, t.title, t.status, t.kind, t.risk, t.gate,
+            if t.methodology == "—" { "" } else { &t.methodology },
+            t.phases_passed, t.phases_total, t.evidence, t.validate_passes, t.min_validate_rounds,
+            if t.auto_achieved { "auto" } else if t.status == "achieved" { "human" } else { "" }
+        ));
+    }
+    out
+}
+
+fn cmd_audit(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let now = now_secs();
+    let a = build_audit(&st, now);
+    let p = goal_dir(dir).join("audit.json");
+    if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
+    }
+    std::fs::write(&p, serde_json::to_string_pretty(&a).unwrap()).map_err(|e| format!("写 audit.json 失败：{e}"))?;
+    if rest.iter().any(|x| x == "--json") {
+        println!("{}", serde_json::to_string_pretty(&a).unwrap());
+    } else {
+        print!("{}", render_audit(&a));
+        println!("审计已写入：{}", p.display());
+    }
+    Ok(0)
+}
+
+fn cmd_verify(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let idx = if let Some(id) = arg_value(rest, "--task") {
+        st.tasks
+            .iter()
+            .position(|t| t.id == id)
+            .ok_or_else(|| format!("没有任务 {id}"))?
+    } else {
+        active_task_index(&st).ok_or("没有正在执行的任务")?
+    };
+    let t = &st.tasks[idx];
+    let items = verify_checks(&st, idx, dir);
+    let all_ok = items.iter().all(|i| i.pass);
+    println!("goal verify：{} {}（{}）", t.id, t.title, if all_ok { "全部通过 ✓" } else { "存在未通过项 ✗" });
+    for it in &items {
+        println!(
+            "  [{}] {} — {}",
+            if it.pass { "PASS" } else { "FAIL" },
+            it.name,
+            it.detail
+        );
+    }
+    if rest.iter().any(|a| a == "--json") {
+        let v: Vec<serde_json::Value> = items
+            .iter()
+            .map(|i| serde_json::json!({"name": i.name, "pass": i.pass, "detail": i.detail}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+    }
+    if all_ok {
+        println!("→ 可以 `vibe-anchor goal achieve`。");
+        Ok(0)
+    } else {
+        println!("→ 修掉 FAIL 项后再 achieve。");
+        Ok(1)
+    }
+}
+
 fn cmd_retro(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
     let now = now_secs();
@@ -3277,7 +3990,18 @@ fn cmd_extend(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if !changed {
         return Err("用法：vibe-anchor goal extend [--turns N] [--tokens N] [--minutes N]".into());
     }
+    // extend 之后重新按新预算评估 lifecycle：如果加完预算仍然不够（比如只加了 tokens 但 turns 仍耗尽），
+    // 保持 budget-limited 并明确告诉用户还差哪一轴，而不是假恢复后再立刻停。
     if st.lifecycle == L_BUDGET {
+        let now = now_secs();
+        if let Some((axis, detail)) = budget_exhausted_detail(&st, now) {
+            push_history(&mut st, "extended-still-limited", &detail);
+            save_state(dir, &st)?;
+            return Err(format!(
+                "预算已更新（turns≤{} tokens≤{} minutes≤{}），但仍有轴耗尽：{axis}。需要继续请再 extend 对应轴。",
+                st.budget.turns_max, st.budget.tokens_max, st.budget.minutes_max
+            ));
+        }
         st.lifecycle = L_PURSUING.into();
         st.budget.paused_at = 0;
         st.ended_at = None;
@@ -3351,6 +4075,20 @@ struct HookInput {
     last_assistant_message: String,
 }
 
+/// 一行 assistant 记录里的 usage 计入预算的总 token 数：
+/// input + output + cache_creation + cache_read（cache_read 通常是最大头，漏计会让预算形同虚设）。
+pub(crate) fn usage_tokens(u: &serde_json::Value) -> u64 {
+    [
+        "input_tokens",
+        "output_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .map(|k| u.get(*k).and_then(|x| x.as_u64()).unwrap_or(0))
+    .sum()
+}
+
 fn tally_new_tokens(path: &Path, offset: &mut u64) -> u64 {
     let data = match std::fs::read(path) {
         Ok(d) => d,
@@ -3367,6 +4105,7 @@ fn tally_new_tokens(path: &Path, offset: &mut u64) -> u64 {
     for chunk in slice.split_inclusive(|b| *b == b'\n') {
         let complete = chunk.last() == Some(&b'\n');
         if !complete {
+            // 最后一行还没写完：不消耗 offset，下一轮再读（避免把半行计入/跳过）
             break;
         }
         consumed += chunk.len();
@@ -3377,13 +4116,7 @@ fn tally_new_tokens(path: &Path, offset: &mut u64) -> u64 {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
             if v.get("type").and_then(|x| x.as_str()) == Some("assistant") {
                 if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
-                    for k in [
-                        "input_tokens",
-                        "output_tokens",
-                        "cache_creation_input_tokens",
-                    ] {
-                        total += u.get(k).and_then(|x| x.as_u64()).unwrap_or(0);
-                    }
+                    total += usage_tokens(u);
                 }
             }
         }
@@ -3470,32 +4203,151 @@ fn attr_value(body: &str, key: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-/// 在项目目录执行 validate 命令；成功返回 Some(摘要)，失败返回 None。
-fn run_validate(dir: &Path, cmd: &str) -> Option<String> {
-    let out = std::process::Command::new("sh")
+/// validate 默认超时（秒）：避免卡死的测试/命令拖垮 Stop hook（hook 安装 timeout 同步调大到 120s）。
+pub const DEFAULT_VALIDATE_TIMEOUT_SECS: u64 = 120;
+
+fn validate_timeout_secs() -> u64 {
+    std::env::var("GOAL_VALIDATE_TIMEOUT")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(DEFAULT_VALIDATE_TIMEOUT_SECS)
+}
+
+/// 取输出的最后几行非空文本作为摘要（stdout 为空时用 stderr）。
+fn output_tail(stdout: &[u8], stderr: &[u8], max_lines: usize, max_chars: usize) -> String {
+    let mut s = String::from_utf8_lossy(stdout).to_string();
+    if s.trim().is_empty() {
+        s = String::from_utf8_lossy(stderr).to_string();
+    }
+    let lines: Vec<&str> = s.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let tail: Vec<&str> = lines.iter().rev().take(max_lines).rev().copied().collect();
+    let joined = tail.join(" | ");
+    joined.chars().take(max_chars).collect()
+}
+
+/// 带超时执行 validate：Ok(成功摘要) / Err(失败摘要，含错误输出尾或超时信息)。
+pub(crate) fn run_validate_with_timeout(
+    dir: &Path,
+    cmd: &str,
+    timeout_secs: u64,
+) -> Result<String, String> {
+    use std::process::Stdio;
+    let mut command = std::process::Command::new("sh");
+    command
         .arg("-c")
         .arg(cmd)
         .current_dir(dir)
-        .output()
-        .ok()?;
-    if out.status.success() {
-        let tail = String::from_utf8_lossy(&out.stdout);
-        let last = tail
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("")
-            .trim();
-        Some(if last.is_empty() {
-            format!("`{cmd}` exit 0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // 独立进程组：超时 kill 时连 `sh -c "sleep 30"` 的子进程一起杀，否则子进程占着管道
+    // 会让读取线程一直阻塞（超时形同虚设）。
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => return Err(format!("无法启动 validate：{e}")),
+    };
+    let child_pid = child.id() as i32;
+    let kill_tree = |child: &mut std::process::Child| {
+        #[cfg(unix)]
+        unsafe {
+            // 杀整个进程组（负 pid）；失败再退回直接 kill
+            libc::kill(-child_pid, libc::SIGKILL);
+        }
+        let _ = child.kill();
+    };
+    // 并发读 stdout/stderr，避免管道缓冲写满导致子进程阻塞
+    let mut out_pipe = child.stdout.take();
+    let mut err_pipe = child.stderr.take();
+    let out_h = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = out_pipe.as_mut() {
+            let _ = std::io::Read::read_to_end(p, &mut buf);
+        }
+        buf
+    });
+    let err_h = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(p) = err_pipe.as_mut() {
+            let _ = std::io::Read::read_to_end(p, &mut buf);
+        }
+        buf
+    });
+    let start = std::time::Instant::now();
+    let limit = std::time::Duration::from_secs(timeout_secs.max(1));
+    let mut timed_out = false;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if start.elapsed() >= limit {
+                    timed_out = true;
+                    kill_tree(&mut child);
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(80));
+            }
+            Err(_) => {
+                kill_tree(&mut child);
+                break None;
+            }
+        }
+    };
+    let out = out_h.join().unwrap_or_default();
+    let err = err_h.join().unwrap_or_default();
+    if timed_out {
+        let tail = output_tail(&out, &err, 3, 200);
+        return Err(if tail.is_empty() {
+            format!("`{cmd}` 超时（{timeout_secs}s）已终止")
         } else {
-            format!(
-                "`{cmd}` exit 0: {}",
-                last.chars().take(120).collect::<String>()
-            )
-        })
-    } else {
-        None
+            format!("`{cmd}` 超时（{timeout_secs}s）已终止；最后输出：{tail}")
+        });
+    }
+    match status {
+        Some(st) if st.success() => {
+            let tail = output_tail(&out, &err, 1, 120);
+            Ok(if tail.is_empty() {
+                format!("`{cmd}` exit 0")
+            } else {
+                format!("`{cmd}` exit 0: {tail}")
+            })
+        }
+        Some(st) => {
+            let tail = output_tail(&out, &err, 4, 300);
+            Err(if tail.is_empty() {
+                format!("`{cmd}` 失败（退出码 {:?}）", st.code())
+            } else {
+                format!("`{cmd}` 失败（退出码 {:?}）：{tail}", st.code())
+            })
+        }
+        None => Err(format!("`{cmd}` 异常终止")),
+    }
+}
+
+/// 在项目目录执行 validate 命令；成功返回 Some(摘要)，失败返回 None（兼容旧调用）。
+fn run_validate(dir: &Path, cmd: &str) -> Option<String> {
+    run_validate_with_timeout(dir, cmd, validate_timeout_secs()).ok()
+}
+
+/// 执行 validate 并把结果落到任务上：成功走 apply_validate（只按轮数自动记 c1），
+/// 失败清空连续计数并记录错误摘要（last_validate_error，续跑提示会展示）。
+/// 返回 (outcome, 摘要)：outcome ∈ passed | recorded-c1 | failed；摘要是成功摘要或失败错误摘要。
+fn apply_validate_run(task: &mut Task, dir: &Path, cmd: &str, now: i64) -> (&'static str, String) {
+    match run_validate_with_timeout(dir, cmd, validate_timeout_secs()) {
+        Ok(note) => {
+            task.last_validate_error.clear();
+            (apply_validate(task, Some(note.clone()), now), note)
+        }
+        Err(err) => {
+            let e = err.chars().take(400).collect::<String>();
+            task.last_validate_error = e.clone();
+            (apply_validate(task, None, now), e)
+        }
     }
 }
 
@@ -3527,12 +4379,19 @@ fn cmd_hook() -> Result<i32, String> {
         push_history(&mut st, "session-rebound", &format!("{old} -> {new_id}"));
         let _ = save_state(&dir, &st);
     }
-    // 当前会话的 transcript 路径变了（重绑/新会话）：从当前文件末尾开始统计 token
+    // 当前会话的 transcript 路径变了（重绑/新会话）：从当前文件末尾开始统计 token。
+    // 例外：start 时没找到 transcript（路径为空、offset=0）→ 说明这个会话是 goal 开始后才
+    // 真正创建的，首次绑定就从头统计（offset 0），把 start 之后第一轮的 token 也算进预算。
     if !input.transcript_path.is_empty() && st.transcript_path != input.transcript_path {
+        let first_bind = st.transcript_path.is_empty();
         st.transcript_path = input.transcript_path.clone();
-        st.transcript_offset = std::fs::metadata(&input.transcript_path)
-            .map(|m| m.len())
-            .unwrap_or(0);
+        if !first_bind {
+            st.transcript_offset = std::fs::metadata(&input.transcript_path)
+                .map(|m| m.len())
+                .unwrap_or(0);
+        } else {
+            st.transcript_offset = 0;
+        }
     }
     let now = now_secs();
 
@@ -3567,34 +4426,27 @@ fn cmd_hook() -> Result<i32, String> {
         // 自动执行 validate：通过只自动记 criterion 1（且要连续通过若干轮）；
         // criterion >= 2 必须由 agent 逐条给真证据，避免「测试绿了就全量验收通过」。
         let validate = st.tasks[idx].validate.clone();
-        if !validate.is_empty() {
-            let ok = if st.tasks[idx].criteria.is_empty() {
-                None // 没有验收标准时不跑 validate
-            } else {
-                run_validate(&dir, &validate)
-            };
-            if !st.tasks[idx].criteria.is_empty() {
-                let passes = {
-                    let outcome = apply_validate(&mut st.tasks[idx], ok.clone(), now);
-                    (outcome, st.tasks[idx].validate_passes)
-                };
-                match passes.0 {
-                    "recorded-c1" => push_history(
-                        &mut st,
-                        "validate-passed",
-                        &format!(
-                            "{tid}（连续 {} 轮）自动记 c1：{}",
-                            passes.1,
-                            ok.unwrap_or_default()
-                        ),
-                    ),
-                    "failed" => push_history(&mut st, "validate-failed", &tid),
-                    _ => {}
-                }
+        if !validate.is_empty() && !st.tasks[idx].criteria.is_empty() {
+            let (outcome, summary) = apply_validate_run(&mut st.tasks[idx], &dir, &validate, now);
+            let passes = st.tasks[idx].validate_passes;
+            match outcome {
+                "recorded-c1" => push_history(
+                    &mut st,
+                    "validate-passed",
+                    &format!("{tid}（连续 {passes} 轮）自动记 c1：{summary}"),
+                ),
+                "failed" => push_history(
+                    &mut st,
+                    "validate-failed",
+                    &format!("{tid}: {summary}"),
+                ),
+                _ => {}
             }
         }
-        // 自动验收：所有验收标准都有证据 → 自动 achieve 并推进（无需 agent 手动调用）
-        let validate_ok = st.tasks[idx].validate.is_empty() || st.tasks[idx].validate_passes >= 1;
+        // 自动验收：所有验收标准都有证据 + validate 连续通过足够轮数 → 自动 achieve 并推进
+        let validate_ok = st.tasks[idx].validate.is_empty()
+            || st.tasks[idx].criteria.is_empty()
+            || st.tasks[idx].validate_passes >= st.tasks[idx].min_validate_rounds_eff();
         let can_auto = phases_done(&st.tasks[idx])
             && (st.tasks[idx].criteria.is_empty() || {
                 let covered: BTreeSet<usize> = st.tasks[idx]
@@ -3688,18 +4540,10 @@ fn cmd_hook() -> Result<i32, String> {
     }
 
     // 4) 预算检查
-    if let Some(axis) = budget_exhausted(&st, now) {
+    if let Some((axis, detail)) = budget_exhausted_detail(&st, now) {
         st.lifecycle = L_BUDGET.into();
         st.ended_at = Some(now);
-        st.ended_reason = Some(format!(
-            "budget exhausted: {axis} (turns {}/{}, tokens {}/{}, minutes {}/{})",
-            st.budget.turns_used,
-            st.budget.turns_max,
-            st.budget.tokens_used,
-            st.budget.tokens_max,
-            elapsed_secs(&st, now) / 60,
-            st.budget.minutes_max
-        ));
+        st.ended_reason = Some(detail);
         push_history(&mut st, "budget-limited", axis);
         save_state(&dir, &st)?;
         println!(
@@ -3797,7 +4641,7 @@ fn cmd_session_start() -> Result<i32, String> {
 
 const SLASH_COMMAND: &str = r#"---
 description: "vibe-anchor goal：目标拆解 + 预算(turns/tokens/分钟) + 证据验收 + Stop hook 自动续跑"
-argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | phase [list|next|note|skip|reset] | review [--note 结论] | retro | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
+argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | phase [list|next|note|skip|reset] | review [--note 结论] | retro | verify [--task Tx] | audit | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
 allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(cargo:*)", "Bash(npm:*)", "Bash(python3:*)"]
 ---
 
@@ -3821,7 +4665,9 @@ allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)
 - **phase [list|next [说明]|note <说明>|skip <原因>|reset]**：运行 `vibe-anchor goal phase ...`。当前阶段与要求会在续跑提示最前给出；完成阶段要求后 `goal phase next "说明"` 推进；**阶段没走完做到会拒 achieve**。review 阶段要求先 `goal review` 生成审查产物（或 next 带说明）；verify 阶段要求 validate 已通过。strict 门控下任何阶段不可跳过。
 - **review [--note <结论>]**：运行 `vibe-anchor goal review [--note "approve/needs-change：说明"]` 生成 `review-<task>.md`（git diff 摘要 + 审查清单 + 验收标准证据）。
 - **retro [--print]**：运行 `vibe-anchor goal retro` 生成 `retro.md`（做了什么/卡在哪/下次如何避免/方法论是否有效）；goal 达成时自动生成。
-- **achieve**：运行 `vibe-anchor goal achieve`（每条标准都要有证据，且 validate 必须通过；有阶段的任务还需阶段全部通过）。
+- **verify [--task Tx]**：运行 `vibe-anchor goal verify` 做验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL 不改状态；有 FAIL 先修再 achieve。
+- **audit [--json]**：运行 `vibe-anchor goal audit` 看运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 `.vibe-anchor/goal/audit.json`。
+- **achieve**：运行 `vibe-anchor goal achieve`（每条标准都要有证据，validate 必须**连续通过** min_validate_rounds 轮（默认 2 轮，不是跑一次就行），有阶段的任务还需阶段全部通过且 review 产物不过期）。
 - **block <原因>**：运行 `vibe-anchor goal block "<原因>"`。
 - **extend ...**：运行 `vibe-anchor goal extend ...`。
 - **help** 或空：运行 `vibe-anchor goal help`。
@@ -3864,7 +4710,38 @@ fn add_event_hook(
         .entry(event)
         .or_insert_with(|| serde_json::json!([]));
     let groups = arr.as_array_mut().ok_or("settings.hooks 事件不是数组")?;
-    // 已存在任意 group 里的同一条命令就不动
+    // 已存在同一条命令：若 timeout 低于期望值（例如旧版 15s，现在 validate 可跑 120s），更新它；
+    // 否则保持不动（幂等）。
+    let mut upgraded = false;
+    for g in groups.iter_mut() {
+        if let Some(hs) = g.get_mut("hooks").and_then(|h| h.as_array_mut()) {
+            for h in hs.iter_mut() {
+                let same = h
+                    .get("command")
+                    .and_then(|c| c.as_str())
+                    .map(|c| c.trim() == command.trim())
+                    .unwrap_or(false);
+                if same {
+                    let cur = h.get("timeout").and_then(|t| t.as_u64()).unwrap_or(0);
+                    if cur < timeout {
+                        h["timeout"] = serde_json::json!(timeout);
+                        upgraded = true;
+                    }
+                }
+            }
+        }
+    }
+    if upgraded {
+        if let Some(parent) = settings_path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let text =
+            serde_json::to_string_pretty(&val).map_err(|e| format!("序列化 settings 失败：{e}"))?;
+        let tmp = settings_path.with_extension("json.va-tmp");
+        std::fs::write(&tmp, text).map_err(|e| format!("写 settings 临时文件失败：{e}"))?;
+        std::fs::rename(&tmp, settings_path).map_err(|e| format!("更新 settings 失败：{e}"))?;
+        return Ok(true);
+    }
     let exists = groups.iter().any(|g| {
         g.get("hooks")
             .and_then(|h| h.as_array())
@@ -3897,8 +4774,15 @@ fn add_event_hook(
 }
 
 /// 在 settings.json 的 Stop hooks 里幂等添加我们的 hook。
+/// timeout 设为 130s：hook 内会同步跑 validate（默认上限 120s），15s 的老值会把慢测试误杀。
 fn add_stop_hook(settings_path: &Path, bin: &str) -> Result<bool, String> {
-    add_event_hook(settings_path, "Stop", "", &hook_command(bin), 15)
+    add_event_hook(
+        settings_path,
+        "Stop",
+        "",
+        &hook_command(bin),
+        DEFAULT_VALIDATE_TIMEOUT_SECS + 10,
+    )
 }
 
 /// SessionStart hook：任何新会话/恢复会话启动时，若目录里有 pursuing goal，
@@ -4089,6 +4973,8 @@ fn help_text() -> &'static str {
   /vibe-goal phase [list|next [说明]|note <说明>|skip <原因>|reset]  阶段门控：当前阶段要求/推进/跳过/重置
   /vibe-goal review [--note <结论>]   生成 review-<task>.md（git diff 摘要 + 审查清单 + 标准证据）
   /vibe-goal retro [--print]    生成复盘 retro.md（做了什么/卡在哪/下次如何避免/方法论是否有效）
+  /vibe-goal verify [--task Tx] 一次性验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL，不改状态
+  /vibe-goal audit [--json]     运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 audit.json
   /vibe-goal watchdog [--loop] [--auto]  兜底驱动：会话死了/卡住/空闲太久/上下文满自动拉回来继续跑
   /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/report.md）
   /vibe-goal help               本说明
@@ -4100,7 +4986,7 @@ fn help_text() -> &'static str {
   vibe-anchor goal approve
   vibe-anchor goal start --turns 100 --tokens 5000000 --minutes 240
   vibe-anchor goal status | current | evidence ... | achieve | block ... | pause | resume | extend ... | abandon | clear
-  vibe-anchor goal phase list|next|note|skip|reset | review | retro
+  vibe-anchor goal phase list|next|note|skip|reset | review | retro | verify | audit
   vibe-anchor goal hook          （Stop hook 入口，由 Claude Code 调用）
   vibe-anchor goal install       （安装 /vibe-goal 斜线命令 + Stop hook 到 ~/.claude）
   vibe-anchor goal uninstall     （卸载斜线命令 + Stop hook）
@@ -4115,7 +5001,15 @@ fn help_text() -> &'static str {
   其余 → standard（validate 2 轮、review/verify 不可跳）。status 显示 kind/risk[gate]。
 审查与回顾：`goal review` 写 review-<task>.md（git diff 摘要 + 7 项审查清单 + 证据）；`goal retro` 写 retro.md
   （做了什么/卡在哪/下次如何避免/方法论是否有效）；goal 达成时自动生成 retro.md，report 含「方法论与阶段」表。
-预算维度：turns（续跑轮次）、tokens（input+output+cache_creation 累计）、minutes（墙钟分钟）；0=不限。
+预算维度：turns（续跑轮次）、tokens（input+output+cache_creation+cache_read 累计）、minutes（墙钟分钟）；0=不限。
+  预算真计量：tokens 含 cache_read（大头，漏计会让预算形同虚设）；start 时用该项目最新 transcript 定基线
+  （不把 start 前历史算进预算）；续跑提示/status 显示三轴百分比，任一 ≥80% 加【预算将尽】强提示；
+  watchdog 对已耗尽预算的 pursuing goal 自动置 budget-limited；extend 后重新评估，仍有轴耗尽会报错提示。
+validate 门禁：连续通过 min_validate_rounds（默认 2；strict 3/light 1）轮才允许 achieve（人工与 hook 自动验收同门槛）；
+  validate 默认超时 120s（GOAL_VALIDATE_TIMEOUT 可覆盖，超时杀进程组按失败算），失败把末尾错误输出记入
+  last_validate_error 并在续跑提示显示；Stop hook 安装 timeout 130s（旧 15s 会误杀慢测试，install 自动升级）。
+review 新鲜度：goal review 记录工作区改动指纹；review 之后代码再改 → 指纹不一致，review 阶段 phase next 被拒，
+  需重新 goal review。证据里提到的文件路径不存在时给警告（不拒绝）。
 验收：任务有 criteria 时，每条标准都需有 `--criterion N` 证据（或 `<evidence criterion="N" note="..."/>` 标签），`achieve` 才会通过；
       有 validate 命令时，连续通过 min_validate_rounds（默认 2）轮只自动记 #1，#2 起仍要真证据 —— validate 通过 ≠ 任务完成。
       质量门禁：`achieve` 同步跑 validate，失败拒绝；证据拒绝过短/敷衍词（done/ok/完成 等）。
@@ -4183,6 +5077,8 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
         "phase" | "ph" => cmd_phase(dir, rest),
         "review" | "rv" => cmd_review(dir, rest),
         "retro" | "ret" => cmd_retro(dir, rest),
+        "verify" | "check" => cmd_verify(dir, rest),
+        "audit" | "stats" => cmd_audit(dir, rest),
         "extend" => cmd_extend(dir, rest),
         "abandon" => cmd_abandon(dir, rest),
         "clear" => cmd_clear(dir),
@@ -4918,6 +5814,324 @@ mod tests {
         assert!(h.contains("方法论/分级：tdd · kind=fix risk=high → gate=strict"), "{}", h);
         assert!(h.contains("阶段 1. red [passed] — 失败输出：assert left!=right"));
         assert!(h.contains("阶段 3. review [passed]"));
+    }
+
+    #[test]
+    fn budget_token_tally_and_percent() {
+        // usage_tokens：含 cache_read（大头不能漏）
+        let u = serde_json::json!({
+            "input_tokens": 100, "output_tokens": 50,
+            "cache_creation_input_tokens": 200, "cache_read_input_tokens": 1000
+        });
+        assert_eq!(usage_tokens(&u), 1350);
+        let u2 = serde_json::json!({"input_tokens": 10});
+        assert_eq!(usage_tokens(&u2), 10);
+        let u3 = serde_json::json!({});
+        assert_eq!(usage_tokens(&u3), 0);
+        // transcript 读取：混合行/缺字段/非 assistant/半行
+        let dir = std::env::temp_dir().join(format!("va-goal-tally-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("t.jsonl");
+        let content = concat!(
+            "{\"type\":\"user\",\"message\":{\"content\":\"hi\"}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"cache_creation_input_tokens\":3,\"cache_read_input_tokens\":4}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":5}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":99",
+        );
+        std::fs::write(&f, content).unwrap();
+        let mut off = 0u64;
+        // 第一遍：前 3 行完整读完（10 + 5 + 0），半行不消费
+        let n1 = tally_new_tokens(&f, &mut off);
+        assert_eq!(n1, 15, "完整行应计入 input+output+cache_creation+cache_read");
+        let first_sz = {
+            let lines: Vec<&str> = content.lines().collect();
+            // 3 个完整行 + 换行
+            lines[0].len() + 1 + lines[1].len() + 1 + lines[2].len() + 1 + lines[3].len() + 1
+        };
+        assert_eq!(off as usize, first_sz, "半行不应被消费");
+        // 第二遍：把半行补完整再读，计入 99
+        let full = format!(
+            "{}{{\"type\":\"assistant\",\"message\":{{\"usage\":{{\"input_tokens\":99}}}}}}\n",
+            &content[..first_sz]
+        );
+        std::fs::write(&f, full).unwrap();
+        let n2 = tally_new_tokens(&f, &mut off);
+        assert_eq!(n2, 99);
+        let _ = std::fs::remove_dir_all(&dir);
+        // budget_pct：上限 0 视为不限(None)；正常算百分比
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.budget = Budget { turns_used: 4, turns_max: 5, tokens_used: 50, tokens_max: 100, minutes_max: 10, started_at: 1000, ..Default::default() };
+        assert_eq!(budget_pct(&st, 1000), (Some(80), Some(50), Some(0)));
+        assert_eq!(budget_nearing_limit(&st, 1000), Some("turns"), "turns 80% 命中");
+        st.budget.turns_max = 0;
+        assert_eq!(budget_pct(&st, 1000).0, None);
+        assert_eq!(budget_nearing_limit(&st, 1000), None, "tokens 50% 不该告警");
+        st.budget.tokens_used = 80;
+        assert_eq!(budget_nearing_limit(&st, 1000), Some("tokens"));
+        st.budget.tokens_used = 0;
+        st.budget.tokens_max = 0;
+        assert_eq!(budget_nearing_limit(&st, 1000), None, "无有限上限不告警");
+        // continuation prompt 显示百分比与【预算将尽】
+        st.budget = Budget { turns_used: 9, turns_max: 10, tokens_used: 900, tokens_max: 1000, minutes_max: 0, started_at: 0, ..Default::default() };
+        let p = continuation_prompt(&st, 1000);
+        assert!(p.contains("turns 9/10（已用 90%）"), "{}", p);
+        assert!(p.contains("tokens 900/1000（已用 90%）"));
+        assert!(p.contains("【预算将尽·turns】"), "{}", p);
+        // render_status 也显示百分比与警告
+        let s = render_status(&st, 1000);
+        assert!(s.contains("turns 9/10 90%"), "{}", s);
+        assert!(s.contains("⚠ 预算将尽"));
+    }
+
+    #[test]
+    fn budget_exhausted_detail_and_extend_semantics() {
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.budget = Budget { turns_used: 5, turns_max: 5, tokens_used: 10, tokens_max: 0, minutes_max: 0, started_at: 0, ..Default::default() };
+        let (axis, detail) = budget_exhausted_detail(&st, 1000).unwrap();
+        assert_eq!(axis, "turns");
+        assert!(detail.contains("turns 5/5"));
+        assert!(detail.contains("tokens 10/0"));
+        // extend 后如果新上限仍然耗尽 → 仍报还要 extend（不假恢复）
+        st.budget.turns_max = 6;
+        assert!(budget_exhausted_detail(&st, 1000).is_none());
+        st.budget.turns_used = 6;
+        st.budget.tokens_used = 500;
+        st.budget.tokens_max = 100;
+        let (axis2, _) = budget_exhausted_detail(&st, 1000).unwrap();
+        assert_eq!(axis2, "turns", "turns 优先于 tokens");
+        st.budget.turns_max = 100;
+        let (axis3, _) = budget_exhausted_detail(&st, 1000).unwrap();
+        assert_eq!(axis3, "tokens");
+        // minutes
+        st.budget.tokens_max = 0;
+        st.budget.minutes_max = 1;
+        st.budget.started_at = 1000;
+        let (axis4, _) = budget_exhausted_detail(&st, 1000 + 61).unwrap();
+        assert_eq!(axis4, "minutes");
+        // 暂停时间不计入 minutes
+        st.budget.paused_total_secs = 3600;
+        assert!(budget_exhausted_detail(&st, 1000 + 61).is_none());
+    }
+
+    #[test]
+    fn validate_timeout_error_and_rounds_gate() {
+        let dir = std::env::temp_dir().join(format!("va-goal-val-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        // 1) 成功摘要
+        let ok = run_validate_with_timeout(&dir, "echo 42 passed", 10).unwrap();
+        assert!(ok.contains("exit 0"), "{ok}");
+        assert!(ok.contains("42 passed"), "{ok}");
+        // 2) 失败：Err 带末尾错误输出
+        let err = run_validate_with_timeout(&dir, "echo boom-line >&2; exit 3", 10).unwrap_err();
+        assert!(err.contains("boom-line"), "失败应带错误输出：{err}");
+        assert!(err.contains("3"), "失败应带退出码：{err}");
+        // 3) 超时保护：sleep 被终止并按失败处理
+        let t0 = std::time::Instant::now();
+        let to = run_validate_with_timeout(&dir, "sleep 30", 1).unwrap_err();
+        assert!(to.contains("超时"), "{to}");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "超时应尽快返回");
+        let _ = std::fs::remove_dir_all(&dir);
+        // 4) apply_validate_run 失败时记录 last_validate_error，成功时清空
+        let mut t = task_with_criteria(2, 2);
+        t.validate = "exit 2".into();
+        let (out, summary) = apply_validate_run(&mut t, std::path::Path::new("/tmp"), "echo oops >&2; exit 2", 1);
+        assert_eq!(out, "failed");
+        assert!(summary.contains("oops"));
+        assert!(t.last_validate_error.contains("oops"), "失败摘要应落到 last_validate_error");
+        assert_eq!(t.validate_passes, 0);
+        let (out2, _) = apply_validate_run(&mut t, std::path::Path::new("/tmp"), "echo ok-passed", 2);
+        assert_eq!(out2, "passed");
+        assert!(t.last_validate_error.is_empty(), "成功应清空 last_validate_error");
+        assert_eq!(t.validate_passes, 1);
+        // 5) 轮数门禁：0/2、1/2 拒绝，2/2 放行；无 validate 或无 criteria 放行
+        assert!(validate_rounds_gate(&t).unwrap().contains("1/2"));
+        t.validate_passes = 2;
+        assert!(validate_rounds_gate(&t).is_none());
+        let mut no_val = task_with_criteria(2, 2);
+        no_val.validate.clear();
+        assert!(validate_rounds_gate(&no_val).is_none());
+        let mut no_crit = task_with_criteria(0, 2);
+        no_crit.validate_passes = 0;
+        assert!(validate_rounds_gate(&no_crit).is_none());
+        // 6) continuation prompt 展示 validate 失败摘要
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.tasks[0].last_validate_error = "`cargo test` 失败（退出码 101）：test a ... FAILED".into();
+        let p = continuation_prompt(&st, 0);
+        assert!(p.contains("【validate 上次失败】"), "{}", p);
+        assert!(p.contains("test a ... FAILED"));
+        // 7) Stop hook timeout 升级：旧的 15 → 130，且幂等
+        let sp = std::env::temp_dir().join(format!("va-goal-settings-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&sp);
+        let cmd = "'/x/vibe-anchor' goal hook";
+        std::fs::write(&sp, serde_json::to_string_pretty(&serde_json::json!({
+            "hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 15}]}]}
+        })).unwrap()).unwrap();
+        assert!(add_event_hook(&sp, "Stop", "", cmd, 130).unwrap(), "应升级旧 timeout");
+        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+        assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["timeout"], 130);
+        assert!(!add_event_hook(&sp, "Stop", "", cmd, 130).unwrap(), "已是 130 应幂等不再改");
+        let _ = std::fs::remove_file(&sp);
+    }
+
+    #[test]
+    fn review_freshness_verify_and_evidence_anchors() {
+        // 1) 指纹解析与新鲜度纯函数
+        let rv_fresh = "## 改动摘要（git）\n\n- 改动指纹：abc123\n";
+        assert_eq!(parse_review_fingerprint(rv_fresh).as_deref(), Some("abc123"));
+        assert_eq!(review_freshness(Some(rv_fresh), Some("abc123"), 0, 0), ReviewState::Fresh);
+        assert_eq!(review_freshness(Some(rv_fresh), Some("def456"), 0, 0), ReviewState::Stale);
+        assert_eq!(review_freshness(None, Some("abc"), 0, 0), ReviewState::Missing);
+        // 非 git（无指纹）：mtime 退化判定
+        let rv_nogit = "- 改动指纹：无（非 git 仓库）\n";
+        assert_eq!(review_freshness(Some(rv_nogit), None, 100, 50), ReviewState::Legacy);
+        assert_eq!(review_freshness(Some(rv_nogit), None, 100, 500), ReviewState::Stale);
+        // 2) 真实 git 目录：review → 改代码 → stale → 重新 review → fresh
+        let dir = std::env::temp_dir().join(format!("va-goal-rvf-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let git = |args: &[&str]| {
+            let _ = std::process::Command::new("git").args(args).current_dir(&dir).output();
+        };
+        git(&["init", "-q", "."]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.tasks[0].phases = vec![
+            Phase { name: "review".into(), status: "active".into(), ..Default::default() },
+        ];
+        // 尚未 review → Missing，且 phase_gate_check 应拒绝
+        assert_eq!(review_state_for(&dir, &st.tasks[0], "T1"), ReviewState::Missing);
+        assert!(phase_gate_check(&st.tasks[0], "review", "T1", &dir, "").is_some());
+        // 写 review（带当前指纹）
+        std::fs::create_dir_all(goal_dir(&dir)).unwrap();
+        let fp = worktree_fingerprint(&dir).unwrap();
+        std::fs::write(goal_dir(&dir).join("review-T1.md"), format!("## 改动摘要（git）\n\n- 改动指纹：{fp}\n")).unwrap();
+        assert_eq!(review_state_for(&dir, &st.tasks[0], "T1"), ReviewState::Fresh);
+        assert!(phase_gate_check(&st.tasks[0], "review", "T1", &dir, "").is_none());
+        // 改代码 → stale → phase next 被拒
+        std::fs::write(dir.join("a.txt"), "two\n").unwrap();
+        assert_eq!(review_state_for(&dir, &st.tasks[0], "T1"), ReviewState::Stale);
+        let msg = phase_gate_check(&st.tasks[0], "review", "T1", &dir, "").unwrap();
+        assert!(msg.contains("已过期"), "{msg}");
+        // 重新 review → fresh
+        let fp2 = worktree_fingerprint(&dir).unwrap();
+        assert_ne!(fp, fp2);
+        std::fs::write(goal_dir(&dir).join("review-T1.md"), format!("## 改动摘要（git）\n\n- 改动指纹：{fp2}\n")).unwrap();
+        assert_eq!(review_state_for(&dir, &st.tasks[0], "T1"), ReviewState::Fresh);
+        // 3) goal verify / static_verify_checks：完整任务全 PASS；缺证据/轮数/stale 全 FAIL
+        let mut st2 = state_with(task_with_criteria(2, 2));
+        st2.tasks[0].phases = vec![
+            Phase { name: "review".into(), status: "passed".into(), ..Default::default() },
+            Phase { name: "verify".into(), status: "passed".into(), ..Default::default() },
+        ];
+        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:1 实现并 cargo test 通过".into() });
+        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/goal.rs:2 实测 exit 0".into() });
+        st2.tasks[0].validate_passes = 2;
+        // 此时没有 review 产物 → verify 该项 FAIL（dir 有 git 且无 review-T1.md）
+        let _ = std::fs::write(goal_dir(&dir).join("review-T1.md"), format!("- 改动指纹：{fp2}\n"));
+        let items = verify_checks(&st2, 0, &dir);
+        assert!(items.iter().all(|i| i.pass), "全应 PASS：{:?}", items.iter().map(|i| (&i.name, i.pass, &i.detail)).collect::<Vec<_>>());
+        // 缺一条证据 → FAIL
+        st2.tasks[0].evidence.pop();
+        let items2 = verify_checks(&st2, 0, &dir);
+        assert!(items2.iter().any(|i| i.name == "验收证据" && !i.pass));
+        // validate 轮数不足 → FAIL
+        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/goal.rs:2 实测 exit 0".into() });
+        st2.tasks[0].validate_passes = 1;
+        assert!(verify_checks(&st2, 0, &dir).iter().any(|i| i.name == "validate" && !i.pass));
+        // static_verify_checks（report 用）不含磁盘 review，全绿
+        st2.tasks[0].validate_passes = 2;
+        assert!(static_verify_checks(&st2, 0).iter().all(|i| i.pass));
+        let mut st3 = state_with(task_with_criteria(2, 2));
+        st3.tasks[0].validate_passes = 1;
+        let rp = render_report(&st3, 0);
+        assert!(rp.contains("## 验收自检"), "{}", rp);
+        assert!(rp.contains("✗ validate"), "报告自检应标出 validate 未过：{}", rp);
+        // 4) 证据路径锚点
+        let ps = extract_paths("改了 src/goal.rs:123 和 ./foo/bar.sh，还有 https://x.com/a.html 不算");
+        assert!(ps.contains(&"src/goal.rs".to_string()), "{:?}", ps);
+        assert!(ps.contains(&"foo/bar.sh".to_string()), "{:?}", ps);
+        assert!(!ps.iter().any(|p| p.contains("x.com")), "{:?}", ps);
+        let miss = missing_anchors("改了 src/definitely-not-exist-xyz.rs:10 并跑通", Path::new("/tmp"));
+        assert_eq!(miss, vec!["src/definitely-not-exist-xyz.rs".to_string()]);
+        assert!(missing_anchors("改了 src/goal.rs:10 并跑通", Path::new(env!("CARGO_MANIFEST_DIR"))).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_and_report_budget_section() {
+        let mut st = state_with(Task {
+            id: "T1".into(),
+            title: "实现某功能".into(),
+            criteria: vec!["c1".into(), "c2".into()],
+            validate: "cargo test".into(),
+            status: "achieved".into(),
+            kind: "fix".into(),
+            risk: "high".into(),
+            methodology: "tdd".into(),
+            phases: vec![
+                Phase { name: "red".into(), status: "passed".into(), ..Default::default() },
+                Phase { name: "review".into(), status: "passed".into(), ..Default::default() },
+            ],
+            evidence: vec![
+                Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 实现并 cargo test passed".into() },
+                Evidence { ts: 2, criterion: 2, note: "src/a.rs:2 实测 exit 0".into() },
+            ],
+            validate_passes: 3,
+            auto_achieved: false,
+            ..Default::default()
+        });
+        st.goal_id = "g-audit".into();
+        st.lifecycle = L_ACHIEVED.into();
+        st.budget = Budget { turns_used: 4, turns_max: 10, tokens_used: 500, tokens_max: 1000, minutes_max: 60, started_at: 1000, ..Default::default() };
+        st.history.push(HistoryEntry { ts: 1, event: "evidence".into(), note: "x".into() });
+        st.history.push(HistoryEntry { ts: 1, event: "validate-failed".into(), note: "T1: err".into() });
+        st.history.push(HistoryEntry { ts: 2, event: "rotate".into(), note: "rotate session".into() });
+        st.history.push(HistoryEntry { ts: 3, event: "task-achieved".into(), note: "T1".into() });
+        st.turns_since_progress = 2;
+        let a = build_audit(&st, 1000 + 300);
+        assert_eq!(a.goal_id, "g-audit");
+        assert_eq!(a.turns.used, 4);
+        assert_eq!(a.turns.pct, Some(40));
+        assert_eq!(a.tokens.pct, Some(50));
+        assert_eq!(a.minutes.used, 5);
+        assert_eq!(a.minutes.pct, Some(8));
+        assert_eq!(a.evidence_total, 2);
+        assert_eq!(a.validate_failed_total, 1);
+        assert_eq!(a.rotate_total, 1);
+        assert_eq!(a.auto_achieved_tasks.len(), 0);
+        assert_eq!(a.human_achieved_tasks, vec!["T1".to_string()]);
+        assert_eq!(a.tasks[0].gate, "strict");
+        assert_eq!(a.tasks[0].phases_passed, 2);
+        assert_eq!(a.tasks[0].methodology, "tdd");
+        let txt = render_audit(&a);
+        assert!(txt.contains("goal audit：g-audit"), "{}", txt);
+        assert!(txt.contains("turns: 4/10（40%）"));
+        assert!(txt.contains("tokens: 500/1000（50%）"));
+        assert!(txt.contains("validate 失败 1 次"), "{}", txt);
+        assert!(txt.contains("rotate 1 次"));
+        assert!(txt.contains("T1 实现某功能 [achieved] fix/high[strict] tdd 阶段 2/2 证据 2 validate 3/3 human"), "{}", txt);
+        // JSON 可序列化且字段齐全
+        let j = serde_json::to_value(&a).unwrap();
+        assert_eq!(j["tokens"]["pct"], 50);
+        assert_eq!(j["tasks"][0]["auto_achieved"], false);
+        assert_eq!(j["validate_failed_total"], 1);
+        // report 含「预算与运行审计」段
+        let rp = render_report(&st, 1000 + 300);
+        assert!(rp.contains("## 预算与运行审计"), "{}", rp);
+        assert!(rp.contains("turns：4/10（40%）"));
+        assert!(rp.contains("validate 失败 1"));
+        assert!(rp.contains("人工 achieve 1"));
+        // 不限上限显示 ∞ / 不限
+        st.budget = Budget::default();
+        let a2 = build_audit(&st, 0);
+        assert_eq!(a2.turns.pct, None);
+        let txt2 = render_audit(&a2);
+        assert!(txt2.contains("turns: 0/∞（不限）"), "{}", txt2);
     }
 
     #[test]
