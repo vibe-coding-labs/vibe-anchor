@@ -38,10 +38,18 @@ vibe-anchor new cc-agent --fresh      # 不加 --continue
 vibe-anchor new                              # 用配置默认启动器（claude）
 vibe-claude new cc-opencode --no-attach      # 只起后台
 
-# 3) 接管某个会话（目标可以是会话名 / 绝对路径 / 唯一子串；省略=当前目录）
+# 3) 接管某个会话（目标可以是会话名 / 短号 / Claude session-id 前缀 / 绝对路径 / 唯一子串；省略=当前目录）
 vibe-anchor attach
 vibe-anchor attach va-foo-1a2b3c4d
 vibe-anchor attach ~/github/foo
+
+# 4) 裸目标简写：第一个位置参数不是子命令时自动当作 attach（不用每次打 `a`）
+vc va-vibe-anchor-2                  # 等价 vc a va-vibe-anchor-2
+vc vibe-anchor-2                     # 等价 vc va-vibe-anchor-2（省略 va- 前缀）
+vc 2                                 # 短序号：全库唯一的 va-<slug>-2（同序号多会话会列候选）
+vc c4a49402                          # Claude session-id 前缀（唯一即可，大小写不敏感）
+vc /home/u/github/foo       # 目录（等价 vc a ~/github/foo）
+vc va-vibe-anchor-2 --dry-run        # 选项照常可用（--no-hold / --release-on-exit / --json 等）
 ```
 
 ### 更短的写法（日常）
@@ -49,6 +57,7 @@ vibe-anchor attach ~/github/foo
 ```bash
 cd ~/github/foo
 vibe-claude            # 当前目录只绑定了 1 个会话 → 直接接管；否则进 TUI
+vc vibe-anchor-2       # 直接接管：裸目标等价 attach（也支持 vc 2 / vc <session-id前缀> / vc <目录>）
 vibe-claude a / ls     # 子命令简写：a=attach ls=list n=new r=release d=detach p=prompt c=capture
 vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话（list/ensure 每次也会自动静默对账）
 ```
@@ -284,6 +293,7 @@ max_memory_mb = 0        # 托管 claude 进程树 RSS 总和上限 MB（0=不�
 - **保护规则**：`attached`（有人连着）、`mode=hold`（人工接管）、`working`/`waiting` 的会话不会被自动清理；只清 `dead` 超时、`idle+detached` 超时、超内存/超数量时最老的 `idle+detached`。
 - 清理同时删除 `~/.local/state/vibe-anchor/run/<session>.sh` 与 registry 记录。
 - 同目录多会话：`vc new` 每次新建 `va-<短slug>-<n>`（n = 已有最大序号+1，不复用）；`vc attach`/`vc prompt` 在多会话时提示列出会话名，不再静默选第一个。
+- **目标简写（tab 补全全覆盖）**：`vc <目标>`（省略 `a`）；目标支持精确会话名、省略 `va-` 前缀的 `<slug>-<n>`、纯数字短序号 `n`、Claude `session-id`（全量为 `~/.claude/projects/<slug>/<uuid>.jsonl` 的 UUID，或唯一前缀）、目录路径、唯一子串。补全按前缀提示会话名 / `<slug>-<n>`、数字按序号补全（`vc 2<TAB>` → `vibe-anchor-2`）、UUID 前缀按需从 pane 进程 `/proc/<pid>/fd` 解析。
 
 ## 非目标 / 已知边界
 

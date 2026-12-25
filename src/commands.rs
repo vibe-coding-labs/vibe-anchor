@@ -160,57 +160,195 @@ struct Resolved {
     screen: String,
 }
 
-/// 把一个 target（会话名 / 目录 / 唯一子串）解析到具体 pane。
+/// 会话匹配用候选：会话名 / 目录 / Claude session_id（拿不到为空串）。
+#[derive(Clone)]
+pub(crate) struct Candidate {
+    pub session: String,
+    pub dir: String,
+    pub sid: String,
+}
+
+pub(crate) enum MatchResult {
+    One(usize),
+    Many(Vec<usize>),
+    None,
+}
+
+/// 纯匹配逻辑（不碰 tmux / /proc，便于单测）。按优先级逐级匹配，某一级命中即停：
+///   1. 精确会话名（`va-foo-2`；或省略前缀的 `foo-2` / `shop-web-8f11b741`）
+///   2. 目录绝对路径
+///   3. 短序号：纯数字 `2` → `va-<slug>-2`；`<slug>-<n>` 形式
+///   4. Claude session_id 全量或唯一前缀（大小写不敏感）
+///   5. 唯一子串（session 或目录，大小写不敏感）
+pub(crate) fn match_candidates(
+    cands: &[Candidate],
+    target: &str,
+    abs_dir: Option<&str>,
+    cwd: Option<&str>,
+) -> MatchResult {
+    let raw = target.trim();
+    if raw.is_empty() {
+        return MatchResult::None;
+    }
+    let pick = |idx: Vec<usize>| -> MatchResult {
+        // 多匹配时优先托管会话（va- 前缀）；只剩 1 个就选它
+        if idx.len() > 1 {
+            let managed: Vec<usize> = idx
+                .iter()
+                .copied()
+                .filter(|&i| cands[i].session.starts_with(tmux::SESSION_PREFIX))
+                .collect();
+            if managed.len() == 1 {
+                return MatchResult::One(managed[0]);
+            }
+        }
+        // 仍多候选时：当前目录恰好只有 1 个 → 选它（`cd 项目 && vc 2` 的常见意图）
+        if idx.len() > 1 {
+            if let Some(c) = cwd {
+                let here: Vec<usize> = idx
+                    .iter()
+                    .copied()
+                    .filter(|&i| cands[i].dir.as_str() == c)
+                    .collect();
+                if here.len() == 1 {
+                    return MatchResult::One(here[0]);
+                }
+            }
+        }
+        match idx.len() {
+            0 => MatchResult::None,
+            1 => MatchResult::One(idx[0]),
+            _ => MatchResult::Many(idx),
+        }
+    };
+
+    // 1. 精确会话名（不带 va- 前缀也认）
+    let with_prefix = if raw.starts_with(tmux::SESSION_PREFIX) {
+        raw.to_string()
+    } else {
+        format!("{}{}", tmux::SESSION_PREFIX, raw)
+    };
+    let exact: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.session == raw || c.session == with_prefix)
+        .map(|(i, _)| i)
+        .collect();
+    if !exact.is_empty() {
+        return pick(exact);
+    }
+
+    // 2. 目录绝对路径
+    if let Some(abs) = abs_dir {
+        let by_dir: Vec<usize> = cands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.dir.is_empty() && c.dir == abs)
+            .map(|(i, _)| i)
+            .collect();
+        if !by_dir.is_empty() {
+            return pick(by_dir);
+        }
+    }
+
+    // 3. 短序号：纯数字 n → va-<slug>-n；或 <slug>-<n>
+    if let Ok(n) = raw.parse::<usize>() {
+        if n > 0 {
+            let by_num: Vec<usize> = cands
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    util::parse_session_name(&c.session)
+                        .map(|(_, sn)| sn == n)
+                        .unwrap_or(false)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if !by_num.is_empty() {
+                return pick(by_num);
+            }
+        }
+    }
+
+    // 4. Claude session_id 全量或唯一前缀（大小写不敏感）
+    let lower = raw.to_ascii_lowercase();
+    if !lower.is_empty() && cands.iter().any(|c| !c.sid.is_empty()) {
+        let full: Vec<usize> = cands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.sid.is_empty() && c.sid == lower)
+            .map(|(i, _)| i)
+            .collect();
+        if !full.is_empty() {
+            return pick(full);
+        }
+        let by_prefix: Vec<usize> = cands
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.sid.is_empty() && c.sid.starts_with(&lower))
+            .map(|(i, _)| i)
+            .collect();
+        if !by_prefix.is_empty() {
+            return pick(by_prefix);
+        }
+    }
+
+    // 5. 唯一子串（大小写不敏感；session 或目录）
+    let by_sub: Vec<usize> = cands
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| {
+            c.session.to_ascii_lowercase().contains(&lower)
+                || c.dir.to_ascii_lowercase().contains(&lower)
+        })
+        .map(|(i, _)| i)
+        .collect();
+    pick(by_sub)
+}
+
+/// 把一个 target（会话名 / 短序号 / session_id 前缀 / 目录 / 唯一子串）解析到具体 pane。
 fn resolve_target(ctx: &Ctx, target: &str) -> Result<Resolved, String> {
     let panes = ctx.tmux.list_panes();
-    let mut matches: Vec<&PaneInfo> = Vec::new();
-    // 1. 目录（绝对路径归一化后匹配）
-    if let Ok(abs) = util::normalize_abs(target) {
-        let abs_s = abs.to_string_lossy().to_string();
-        for p in &panes {
-            let dir = dir_of(p);
-            if !dir.is_empty() && dir == abs_s {
-                matches.push(p);
-            }
+    let abs_dir = util::normalize_abs(target)
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    // 只有「像 UUID / UUID 前缀」的目标才去读 /proc 里的 session_id，避免常态开销
+    let looks_sid = target.len() >= 4
+        && target
+            .chars()
+            .all(|c| c.is_ascii_hexdigit() || c == '-');
+    let cands: Vec<Candidate> = panes
+        .iter()
+        .map(|p| Candidate {
+            session: p.session.clone(),
+            dir: dir_of(p),
+            sid: if looks_sid {
+                util::proc_session_id(p.pane_pid).unwrap_or_default()
+            } else {
+                String::new()
+            },
+        })
+        .collect();
+    let cwd = std::env::current_dir()
+        .ok()
+        .map(|p| p.to_string_lossy().to_string());
+    let idx = match match_candidates(&cands, target, abs_dir.as_deref(), cwd.as_deref()) {
+        MatchResult::None => {
+            return Err(format!(
+                "找不到会话 `{target}`（用 `vibe-anchor list` 看有哪些；目标可以是会话名、短序号如 2、<slug>-2、Claude session_id 前缀或目录）"
+            ));
         }
-    }
-    // 2. 精确 session 名
-    if matches.is_empty() {
-        for p in &panes {
-            if p.session == target {
-                matches.push(p);
-            }
+        MatchResult::Many(ids) => {
+            let names: Vec<String> = ids.iter().map(|&i| cands[i].session.clone()).collect();
+            return Err(format!(
+                "`{target}` 匹配到多个会话：{}；请写更精确的名字（如 `vc {}`）或绝对路径",
+                names.join(", "),
+                names[0]
+            ));
         }
-    }
-    // 3. 唯一子串（session / 目录名）
-    if matches.is_empty() {
-        for p in &panes {
-            let dir = dir_of(p);
-            if p.session.contains(target) || dir.contains(target) {
-                matches.push(p);
-            }
-        }
-    }
-    // 优先托管会话
-    if matches.len() > 1 {
-        let managed: Vec<&PaneInfo> = matches.iter().copied().filter(|p| p.is_managed()).collect();
-        if managed.len() == 1 {
-            matches = managed;
-        }
-    }
-    if matches.is_empty() {
-        return Err(format!(
-            "找不到会话 `{target}`（用 `vibe-anchor list` 看有哪些）"
-        ));
-    }
-    if matches.len() > 1 {
-        let names: Vec<String> = matches.iter().map(|p| p.session.clone()).collect();
-        return Err(format!(
-            "`{target}` 匹配到多个会话：{}，请写更精确的名字或绝对路径",
-            names.join(", ")
-        ));
-    }
-    let pane = matches[0].clone();
+        MatchResult::One(i) => i,
+    };
+    let pane = panes[idx].clone();
     let screen = ctx.tmux.capture(&pane.session).unwrap_or_default();
     let st = status::classify(&pane, &screen);
     Ok(Resolved {
@@ -475,6 +613,13 @@ fn print_list_tree(rows: &[ListRow]) {
     print!("{out}");
 }
 
+pub(crate) fn session_display(session: &str) -> String {
+    match util::parse_session_name(session) {
+        Some((slug, n)) => format!("{session} · {slug}-{n}"),
+        None => session.to_string(),
+    }
+}
+
 fn row_cells(r: &ListRow) -> Vec<String> {
     vec![
         r.state.label().to_string(),
@@ -492,7 +637,7 @@ fn row_cells(r: &ListRow) -> Vec<String> {
         r.duration.clone(),
         r.active.clone(),
         r.last_active.clone(),
-        r.session.clone(),
+        session_display(&r.session),
         r.dir.clone(),
     ]
 }
@@ -1274,7 +1419,7 @@ const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux disp
 
 /// client-attached：客户端进入会话时在底部显示一条操作提示（几秒后自动消失）。
 /// 解决「进去之后不知道怎么退出 / 怎么杀会话」的问题。
-const ATTACH_HINT_HOOK_CMD: &str = r##"display-message -d 6000 '离开：Ctrl-z 或 Ctrl-b d · 关闭：vc kill <会话> -y · 回看：PageUp/PageDown（tmux 历史）或 C-b ['"##;
+const ATTACH_HINT_HOOK_CMD: &str = r##"display-message -d 6000 '离开：Ctrl-z 或 Ctrl-b d · 再进：vc <会话|短号|session-id前缀> · 关闭：vc k <会话> -y · 回看：PageUp/PageDown' "##;
 
 /// detach hook / 其他 tmux run-shell 里需要调用的 vibe-anchor 可执行文件路径。
 fn va_bin_path() -> String {
@@ -3237,6 +3382,163 @@ fn cmd_goal(args: crate::cli::GoalArgs) -> i32 {
         Err(e) => {
             eprintln!("vibe-anchor goal：{e}");
             1
+        }
+    }
+}
+
+#[cfg(test)]
+mod target_tests {
+    use super::*;
+
+    fn c(session: &str, dir: &str, sid: &str) -> Candidate {
+        Candidate {
+            session: session.into(),
+            dir: dir.into(),
+            sid: sid.into(),
+        }
+    }
+
+    fn cands() -> Vec<Candidate> {
+        vec![
+            c(
+                "va-vibe-anchor-1",
+                "/home/u/vibe-anchor",
+                "11111111-1111-1111-1111-111111111111",
+            ),
+            c(
+                "va-vibe-anchor-2",
+                "/home/u/vibe-anchor",
+                "c4a49402-fefe-4125-bf6a-8d0eb2812b02",
+            ),
+            c(
+                "va-shop-web-8f11b741",
+                "/home/u/shop-web",
+                "",
+            ),
+            c(
+                "va-example-shop-androi-1c2dcf7a",
+                "/home/u/Android/shop",
+                "abcd0000-0000-0000-0000-000000000000",
+            ),
+            c("other-session", "/home/u/other", ""),
+        ]
+    }
+
+    fn one(r: MatchResult) -> usize {
+        match r {
+            MatchResult::One(i) => i,
+            MatchResult::Many(v) => panic!("multiple: {:?}", v),
+            MatchResult::None => panic!("none"),
+        }
+    }
+
+    #[test]
+    fn match_exact_and_short_name() {
+        let cs = cands();
+        assert_eq!(one(match_candidates(&cs, "va-vibe-anchor-2", None, None)), 1);
+        // 不带 va- 前缀也认
+        assert_eq!(one(match_candidates(&cs, "vibe-anchor-2", None, None)), 1);
+        assert_eq!(one(match_candidates(&cs, "shop-web-8f11b741", None, None)), 2);
+        assert_eq!(one(match_candidates(&cs, "other-session", None, None)), 4);
+    }
+
+    #[test]
+    fn match_dir_exact() {
+        let cs = cands();
+        // 多会话同目录时返回多个候选而不是静默选第一个
+        match match_candidates(&cs, "/home/u/vibe-anchor", Some("/home/u/vibe-anchor"), None) {
+            MatchResult::Many(v) => assert_eq!(v, vec![0, 1]),
+            _ => panic!("expected many"),
+        }
+        assert_eq!(one(match_candidates(&cs, "/home/u/other", Some("/home/u/other"), None)), 4);
+    }
+
+    #[test]
+    fn match_numeric_short() {
+        let cs = cands();
+        // 纯数字：全库只有 va-vibe-anchor-2 序号是 2
+        assert_eq!(one(match_candidates(&cs, "2", None, None)), 1);
+        assert_eq!(one(match_candidates(&cs, "1", None, None)), 0);
+        // 不存在的序号不误匹配
+        assert!(matches!(match_candidates(&cs, "99", None, None), MatchResult::None));
+        // 两个目录都有序号 2 → 多候选（提示写更精确）
+        let mut cs2 = cs.clone();
+        cs2.push(c("va-other-2", "/home/u/other2", ""));
+        match match_candidates(&cs2, "2", None, None) {
+            MatchResult::Many(v) => assert_eq!(v, vec![1, 5]),
+            _ => panic!("expected many"),
+        }
+        // 带 slug 的短名消歧
+        assert_eq!(one(match_candidates(&cs2, "other-2", None, None)), 5);
+        assert_eq!(one(match_candidates(&cs2, "vibe-anchor-2", None, None)), 1);
+    }
+
+    #[test]
+    fn match_session_id_and_prefix() {
+        let cs = cands();
+        assert_eq!(
+            one(match_candidates(
+                &cs,
+                "c4a49402-fefe-4125-bf6a-8d0eb2812b02",
+                None,
+                None
+            )),
+            1
+        );
+        assert_eq!(one(match_candidates(&cs, "C4A49402", None, None)), 1);
+        assert_eq!(one(match_candidates(&cs, "c4a4", None, None)), 1);
+        // 歧义前缀：两个都以 1111 开头？只有第一个，但去掉...
+        assert_eq!(one(match_candidates(&cs, "1111", None, None)), 0);
+    }
+
+    #[test]
+    fn match_substring_and_miss() {
+        let cs = cands();
+        assert_eq!(one(match_candidates(&cs, "shop", None, None)), 3);
+        assert_eq!(one(match_candidates(&cs, "shop-web", None, None)), 2);
+        assert!(matches!(match_candidates(&cs, "no-such", None, None), MatchResult::None));
+        assert!(matches!(match_candidates(&cs, "", None, None), MatchResult::None));
+    }
+
+    #[test]
+    fn match_cwd_tiebreak_only_when_single_in_cwd() {
+        let cs = cands();
+        // 同序号 2 在 two/other2：cwd 在 /home/u/other2 → 选它
+        let mut cs2 = cs.clone();
+        cs2.push(c("va-other-2", "/home/u/other2", ""));
+        assert_eq!(
+            one(match_candidates(&cs2, "2", None, Some("/home/u/other2"))),
+            5
+        );
+        // cwd 不在任何候选目录（或候选目录里不止一个）→ 仍报多候选
+        assert!(matches!(
+            match_candidates(&cs2, "2", None, Some("/tmp")),
+            MatchResult::Many(_)
+        ));
+        // 序号 2 的候选 3 个：cwd 内有 2 个（重复 seq）→ 不唯一，仍报多候选
+        let mut cs4 = cs2.clone();
+        cs4.push(c("va-zother-2", "/home/u/other2", ""));
+        assert!(matches!(
+            match_candidates(&cs4, "2", None, Some("/home/u/other2")),
+            MatchResult::Many(_)
+        ));
+        // 但其中一个在 cwd 内且另一个不在 → cwd 消歧
+        let mut cs5 = cs2.clone();
+        cs5.push(c("va-zother-2", "/home/zother2", ""));
+        assert_eq!(
+            one(match_candidates(&cs5, "2", None, Some("/home/u/other2"))),
+            5
+        );
+    }
+
+    #[test]
+    fn match_ambiguous_substring_reports_many() {
+        let cs = cands();
+        // "vibe-anchor" 是子串，但精确匹配 "vibe-anchor"（= va-vibe-anchor）不存在，
+        // 子串命中 1 & 2 → 多候选，提示用户写精确名
+        match match_candidates(&cs, "vibe-anchor", None, None) {
+            MatchResult::Many(v) => assert_eq!(v, vec![0, 1]),
+            _ => panic!("expected many"),
         }
     }
 }

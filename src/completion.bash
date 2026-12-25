@@ -14,7 +14,7 @@ _va_bin() {
 # 子命令及别名
 _va_subcommands() {
   printf '%s\n' \
-    list ls l start new n attach a release r detach d send s capture c anchor run \
+    list ls l global g start new n attach a release r detach d send s capture c anchor run \
     restart kill k prompt p ensure rename install autostart recover reconcile keep \
     goal doctor config help
 }
@@ -43,13 +43,44 @@ _va_launchers() {
   done
 }
 
-# 会话目标：va socket 与 default tmux 的会话名 + registry 里的目录
+# 会话目标：va socket 与 default tmux 的会话名（含短写 <slug>-<序号>）+ registry 里的目录
+# + 按需补全的 Claude session_id。
 _va_targets() {
   local cur="$1" s d
   if command -v tmux >/dev/null 2>&1; then
     for s in $(tmux -L va list-sessions -F '#{session_name}' 2>/dev/null); do
-      [[ -z "$cur" || "$s" == "$cur"* ]] && printf '%s\n' "$s"
+      if [[ -z "$cur" || "$s" == "$cur"* ]]; then
+        printf '%s\n' "$s"
+      fi
+      # 短写：va-<slug>-<n> → <slug>-<n>（与 va- 名等价，vc <slug>-<n> 可直接用）
+      # 纯数字输入（vc 2<TAB>）额外按序号后缀命中，补全为 <slug>-<n> 方便手敲。
+      if [[ "$s" =~ ^va-(.+-[0-9]+)$ ]]; then
+        local short="${BASH_REMATCH[1]}"
+        if [[ -z "$cur" || "$short" == "$cur"* ]]; then
+          printf '%s\n' "$short"
+        elif [[ "$cur" =~ ^[0-9]+$ && "$short" == *-"$cur" ]]; then
+          printf '%s\n' "$short"
+        fi
+      fi
     done
+    # 从 pane 进程 fd 反查 UUID → 会话名（只在输入像 UUID 前缀时扫，避免常态开销）
+    case "$cur" in
+      *[!0-9a-fA-F-]*|"") ;;
+      *)
+        if [[ ${#cur} -ge 4 ]]; then
+          local pid u cur_l
+          cur_l="${cur,,}"
+          declare -A _uuid_seen=()
+          while IFS=$'\t' read -r pid u; do
+            [[ -z "$u" || -n "${_uuid_seen[$u]:-}" ]] && continue
+            _uuid_seen[$u]=1
+            [[ "${u:0:${#cur_l}}" == "$cur_l" ]] && printf '%s\n' "$u"
+          done < <(tmux -L va list-panes -a -F '#{pane_pid}' 2>/dev/null | while read -r pid; do
+            ls -l "/proc/$pid/fd" 2>/dev/null | sed -n 's/^.* -> .*\([0-9a-f]\{8\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{4\}-[0-9a-f]\{12\}\).*/'$pid'\t\1/p'
+          done)
+        fi
+        ;;
+    esac
     for s in $(tmux list-sessions -F '#{session_name}' 2>/dev/null); do
       [[ -z "$cur" || "$s" == "$cur"* ]] && printf '%s\n' "$s"
     done
@@ -60,6 +91,14 @@ _va_targets() {
       [[ -z "$cur" || "$d" == "$cur"* ]] && printf '%s\n' "$d"
     done < <(grep -o '"dir":[[:space:]]*"[^"]*"' "$reg" 2>/dev/null | sed 's/^"dir":[[:space:]]*"//; s/"$//')
   fi
+}
+
+# 子命令名前缀（用于判断某个词是不是已知子命令）
+_va_is_subcmd() {
+  case "$1" in
+    list|ls|l|global|g|start|new|n|attach|a|release|r|detach|d|send|s|capture|c|anchor|run|restart|kill|k|prompt|p|ensure|rename|install|autostart|recover|reconcile|keep|prune|goal|doctor|config|help) return 0 ;;
+  esac
+  return 1
 }
 
 _va_complete() {
@@ -78,6 +117,16 @@ _va_complete() {
     esac
   done
 
+  # 第一个非选项词不是已知子命令 → 隐式 attach 的目标：后续只补选项或更多目标
+  if [[ -n "$sub" ]] && ! _va_is_subcmd "$sub"; then
+    if [[ "$cur" == -* ]]; then
+      COMPREPLY=($(compgen -W "--no-hold --release-on-exit --dry-run --switch --json -t --tui" -- "$cur"))
+    else
+      COMPREPLY=($(compgen -W "$(_va_targets "$cur")" -- "$cur"))
+    fi
+    return 0
+  fi
+
   # 选项值补全
   case "$prev" in
     --dir|-d)
@@ -92,12 +141,32 @@ _va_complete() {
       ;;
   esac
 
-  # 还没有子命令：补全部子命令
+  # 还没有子命令：选项补选项；否则同时补子命令与「裸目标」（vc <会话名|短号|session-id|目录> 等价 vc a <目标>）
   if [[ -z "$sub" ]]; then
     if [[ "$cur" == -* ]]; then
       COMPREPLY=($(compgen -W "--json -t --tui --help --version -h -V" -- "$cur"))
     else
-      COMPREPLY=($(compgen -W "$(_va_subcommands)" -- "$cur"))
+      # 子命令用 compgen 按前缀过滤；目标由 _va_targets 自己过滤（含纯数字按序号后缀）。
+      # 像 UUID（>=4 位十六进制/连字符）时只补 session-id，不再混入子命令与目录。
+      local t
+      local -a _cands=()
+      case "$cur" in
+        ""|-*) ;;
+        *[!0-9a-fA-F-]*) ;;
+        *)
+          if [[ ${#cur} -ge 4 ]]; then
+            while IFS= read -r t; do
+              [[ -n "$t" ]] && _cands+=("$t")
+            done < <(_va_targets "$cur")
+            COMPREPLY=("${_cands[@]}")
+            return 0
+          fi
+          ;;
+      esac
+      while IFS= read -r t; do
+        [[ -n "$t" ]] && _cands+=("$t")
+      done < <(compgen -W "$(_va_subcommands)" -- "$cur"; _va_targets "$cur")
+      COMPREPLY=("${_cands[@]}")
     fi
     return 0
   fi

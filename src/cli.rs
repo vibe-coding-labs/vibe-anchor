@@ -1,6 +1,55 @@
 //! 命令行定义（clap derive）。
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
+
+/// 把「裸目标」重写为隐式 `attach <目标>`：
+///   只需第一个位置参数不是已知子命令/别名/选项时才重写，
+///   所以 `vc va-foo-2`、`vc vibe-anchor-2`、`vc 2`、`vc <session-id前缀>` 都等价于 `vc a <...>`。
+pub fn normalize_argv(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    let lossy: Vec<String> = args
+        .iter()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    match implicit_attach_index(&lossy) {
+        Some(idx) => {
+            let mut out = args;
+            out.insert(idx, std::ffi::OsString::from("attach"));
+            out
+        }
+        None => args,
+    }
+}
+
+/// 返回需要插入 `attach` 的位置（argv 下标）；无需重写返回 None。
+pub(crate) fn implicit_attach_index(args: &[String]) -> Option<usize> {
+    if args.is_empty() {
+        return None;
+    }
+    let mut subs: Vec<String> = Vec::new();
+    for sc in Cli::command().get_subcommands() {
+        subs.push(sc.get_name().to_string());
+        subs.extend(sc.get_all_aliases().map(|s| s.to_string()));
+    }
+    subs.push("help".into());
+    for (i, a) in args.iter().enumerate().skip(1) {
+        if a == "--" {
+            return None;
+        }
+        if a.starts_with('-') {
+            // 顶层全局选项（--json / -t --tui / -h --help / -V --version）都留在原位；
+            // help/version 出现时绝不重写，避免把 `vc --help foo` 变成 attach。
+            if matches!(a.as_str(), "-h" | "--help" | "-V" | "--version") {
+                return None;
+            }
+            continue;
+        }
+        if subs.iter().any(|s| s == a) {
+            return None;
+        }
+        return Some(i);
+    }
+    None
+}
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -8,7 +57,7 @@ use clap::{Args, Parser, Subcommand};
     version,
     about = "把 Claude Code 会话锚在 tmux 里——SSH 断了照常 7x24 跑，随时列出、接管、交还",
     long_about = "vibe-anchor 管理「锚定」在 tmux 中的 Claude Code 会话。\n\n\
-日常流程：\n  vibe-anchor new cc-opencode     # 在当前目录用 cc-opencode 起会话并进入\n  Ctrl-b d 离开（会话继续在后台跑，mode 自动恢复）\n  vibe-anchor                    # 当前目录只绑定了 1 个会话时直接接管；否则进 TUI\n  vibe-anchor list                # 当前目录绑定的会话（--all 全部）\n  vibe-anchor attach <目标>       # 人类接管（进入即 hold，离开恢复）；或直接 vibe-anchor attach 当前目录\n  vibe-anchor prompt <文本>       # 不动终端，直接在当前目录的会话里投一句话\n  vibe-anchor reconcile           # 目录改名后认领会话、报告孤儿会话（自动在每次命令前执行）\n\n约定：\n  • 隔离键是目录的绝对路径（同一目录只允许一个锚定会话，除非 --force）。\n  • 启动器直接用你 PATH 上的命令：claude、cc-opencode、cc-agent、cc-code…\n  • 会话名形如 va-<目录名>-<hash8>，断开终端不影响运行。\n  • 在 Claude Code 子会话里用 `va` 会自动清 TMUX 并进交互 TUI（见 `va install`）。"
+日常流程：\n  vibe-anchor new cc-opencode     # 在当前目录用 cc-opencode 起会话并进入\n  Ctrl-b d 离开（会话继续在后台跑，mode 自动恢复）\n  vibe-anchor                    # 当前目录只绑定了 1 个会话时直接接管；否则进 TUI\n  vibe-anchor list                # 当前目录绑定的会话（--all 全部）\n  vibe-anchor attach <目标>       # 人类接管（进入即 hold，离开恢复）；或直接 vibe-anchor attach 当前目录\n  vibe-anchor <目标>              # 同上，裸目标简写（等价 attach；vc va-foo-2 / vc vibe-anchor-2 / vc 2 / vc <session-id前缀> / vc 目录）\n  vibe-anchor prompt <文本>       # 不动终端，直接在当前目录的会话里投一句话\n  vibe-anchor reconcile           # 目录改名后认领会话、报告孤儿会话（自动在每次命令前执行）\n\n约定：\n  • 隔离键是目录的绝对路径（同一目录只允许一个锚定会话，除非 --force）。\n  • 启动器直接用你 PATH 上的命令：claude、cc-opencode、cc-agent、cc-code…\n  • 会话名形如 va-<目录名>-<hash8>，断开终端不影响运行。\n  • 在 Claude Code 子会话里用 `va` 会自动清 TMUX 并进交互 TUI（见 `va install`）。"
 )]
 pub struct Cli {
     /// 输出 JSON（适合脚本；交互模式本身不可用）
@@ -37,7 +86,8 @@ pub enum Command {
     /// 例：vibe-anchor new cc-opencode-001
     #[command(alias = "n")]
     New(NewArgs),
-    /// 接管 / 进入某个会话：自动切到「人工接管」hold，退出后可选交还自动
+    /// 接管 / 进入某个会话：自动切到「人工接管」hold，退出后可选交还自动。
+    /// 可省略子命令：`vc <目标>` 等价 `vc a <目标>`（会话名 / 短号 2 或 vibe-anchor-2 / Claude session-id 前缀 / 目录 / 唯一子串）
     #[command(alias = "a")]
     Attach(AttachArgs),
     /// 把会话切回自动模式（交给外部驱动/继续无人值守）
@@ -212,7 +262,7 @@ pub struct NewArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct AttachArgs {
-    /// 会话名 / 目录绝对路径 / 唯一子串；省略 = 当前目录绑定的会话
+    /// 会话名 / 短号（2 或 slug-2）/ Claude session-id（全量或唯一前缀）/ 目录绝对路径 / 唯一子串；省略 = 当前目录绑定的会话
     pub target: Option<String>,
     /// 进入后不切换 mode（默认进入即 hold）
     #[arg(long)]
@@ -387,4 +437,49 @@ pub struct DoctorArgs {
 #[derive(Args, Debug, Clone)]
 pub struct AutostartArgs {
     pub target: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn v(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn implicit_attach_rewrite() {
+        assert_eq!(implicit_attach_index(&v(&["vc", "va-foo-2"])), Some(1));
+        assert_eq!(implicit_attach_index(&v(&["vc", "vibe-anchor-2"])), Some(1));
+        assert_eq!(implicit_attach_index(&v(&["vc", "2"])), Some(1));
+        assert_eq!(
+            implicit_attach_index(&v(&["vc", "--json", "va-foo-2"])),
+            Some(2)
+        );
+        assert_eq!(
+            implicit_attach_index(&v(&["vc", "--dry-run", "va-foo-2"])),
+            Some(2)
+        );
+        assert_eq!(implicit_attach_index(&v(&["vc", "=="])), Some(1));
+        assert_eq!(implicit_attach_index(&v(&["vc", "./some-dir"])), Some(1));
+    }
+
+    #[test]
+    fn implicit_attach_keeps_known_commands_and_flags() {
+        for cmd in [
+            "list", "ls", "l", "attach", "a", "new", "n", "start", "kill", "k", "goal", "help",
+        ] {
+            assert_eq!(
+                implicit_attach_index(&v(&["vc", cmd])),
+                None,
+                "known command {cmd} must not be rewritten"
+            );
+        }
+        assert_eq!(implicit_attach_index(&v(&["vc", "-t"])), None);
+        assert_eq!(implicit_attach_index(&v(&["vc", "--help"])), None);
+        assert_eq!(implicit_attach_index(&v(&["vc", "--help", "foo"])), None);
+        assert_eq!(implicit_attach_index(&v(&["vc", "--json"])), None);
+        assert_eq!(implicit_attach_index(&v(&["vc"])), None);
+        assert_eq!(implicit_attach_index(&v(&["vc", "--", "foo"])), None);
+    }
 }

@@ -124,6 +124,63 @@ pub fn short_slug_for_dir(dir: &str) -> String {
     }
 }
 
+/// 某个托管会话对应的 Claude Code session_id（UUID）。
+/// 读取路径：/proc/<pane_pid>/fd 里指向 .../<uuid>/ 的目录/文件（claude 打开的任务/输出目录带 UUID）。
+/// 拿不到就返回 None，不影响其他匹配方式。
+pub fn proc_session_id(pane_pid: u32) -> Option<String> {
+    if pane_pid == 0 {
+        return None;
+    }
+    let fd_dir = PathBuf::from(format!("/proc/{pane_pid}/fd"));
+    let rd = std::fs::read_dir(&fd_dir).ok()?;
+    let mut found: Option<String> = None;
+    for ent in rd.flatten() {
+        let link = match std::fs::read_link(ent.path()) {
+            Ok(t) => t.to_string_lossy().into_owned(),
+            Err(_) => continue,
+        };
+        if let Some(u) = uuid_in_path(&link) {
+            match &found {
+                Some(prev) if prev != &u => return None, // 多个不同 UUID 不猜
+                _ => found = Some(u),
+            }
+        }
+    }
+    found
+}
+
+/// 从任意路径字符串里提取第一个 UUID（8-4-4-4-12 十六进制）。
+pub fn uuid_in_path(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let is_hex = |c: u8| c.is_ascii_hexdigit();
+    let mut i = 0usize;
+    while i + 36 <= b.len() {
+        let w = &b[i..i + 36];
+        let ok = w.iter().enumerate().all(|(j, &c)| match j {
+            8 | 13 | 18 | 23 => c == b'-',
+            _ => is_hex(c),
+        });
+        if ok {
+            return Some(s[i..i + 36].to_ascii_lowercase());
+        }
+        i += 1;
+    }
+    None
+}
+
+/// 解析会话名 va-<slug>-<序号>：返回 (slug, 序号)。
+/// slug 本身可含 `-`；从末尾取数字段。非该形态返回 None。
+pub fn parse_session_name(name: &str) -> Option<(&str, usize)> {
+    let rest = name.strip_prefix(crate::tmux::SESSION_PREFIX)?;
+    let idx = rest.rfind('-')?;
+    let (slug, num) = rest.split_at(idx);
+    let n = num.strip_prefix('-')?.parse::<usize>().ok()?;
+    if slug.is_empty() || n == 0 {
+        return None;
+    }
+    Some((slug, n))
+}
+
 pub fn human_duration(secs: i64) -> String {
     if secs < 0 {
         return "-".into();
@@ -344,5 +401,28 @@ mod tests {
     fn truncate_cjk() {
         assert_eq!(truncate_width("中文测试", 6), "中文…");
         assert_eq!(display_width("中文"), 4);
+    }
+
+    #[test]
+    fn uuid_extract() {
+        assert_eq!(
+            uuid_in_path("/tmp/claude-1000/-home-x/8A9BD9A6-F1FC-47E4-AEA8-455CAB3FD12A/tasks/a.output"),
+            Some("8a9bd9a6-f1fc-47e4-aea8-455cab3fd12a".into())
+        );
+        assert_eq!(uuid_in_path("/no/uuid/here"), None);
+        // 长度不足 / 格式不对不误报
+        assert_eq!(uuid_in_path("/a/8a9bd9a6-f1fc-47e4-aea8-455cab3fd12z/x"), None);
+    }
+
+    #[test]
+    fn parse_session_names() {
+        assert_eq!(parse_session_name("va-vibe-anchor-2"), Some(("vibe-anchor", 2)));
+        assert_eq!(
+            parse_session_name("va-cn-example-shop-androi-1c2dcf7a"),
+            None
+        );
+        assert_eq!(parse_session_name("va-shop-web-8f11b741"), None);
+        assert_eq!(parse_session_name("va-solo"), None);
+        assert_eq!(parse_session_name("va-x-0"), None);
     }
 }

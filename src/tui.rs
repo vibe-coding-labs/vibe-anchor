@@ -757,7 +757,7 @@ fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
                         util::truncate_width(&r.duration, 7),
                         util::truncate_width(&r.active, 7),
                         util::truncate_width(&r.last_active, 19),
-                        util::truncate_width(&r.session, sess_w),
+                        util::truncate_width(&crate::commands::session_display(&r.session), sess_w),
                         sess_w = sess_w
                     )
                 } else {
@@ -965,4 +965,16 @@ mod tests {
         assert_eq!(list_height(30, false), 30 - 3);
         assert_eq!(list_height(5, true), 1);
     }
+    #[test]
+    fn session_display_short_hint() {
+        assert_eq!(
+            crate::commands::session_display("va-vibe-anchor-2"),
+            "va-vibe-anchor-2 · vibe-anchor-2"
+        );
+        assert_eq!(
+            crate::commands::session_display("va-com-example-shop-1c2dcf7a"),
+            "va-com-example-shop-1c2dcf7a"
+        );
+    }
+
 }
