@@ -351,8 +351,8 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
             if key == "y" || key == "Y" {
                 let _ = ctx.tmux.kill_session(&pending);
                 let _ = std::fs::remove_file(crate::launch::run_script_path(&pending));
-                ctx.registry.remove(&pending);
-                let _ = ctx.registry.save();
+                let _ = crate::store::Registry::update(|reg| reg.remove(&pending));
+                ctx.registry = crate::store::Registry::load();
                 ui.message = format!("已关闭 {pending}");
                 ui.last_refresh = None;
             } else {
@@ -506,10 +506,11 @@ fn inner(ctx: &mut Ctx, tty: &mut File) -> Result<Action, String> {
                     let name = r.session.clone();
                     let new = if r.mode == "auto" { "hold" } else { "auto" };
                     let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, new);
-                    if let Some(rec) = ctx.registry.get_mut(&name) {
-                        rec.mode = new.into();
-                        let _ = ctx.registry.save();
-                    }
+                    let _ = crate::store::Registry::update(|reg| {
+                        if let Some(rec) = reg.get_mut(&name) {
+                            rec.mode = new.into();
+                        }
+                    });
                     ui.message = format!("{name} -> {new}");
                     ui.last_refresh = None;
                 }

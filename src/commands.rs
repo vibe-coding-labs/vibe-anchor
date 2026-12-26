@@ -42,9 +42,6 @@ impl Ctx {
         self.registry = Registry::load();
     }
 
-    fn save_registry(&self) -> Result<(), String> {
-        self.registry.save()
-    }
 
     fn managed_panes(&self) -> Vec<PaneInfo> {
         self.tmux
@@ -418,60 +415,59 @@ fn is_auto(p: &PaneInfo) -> bool {
 /// 顺手对账（静默）：目录被改名后认领会话，更新 @va_dir / registry。开销很小（只做一次 list-panes）。
 fn auto_reconcile(ctx: &Ctx) {
     let panes = ctx.tmux.list_panes();
-    let mut reg = Registry::load();
-    let mut changed = false;
-    for p in panes.iter().filter(|p| p.is_managed()) {
-        // 1) 目录改名认领
-        let real = if !p.current_path.is_empty() {
-            &p.current_path
-        } else {
-            &p.va_dir
-        };
-        if !p.va_dir.is_empty()
-            && !real.is_empty()
-            && p.va_dir != *real
-            && !std::path::Path::new(&p.va_dir).is_dir()
-        {
-            let _ = ctx.tmux.set_opt(&p.session, tmux::OPT_DIR, real);
-            if let Some(rec) = reg.get_mut(&p.session) {
-                rec.dir = real.clone();
-                changed = true;
+    let managed: Vec<&PaneInfo> = panes.iter().filter(|p| p.is_managed()).collect();
+    if managed.is_empty() {
+        return;
+    }
+    let _ = Registry::update(|reg| {
+        for p in &managed {
+            // 1) 目录改名认领
+            let real = if !p.current_path.is_empty() {
+                &p.current_path
+            } else {
+                &p.va_dir
+            };
+            if !p.va_dir.is_empty()
+                && !real.is_empty()
+                && p.va_dir != *real
+                && !std::path::Path::new(&p.va_dir).is_dir()
+            {
+                let _ = ctx.tmux.set_opt(&p.session, tmux::OPT_DIR, real);
+                if let Some(rec) = reg.get_mut(&p.session) {
+                    rec.dir = real.clone();
+                }
+            }
+            // 2) registry 丢记录时从 tmux @va_* 元数据自愈（并发写/手工 rm 后仍能 ensure 回来）
+            if reg.get(&p.session).is_none() && !p.va_dir.is_empty() {
+                reg.upsert(SessionRec {
+                    session: p.session.clone(),
+                    dir: p.va_dir.clone(),
+                    launcher: p.va_launcher.clone(),
+                    command: if p.va_launcher_cmd.is_empty() {
+                        p.va_launcher.clone()
+                    } else {
+                        p.va_launcher_cmd.clone()
+                    },
+                    args: vec![],
+                    mode: if p.va_mode.is_empty() {
+                        "auto".into()
+                    } else {
+                        p.va_mode.clone()
+                    },
+                    created_at: if p.va_created > 0 {
+                        p.va_created
+                    } else {
+                        p.created
+                    },
+                    last_activity: String::new(),
+                    last_attached_at: 0,
+                    active_secs: 0,
+                    last_sample_at: 0,
+                    last_state: String::new(),
+                });
             }
         }
-        // 2) registry 丢记录时从 tmux @va_* 元数据自愈（并发写/手工 rm 后仍能 ensure 回来）
-        if reg.get(&p.session).is_none() && !p.va_dir.is_empty() {
-            reg.upsert(SessionRec {
-                session: p.session.clone(),
-                dir: p.va_dir.clone(),
-                launcher: p.va_launcher.clone(),
-                command: if p.va_launcher_cmd.is_empty() {
-                    p.va_launcher.clone()
-                } else {
-                    p.va_launcher_cmd.clone()
-                },
-                args: vec![],
-                mode: if p.va_mode.is_empty() {
-                    "auto".into()
-                } else {
-                    p.va_mode.clone()
-                },
-                created_at: if p.va_created > 0 {
-                    p.va_created
-                } else {
-                    p.created
-                },
-                last_activity: String::new(),
-                last_attached_at: 0,
-                active_secs: 0,
-                last_sample_at: 0,
-                last_state: String::new(),
-            });
-            changed = true;
-        }
-    }
-    if changed {
-        let _ = reg.save();
-    }
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -819,8 +815,8 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
     let ids: Vec<String> = pm.iter().map(|p| p.pane_id.clone()).collect();
     let screens = ctx.tmux.capture_many(&ids);
     // registry 只读写一次（之前每行 load+save 一次，300 会话 = 600 次文件 IO）
-    let mut reg = Registry::load();
-    let mut reg_dirty = false;
+    let reg = Registry::load();
+    let mut samples: Vec<(String, i64, i64, String)> = Vec::new();
     for p in pm {
         let screen = screens.get(&p.pane_id).cloned().unwrap_or_default();
         let st = status::classify(p, &screen);
@@ -838,7 +834,7 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
         let duration = util::human_duration(now - p.created);
         // 累计活跃时间：从 registry 读，按「上次采样到现在的间隔」在 working 时累加
         let (active_secs, last_active) = {
-            let rec = reg.get_mut(&p.session);
+            let rec = reg.get(&p.session);
             let mut active = 0i64;
             let mut last = p.activity;
             if let Some(rec) = rec {
@@ -847,13 +843,15 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
                     let delta = (now - rec.last_sample_at).max(0);
                     active += delta;
                 }
-                rec.active_secs = active;
-                rec.last_sample_at = now;
-                rec.last_state = st.state.label().to_string();
+                samples.push((
+                    p.session.clone(),
+                    active,
+                    now,
+                    st.state.label().to_string(),
+                ));
                 if rec.last_attached_at > last {
                     last = rec.last_attached_at;
                 }
-                reg_dirty = true;
             }
             (active, last)
         };
@@ -878,8 +876,18 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
             activity: p.activity,
         });
     }
-    if reg_dirty {
-        let _ = reg.save();
+    // 采样字段只按会话精确 merge 写回：绝不用进入时读到的旧快照整份覆盖
+    // （否则并发进程刚写入的其他项目记录会被抹掉）。
+    if !samples.is_empty() {
+        let _ = Registry::update(|reg| {
+            for (sess, active, at, state) in &samples {
+                if let Some(r) = reg.get_mut(sess) {
+                    r.active_secs = *active;
+                    r.last_sample_at = *at;
+                    r.last_state = state.clone();
+                }
+            }
+        });
     }
     rows.sort_by(|a, b| b.activity.cmp(&a.activity));
     rows
@@ -1034,11 +1042,9 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
             .collect();
         for p in &dead {
             let _ = ctx.tmux.kill_session(&p.session);
-            ctx.registry.remove(&p.session);
+            let _ = Registry::update(|reg| reg.remove(&p.session));
         }
-        if !dead.is_empty() {
-            let _ = ctx.save_registry();
-        }
+        ctx.reload_registry();
     }
 
     // 数量上限检查（[limits]）：先尝试自动清理可清理的 idle/dead，再判断是否仍超限
@@ -1322,23 +1328,23 @@ pub(crate) fn tmux_start(
         .run(&["set-option", "-t", name, "history-limit", "50000"]);
     let _ = ctx.tmux.run(&["set-option", "-t", name, "mouse", "off"]);
     let _ = ctx.tmux.set_opt(name, "window-size", "latest");
-    // 记录 registry
-    let mut reg = Registry::load();
-    reg.upsert(SessionRec {
-        session: name.into(),
-        dir: dir.into(),
-        launcher: launcher_name.into(),
-        command: launcher_cmd.into(),
-        args: extra_args.to_vec(),
-        mode: if hold { "hold".into() } else { "auto".into() },
-        created_at: now_secs(),
-        last_activity: String::new(),
-        last_attached_at: 0,
-        active_secs: 0,
-        last_sample_at: 0,
-        last_state: String::new(),
-    });
-    reg.save()?;
+    // 记录 registry（锁内 merge，避免覆盖其他进程刚写入的记录）
+    Registry::update(|reg| {
+        reg.upsert(SessionRec {
+            session: name.into(),
+            dir: dir.into(),
+            launcher: launcher_name.into(),
+            command: launcher_cmd.into(),
+            args: extra_args.to_vec(),
+            mode: if hold { "hold".into() } else { "auto".into() },
+            created_at: now_secs(),
+            last_activity: String::new(),
+            last_attached_at: 0,
+            active_secs: 0,
+            last_sample_at: 0,
+            last_state: String::new(),
+        });
+    })?;
     ctx.tmux.session_pid(name)
 }
 
@@ -1714,11 +1720,13 @@ fn attach_session(
     });
     if set_hold {
         let _ = ctx.tmux.set_opt(name, tmux::OPT_MODE, "hold");
-        if let Some(rec) = ctx.registry.get_mut(name) {
-            rec.mode = "hold".into();
-            rec.last_attached_at = now_secs();
-            let _ = ctx.save_registry();
-        }
+        let now = now_secs();
+        let _ = Registry::update(|reg| {
+            if let Some(rec) = reg.get_mut(name) {
+                rec.mode = "hold".into();
+                rec.last_attached_at = now;
+            }
+        });
         // 记下进入前的模式，供 detached 客户端（autostart unit）退出时恢复。
         // 多客户端同时 attach 时只保留第一个进入前的值，避免第二个客户端把 prev 覆盖成 hold。
         if ctx.tmux.get_opt(name, tmux::OPT_PREV_MODE).is_empty() {
@@ -1742,10 +1750,11 @@ fn attach_session(
         .map(|p| p.attached_count > 0)
         .unwrap_or(false);
     if still && !release_on_exit {
-        if let Some(rec) = ctx.registry.get_mut(name) {
-            rec.mode = "hold".into();
-            let _ = ctx.save_registry();
-        }
+        let _ = Registry::update(|reg| {
+            if let Some(rec) = reg.get_mut(name) {
+                rec.mode = "hold".into();
+            }
+        });
         return Ok(0);
     }
     let resume = ctx.tmux.get_opt(name, tmux::OPT_PREV_MODE);
@@ -1758,10 +1767,11 @@ fn attach_session(
         prev
     };
     let _ = ctx.tmux.set_opt(name, tmux::OPT_MODE, &new_mode);
-    if let Some(rec) = ctx.registry.get_mut(name) {
-        rec.mode = new_mode;
-        let _ = ctx.save_registry();
-    }
+    let _ = Registry::update(|reg| {
+        if let Some(rec) = reg.get_mut(name) {
+            rec.mode = new_mode.clone();
+        }
+    });
     Ok(0)
 }
 
@@ -1925,10 +1935,11 @@ fn cmd_release(ctx: &mut Ctx, args: ReleaseArgs) -> Result<i32, String> {
         ));
     }
     ctx.tmux.set_opt(&name, tmux::OPT_MODE, "auto")?;
-    if let Some(rec) = ctx.registry.get_mut(&name) {
-        rec.mode = "auto".into();
-        let _ = ctx.save_registry();
-    }
+    let _ = Registry::update(|reg| {
+        if let Some(rec) = reg.get_mut(&name) {
+            rec.mode = "auto".into();
+        }
+    });
     if ctx.json {
         println!("{}", json!({"ok": true, "session": name, "mode": "auto"}));
     } else {
@@ -2264,8 +2275,8 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
     }
     let _ = ctx.tmux.kill_session(&name);
     let _ = std::fs::remove_file(launch::run_script_path(&name));
-    ctx.registry.remove(&name);
-    ctx.save_registry()?;
+    Registry::update(|reg| reg.remove(&name))?;
+    ctx.reload_registry();
     if ctx.json {
         println!("{}", json!({"ok": true, "killed": name}));
     } else {
@@ -2663,10 +2674,10 @@ fn run_prune(ctx: &mut Ctx, dry_run: bool) -> Vec<(String, String)> {
         for (name, _) in &victims {
             let _ = ctx.tmux.kill_session(name);
             let _ = std::fs::remove_file(launch::run_script_path(name));
-            ctx.registry.remove(name);
+            let _ = Registry::update(|reg| reg.remove(name));
         }
         if !victims.is_empty() {
-            let _ = ctx.save_registry();
+            ctx.reload_registry();
         }
     }
     victims
@@ -2903,10 +2914,12 @@ fn cmd_rename(ctx: &mut Ctx, args: RenameArgs) -> Result<i32, String> {
         return Err(format!("已存在会话：{new_name}"));
     }
     ctx.tmux.run(&["rename-session", "-t", &old, &new_name])?;
-    if let Some(rec) = ctx.registry.get_mut(&old) {
-        rec.session = new_name.clone();
-    }
-    ctx.save_registry()?;
+    Registry::update(|reg| {
+        if let Some(rec) = reg.get_mut(&old) {
+            rec.session = new_name.clone();
+        }
+    })?;
+    ctx.reload_registry();
     if ctx.json {
         println!("{}", json!({"ok": true, "from": old, "to": new_name}));
     } else {
@@ -3051,10 +3064,11 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
         let new_mode = if resume.is_empty() { prev } else { resume };
         let _ = ctx.tmux.set_opt(&name, tmux::OPT_MODE, &new_mode);
         let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, "");
-        if let Some(rec) = ctx.registry.get_mut(&name) {
-            rec.mode = new_mode;
-            let _ = ctx.save_registry();
-        }
+        let _ = Registry::update(|reg| {
+            if let Some(rec) = reg.get_mut(&name) {
+                rec.mode = new_mode.clone();
+            }
+        });
     }
     // 把发起本次 attach 的那个外层客户端切回它原来的会话；随后本 pane 退出，
     // 临时 view 会话自动销毁。必须带 -c <client_tty>：不带的话 tmux 会切最近活跃的
@@ -3085,7 +3099,7 @@ fn cmd_reconcile(ctx: &mut Ctx, args: ReconcileArgs) -> Result<i32, String> {
     let mut report: Vec<String> = Vec::new();
     let mut renamed = 0;
     let mut changed_reg = false;
-    let mut reg = Registry::load();
+    let mut claims: Vec<(String, String)> = Vec::new();
     for p in panes.iter().filter(|p| p.is_managed()) {
         let real = if !p.current_path.is_empty() {
             p.current_path.clone()
@@ -3103,15 +3117,20 @@ fn cmd_reconcile(ctx: &mut Ctx, args: ReconcileArgs) -> Result<i32, String> {
         let line = format!("认领改名：{}  {} -> {}", p.session, p.va_dir, real);
         if !args.dry_run {
             let _ = ctx.tmux.set_opt(&p.session, tmux::OPT_DIR, &real);
-            if let Some(rec) = reg.get_mut(&p.session) {
-                rec.dir = real.clone();
-                changed_reg = true;
-            }
+            claims.push((p.session.clone(), real.clone()));
         }
         report.push(line);
     }
-    if changed_reg && !args.dry_run {
-        let _ = reg.save();
+    if !args.dry_run && !claims.is_empty() {
+        let _ = Registry::update(|reg| {
+            for (sess, real) in &claims {
+                if let Some(rec) = reg.get_mut(sess) {
+                    rec.dir = real.clone();
+                }
+            }
+        });
+        changed_reg = true;
+        ctx.reload_registry();
     }
     // registry 中记录但 tmux 无会话 / pane dead
     let live_names: Vec<String> = panes.iter().map(|p| p.session.clone()).collect();
@@ -3156,8 +3175,8 @@ fn cmd_reconcile(ctx: &mut Ctx, args: ReconcileArgs) -> Result<i32, String> {
         for name in to_prune {
             if !args.dry_run {
                 let _ = ctx.tmux.kill_session(&name);
-                ctx.registry.remove(&name);
-                let _ = ctx.save_registry();
+                let _ = Registry::update(|reg| reg.remove(&name));
+                ctx.reload_registry();
             }
             report.push(format!("已清理死会话：{name}"));
         }

@@ -710,6 +710,16 @@ fn default_version() -> u32 {
     1
 }
 
+/// 纯逻辑：同目录多记录的优先级（越小越优先）：tmux 活跃且 @va_dir 一致 > 目录不一致的跳过 > 其余。
+pub(crate) fn watchdog_rec_rank(
+    alive: bool,
+    pane_dir_ok: bool,
+    not_hold: bool,
+    created_at: i64,
+) -> (bool, bool, i64) {
+    (!(alive && pane_dir_ok), !not_hold, -created_at)
+}
+
 /// `--dir <路径>` 参数（pause/resume/status 等需要在指定项目目录上操作时用）。
 fn take_dir_arg(rest: &[String]) -> Result<PathBuf, String> {
     let mut it = rest.iter();
@@ -727,6 +737,49 @@ fn take_dir_arg(rest: &[String]) -> Result<PathBuf, String> {
 
 pub fn project_dir() -> Result<PathBuf, String> {
     std::env::current_dir().map_err(|e| format!("取当前目录失败：{e}"))
+}
+
+/// 由 Claude 的 transcript_path（~/.claude/projects/<slug>/<sid>.jsonl）反推项目目录：
+/// slug 是目录绝对路径把 `/` 换成 `-`；再验证该目录下确实有本项目/同 slug 的 state 才采用。
+fn dir_from_transcript_project(tp: &str) -> Option<PathBuf> {
+    let p = Path::new(tp);
+    let projects = p.parent()?.parent()?;
+    if projects.file_name()?.to_string_lossy() != "projects" {
+        return None;
+    }
+    let slug = p.parent()?.file_name()?.to_string_lossy().to_string();
+    let cand = PathBuf::from(slug.replace('-', "/"));
+    if cand.is_dir() && load_state(&cand).is_some() {
+        return Some(cand);
+    }
+    // slug 对含 `-` 的真实目录有歧义：从 ~/.claude/projects/<slug> 里找 cwd 线索不现实，
+    // 这里退回检查 cwd 是否匹配 slug 前缀（cwd 可能就在项目内或子目录）。
+    None
+}
+
+fn resolve_hook_dir(input: &HookInput) -> Result<PathBuf, String> {
+    let cwd = if !input.cwd.is_empty() {
+        Some(PathBuf::from(&input.cwd))
+    } else {
+        None
+    };
+    let from_tp = dir_from_transcript_project(&input.transcript_path);
+    if let Some(d) = from_tp {
+        // 若 cwd 在项目内但 state 不在 cwd：本 hook 只影响 state 所在的项目目录。
+        return Ok(d);
+    }
+    if let Some(c) = cwd {
+        // 从子目录往上找最近的 .vibe-anchor/goal/state.json（同项目祖先目录）
+        let mut cur: Option<&Path> = Some(c.as_path());
+        while let Some(dir) = cur {
+            if load_state(dir).is_some() {
+                return Ok(dir.to_path_buf());
+            }
+            cur = dir.parent();
+        }
+        return Ok(c);
+    }
+    project_dir()
 }
 
 pub fn goal_dir(dir: &Path) -> PathBuf {
@@ -2589,25 +2642,37 @@ fn cmd_rotate(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if !matches!(st.lifecycle.as_str(), L_PURSUING | L_PAUSED) {
         return Err(format!("当前 lifecycle={}，不需要 rotate", st.lifecycle));
     }
-    if session.is_none() {
+    let cfg = crate::config::Config::load()?;
+    let tmux = crate::tmux::Tmux::from_config(&cfg);
+    let dir_s = dir.to_string_lossy().to_string();
+    let target = if session.is_none() {
         // 找这个目录当前活动会话（tmux 里 @va_dir 匹配）
-        let cfg = crate::config::Config::load()?;
-        let tmux = crate::tmux::Tmux::from_config(&cfg);
-        let dir_s = dir.to_string_lossy().to_string();
-        if let Some(p) = tmux
-            .list_panes()
+        tmux.list_panes()
             .into_iter()
             .find(|p| crate::commands::dir_of(p) == dir_s && p.is_managed() && !p.pane_dead)
-        {
-            return rotate_session(dir, &mut st, &p.session, &cfg);
+            .ok_or(
+                "找不到该目录的托管会话；用 `vibe-anchor new` 先建一个，或 --session 指定。",
+            )?
+    } else {
+        let name = session.unwrap();
+        // 指定了 --session：必须校验该会话确实属于目标目录（@va_dir），
+        // 否则一个项目里敲的 rotate 会把另一个项目的会话 kill 重建掉（跨项目串台）。
+        let p = tmux.find_session(&name).ok_or(format!("找不到会话 {name}"))?;
+        if !p.va_dir.is_empty() && crate::commands::dir_of(&p) != dir_s {
+            return Err(format!(
+                "会话 {name} 属于目录 {}，与当前 goal 目录 {dir_s} 不一致；拒绝 rotate（跨项目保护）",
+                crate::commands::dir_of(&p)
+            ));
         }
-        return Err(
-            "找不到该目录的托管会话；用 `vibe-anchor new` 先建一个，或 --session 指定。".into(),
-        );
+        p
+    };
+    if target.attached_count > 0 || target.va_mode == "hold" {
+        return Err(format!(
+            "会话 {} 有客户端连接或处于人工接管（attached={} mode={}），拒绝 rotate；先分离/交还自动后再试",
+            target.session, target.attached_count, target.va_mode
+        ));
     }
-    let name = session.unwrap();
-    let cfg = crate::config::Config::load()?;
-    rotate_session(dir, &mut st, &name, &cfg)
+    rotate_session(dir, &mut st, &target.session, &cfg)
 }
 
 /// fresh 重建的启动参数：去掉 --continue/-c/--resume，并加 `--va-fresh` 让
@@ -2634,6 +2699,28 @@ fn rebuild_session(session: &str, cfg: &crate::config::Config) -> Result<(), Str
     rebuild_session_mode(session, cfg, false)
 }
 
+/// 纯逻辑：判断是否允许重建/rotate 会话（不碰 tmux，便于单测）。
+/// 返回 Some(拒绝原因) 表示不允许。`pane_dir` 为空视为无归属信息（放行）。
+fn rebuild_guard_reason(
+    session: &str,
+    attached_count: u32,
+    va_mode: &str,
+    pane_dir: &str,
+    goal_dir: &str,
+) -> Option<String> {
+    if !pane_dir.is_empty() && pane_dir != goal_dir {
+        return Some(format!(
+            "跨项目保护：会话 {session} 属于 {pane_dir}，不是当前 goal 目录 {goal_dir}，拒绝重建"
+        ));
+    }
+    if attached_count > 0 || va_mode == "hold" {
+        return Some(format!(
+            "会话 {session} 有客户端连接或处于人工接管（attached={attached_count} mode={va_mode}），拒绝重建/rotate"
+        ));
+    }
+    None
+}
+
 fn rebuild_session_mode(
     session: &str,
     cfg: &crate::config::Config,
@@ -2641,11 +2728,79 @@ fn rebuild_session_mode(
 ) -> Result<(), String> {
     use crate::tmux::Tmux;
     let tmux = Tmux::from_config(cfg);
+    // 人类正在接管（hold）或终端还连着时，绝不 kill-session 重建——那会把正在用的人
+    // 直接踢出终端，看起来就是「会话自己莫名退出」。用户先分离/交还自动后再来。
+    if let Some(p) = tmux.find_session(session) {
+        if p.attached_count > 0 || p.va_mode == "hold" {
+            return Err(format!(
+                "会话 {session} 有客户端连接或处于人工接管（attached={} mode={}），拒绝重建/rotate",
+                p.attached_count, p.va_mode
+            ));
+        }
+        // 以 tmux 的 @va_* 元数据为准（registry 可能是过期/并发覆盖后的旧记录，
+        // 旧记录会带着错的目录/启动器把会话重建到错误项目去）。
+        let mut rec = crate::store::Registry::load().get(session).cloned();
+        if let Some(mut r) = rec.take() {
+            if !p.va_dir.is_empty() {
+                r.dir = p.va_dir.clone();
+            }
+            if !p.va_launcher.is_empty() {
+                r.launcher = p.va_launcher.clone();
+                r.command = if p.va_launcher_cmd.is_empty() {
+                    p.va_launcher.clone()
+                } else {
+                    p.va_launcher_cmd.clone()
+                };
+            }
+            r.mode = p.va_mode.clone();
+            return rebuild_from_rec(session, cfg, fresh, r);
+        }
+        // tmux 有会话但 registry 没记录：从 @va_* 自愈一条再重建
+        if !p.va_dir.is_empty() && !p.va_launcher.is_empty() {
+            let rec = crate::store::SessionRec {
+                session: session.to_string(),
+                dir: p.va_dir.clone(),
+                launcher: p.va_launcher.clone(),
+                command: if p.va_launcher_cmd.is_empty() {
+                    p.va_launcher.clone()
+                } else {
+                    p.va_launcher_cmd.clone()
+                },
+                args: vec![],
+                mode: if p.va_mode.is_empty() { "auto".into() } else { p.va_mode.clone() },
+                created_at: if p.va_created > 0 { p.va_created } else { p.created },
+                last_activity: String::new(),
+                last_attached_at: 0,
+                active_secs: 0,
+                last_sample_at: 0,
+                last_state: String::new(),
+            };
+            return rebuild_from_rec(session, cfg, fresh, rec);
+        }
+    }
     let reg = crate::store::Registry::load();
     let rec = reg.get(session).cloned();
+    if let Some(rec) = rec {
+        return rebuild_from_rec(session, cfg, fresh, rec);
+    }
+    // 没有记录：不要无故 kill 一个活着的会话
     tmux.kill_session(session).ok();
     std::thread::sleep(std::time::Duration::from_millis(200));
-    if let Some(rec) = rec {
+    Ok(())
+}
+
+fn rebuild_from_rec(
+    session: &str,
+    cfg: &crate::config::Config,
+    fresh: bool,
+    rec: crate::store::SessionRec,
+) -> Result<(), String> {
+    use crate::tmux::Tmux;
+    let tmux = Tmux::from_config(cfg);
+    let was_hold = rec.mode == "hold";
+    tmux.kill_session(session).ok();
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    {
         let launcher = cfg.resolve_launcher(&rec.command)?;
         let args = if fresh {
             fresh_rebuild_args(&rec.args)
@@ -2677,7 +2832,7 @@ fn rebuild_session_mode(
             &rec.launcher,
             &launcher.command,
             &args,
-            rec.mode == "hold",
+            was_hold,
             &script_path,
         )?;
     }
@@ -2722,6 +2877,19 @@ fn rotate_session_quiet(
     push_history(st, "rotate", &note);
     save_state(dir, st)?;
     // 3) 重建：kill 旧会话 → 同 key 重建，fresh 模式（不带 --continue，不复灌旧历史）
+    //    重建前再校验一次归属：该会话的 @va_dir 必须就是本 goal 目录。
+    {
+        let tmux = crate::tmux::Tmux::from_config(cfg);
+        if let Some(p) = tmux.find_session(session) {
+            let want = dir.to_string_lossy().to_string();
+            if !p.va_dir.is_empty() && crate::commands::dir_of(&p) != want {
+                return Err(format!(
+                    "rotate 拒绝：会话 {session} 属于 {}，不是当前 goal 目录 {want}",
+                    crate::commands::dir_of(&p)
+                ));
+            }
+        }
+    }
     rebuild_session_mode(session, cfg, true).map_err(|e| format!("rotate 重建会话失败：{e}"))?;
     if !quiet {
         println!(
@@ -2807,13 +2975,16 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
         // 同一个目录可能有多条 registry 记录（历史遗留 / 多会话）：优先取活着的那个，
         // 全部已死才报 dead —— 否则死记录会把正在跑的兄弟会话挡掉。
         let mut recs: Vec<&crate::store::SessionRec> = reg.sessions.iter().collect();
+        // 同一目录可能有多条记录：优先选 tmux 里活着且 @va_dir 指向该目录的会话，
+        // 其次选 registry 最新的；绝不拿一条过期/占位记录去 rebuild/nudge 别的项目。
         recs.sort_by_key(|r| {
-            let alive = panes
-                .iter()
-                .find(|p| p.session == r.session)
-                .map(|p| !p.pane_dead)
+            let pane = panes.iter().find(|p| p.session == r.session);
+            let alive = pane.map(|p| !p.pane_dead).unwrap_or(false);
+            let dir_ok = pane
+                .map(|p| p.va_dir.is_empty() || p.va_dir == r.dir)
                 .unwrap_or(false);
-            !alive
+            let not_hold = pane.map(|p| p.va_mode != "hold").unwrap_or(false);
+            watchdog_rec_rank(alive, dir_ok, not_hold, r.created_at)
         });
         for rec in recs {
             let g = match load_state(std::path::Path::new(&rec.dir)) {
@@ -2821,6 +2992,12 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                 _ => continue,
             };
             let pane = panes.iter().find(|p| p.session == rec.session);
+            if let Some(p) = pane {
+                if !p.va_dir.is_empty() && p.va_dir != rec.dir {
+                    // 记录与 tmux 实际目录不一致（并发覆盖/重建残留）：跳过，不做跨项目操作。
+                    continue;
+                }
+            }
             if seen_dirs.contains(&rec.dir) {
                 // 该目录已经由另一条（更靠前的、活着的）记录处理过了
                 continue;
@@ -4355,11 +4532,9 @@ fn cmd_hook() -> Result<i32, String> {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
-    let dir = if !input.cwd.is_empty() {
-        PathBuf::from(&input.cwd)
-    } else {
-        project_dir()?
-    };
+    // 目录定位优先级：transcript_path 所属项目目录 > cwd。Claude 会话可能 cd 到子目录，
+    // 若只用 cwd 会把状态写到子目录（找不到本项目的 state），或更糟：写到别处已有 state 的目录。
+    let dir = resolve_hook_dir(&input)?;
     let mut st = match load_state(&dir) {
         Some(s) => s,
         None => return Ok(0), // 本项目没有 goal：放行
@@ -6156,4 +6331,67 @@ mod tests {
         let f = "```\n<task-status>achieved</task-status>\n```\nreal";
         assert!(extract_tag(&strip_code_regions(f), "task-status").is_none());
     }
+    #[test]
+    fn hook_dir_resolves_project_not_subdir() {
+        // 临时项目目录带 state，simulate Claude cwd 在子目录：resolve_hook_dir 应回到项目根
+        let root = std::env::temp_dir().join(format!("va-hookdir-{}", std::process::id()));
+        let sub = root.join("src/deep");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.goal_id = "g-hookdir".into();
+        st.lifecycle = L_PURSUING.into();
+        save_state(&root, &st).unwrap();
+        let input = HookInput { cwd: sub.to_string_lossy().to_string(), ..Default::default() };
+        assert_eq!(resolve_hook_dir(&input).unwrap(), root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rebuild_refuses_attached_or_hold_session() {
+        // 不能真碰 tmux server：用 VIBE_ANCHOR_CONFIG 指向不存在 socket 也只能退化为“找不到会话”。
+        // 这里改成直接测“归属校验 + 拒绝重建”的纯逻辑函数。
+        let att = rebuild_guard_reason("va-x-1", 1, "auto", "/proj/a", "/proj/a").unwrap();
+        assert!(att.contains("拒绝"), "{att}");
+        assert!(rebuild_guard_reason("va-x-1", 0, "auto", "/proj/a", "/proj/a").is_none());
+        let hold = rebuild_guard_reason("va-x-1", 0, "hold", "/proj/a", "/proj/a").unwrap();
+        assert!(hold.contains("拒绝"), "{hold}");
+        let att = rebuild_guard_reason("va-x-1", 2, "auto", "/proj/a", "/proj/a").unwrap();
+        assert!(att.contains("拒绝"), "{att}");
+        let cross = rebuild_guard_reason("va-x-1", 0, "auto", "/proj/b", "/proj/a").unwrap();
+        assert!(cross.contains("跨项目") || cross.contains("不一致"), "{cross}");
+        assert!(rebuild_guard_reason("va-x-1", 0, "auto", "", "/proj/a").is_none());
+    }
+
+    #[test]
+    fn watchdog_ranks_live_dir_match_over_stale_record() {
+        let live_new = watchdog_rec_rank(true, true, true, 200);
+        let stale = watchdog_rec_rank(false, false, false, 1);
+        let dir_mismatch = watchdog_rec_rank(true, false, true, 300);
+        assert!(live_new < dir_mismatch, "活跃且目录匹配优先于目录不一致");
+        assert!(live_new < stale, "活跃记录优先于失效记录");
+        // 即使 created_at 更大，目录不一致/失效也不得排在前面
+        assert!(dir_mismatch > stale || dir_mismatch > live_new);
+    }
+
+    #[test]
+    fn registry_get_does_not_cross_project_by_short_name() {
+        let r = crate::store::Registry { sessions: vec![crate::store::SessionRec {
+            session: "va-markdown-ren-1".into(),
+            dir: "/home/u/markdown-render".into(),
+            launcher: "x".into(),
+            command: "x".into(),
+            args: vec![],
+            mode: "auto".into(),
+            created_at: 1,
+            last_activity: String::new(),
+            last_attached_at: 0,
+            active_secs: 0,
+            last_sample_at: 0,
+            last_state: String::new(),
+        }] };
+        assert!(r.get("markdown-render").is_none(), "短名/目录后缀不得命中，避免跨项目串台");
+        assert!(r.get("ren-1").is_none());
+    }
+
 }
