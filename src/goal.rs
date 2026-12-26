@@ -179,6 +179,12 @@ pub struct Task {
     /// 最近一次 validate 失败的错误摘要（末尾几行；通过后清空）
     #[serde(default)]
     pub last_validate_error: String,
+    /// 连续 validate 失败次数（成功清零；用于指数退避与提示）
+    #[serde(default)]
+    pub validate_fail_count: u32,
+    /// validate 退避截止时间（epoch 秒；0=无退避。hook 在该时间前跳过重跑 validate，避免空耗）
+    #[serde(default)]
+    pub validate_retry_after: i64,
 }
 
 fn default_kind() -> String {
@@ -260,6 +266,44 @@ pub fn gate_for(t: &Task) -> GateTier {
 
 /// validate 连续通过的默认门槛：至少 2 轮，避免「跑一次测试就当全部验收通过」。
 pub const DEFAULT_MIN_VALIDATE_ROUNDS: u32 = 2;
+/// validate 失败后的重试退避基数（秒）与上限：失败越多次，hook 越晚再重跑，避免每轮空耗。
+pub const VALIDATE_RETRY_BASE_SECS: i64 = 30;
+pub const VALIDATE_RETRY_MAX_SECS: i64 = 600;
+
+/// 纯函数：第 fail_count 次失败后的退避秒数（指数增长，封顶 VALIDATE_RETRY_MAX_SECS）。
+pub fn validate_retry_backoff_secs(fail_count: u32) -> i64 {
+    if fail_count == 0 {
+        return 0;
+    }
+    let shift = (fail_count - 1).min(5);
+    let raw = VALIDATE_RETRY_BASE_SECS.saturating_mul(1i64 << shift);
+    raw.min(VALIDATE_RETRY_MAX_SECS)
+}
+
+/// 纯函数：task 的 validate 是否处于退避窗口内（hook 应跳过重跑）。
+pub fn validate_in_backoff(t: &Task, now: i64) -> bool {
+    t.validate_retry_after > now
+}
+
+/// 纯函数：退避剩余秒数（0 = 可重试）。
+pub fn validate_backoff_remaining(t: &Task, now: i64) -> i64 {
+    (t.validate_retry_after - now).max(0)
+}
+/// 纯函数：hook 本轮是否应当运行 validate：
+/// 有 validate+criteria 且不在失败退避窗口内才跑；否则返回跳过原因。
+pub fn hook_should_run_validate(t: &Task, now: i64) -> Result<(), String> {
+    if t.validate.is_empty() || t.criteria.is_empty() {
+        return Err("无 validate/criteria".into());
+    }
+    if validate_in_backoff(t, now) {
+        return Err(format!(
+            "validate 失败 {} 次，退避中剩余 {}s",
+            t.validate_fail_count,
+            validate_backoff_remaining(t, now)
+        ));
+    }
+    Ok(())
+}
 
 impl Task {
     pub fn min_validate_rounds_eff(&self) -> u32 {
@@ -625,6 +669,8 @@ pub fn validate_rounds_gate(t: &Task) -> Option<String> {
 pub fn apply_validate(task: &mut Task, ok: Option<String>, now: i64) -> &'static str {
     match ok {
         Some(note) => {
+            task.validate_fail_count = 0;
+            task.validate_retry_after = 0;
             task.validate_passes = task.validate_passes.saturating_add(1);
             let need = task.min_validate_rounds_eff();
             let covered = covered_criteria(task);
@@ -641,6 +687,8 @@ pub fn apply_validate(task: &mut Task, ok: Option<String>, now: i64) -> &'static
         }
         None => {
             task.validate_passes = 0;
+            task.validate_fail_count = task.validate_fail_count.saturating_add(1);
+            task.validate_retry_after = now + validate_retry_backoff_secs(task.validate_fail_count);
             "failed"
         }
     }
@@ -727,6 +775,15 @@ pub struct GoalState {
     /// rotate 后为 true：提示新会话先读 `.vibe-anchor/goal/handoff.md`（有进展后清零）
     #[serde(default)]
     pub handoff_pending: bool,
+    /// watchdog/自动动作失败计数（rotate-failed / rebuild-failed / missing 等）
+    #[serde(default)]
+    pub action_fail_count: u32,
+    /// 失败动作重试退避截止时间（epoch 秒；0=无退避）
+    #[serde(default)]
+    pub action_retry_after: i64,
+    /// 最近一次失败动作摘要（成功动作清空）
+    #[serde(default)]
+    pub last_action_error: String,
 }
 
 /// 连续 block 超过这个数且长时间没有实质进展 → 放行并提示需要人
@@ -745,6 +802,39 @@ pub const DELIVERY_DEDUP_SECS: i64 = 600;
 pub const NUDGE_BACKOFF_BASE_SECS: i64 = 600;
 /// recent_deliveries 最多保留条数
 pub const MAX_DELIVERIES: usize = 20;
+/// watchdog 自动动作（rebuild/rotate/missing）失败后的重试退避：基数 60s，指数增长，封顶 30 分钟
+pub const ACTION_RETRY_BASE_SECS: i64 = 60;
+pub const ACTION_RETRY_MAX_SECS: i64 = 1800;
+
+/// 纯函数：第 fail_count 次动作失败后的退避秒数（0 次=0）。
+pub fn action_retry_backoff_secs(fail_count: u32) -> i64 {
+    if fail_count == 0 {
+        return 0;
+    }
+    let shift = (fail_count - 1).min(6);
+    let raw = ACTION_RETRY_BASE_SECS.saturating_mul(1i64 << shift);
+    raw.min(ACTION_RETRY_MAX_SECS)
+}
+
+/// 纯函数：动作是否仍在失败退避窗口内（watchdog 该跳过自动重建/rotate）。
+pub fn action_in_backoff(st: &GoalState, now: i64) -> bool {
+    st.action_retry_after > now
+}
+
+/// 纯函数：记录一次动作失败：计数+1 并设置下次允许时间；返回更新后的 fail_count。
+pub fn record_action_failure(st: &mut GoalState, err: &str, now: i64) -> u32 {
+    st.action_fail_count = st.action_fail_count.saturating_add(1);
+    st.action_retry_after = now + action_retry_backoff_secs(st.action_fail_count);
+    st.last_action_error = err.chars().take(300).collect();
+    st.action_fail_count
+}
+
+/// 纯函数：记录一次动作成功：清失败计数/退避/错误摘要。
+pub fn record_action_success(st: &mut GoalState) {
+    st.action_fail_count = 0;
+    st.action_retry_after = 0;
+    st.last_action_error.clear();
+}
 
 /// 内容摘要：轻量稳定 hash（FNV-1a 64），用于判断「是不是同一条投递」。
 pub fn delivery_digest(text: &str) -> String {
@@ -1668,6 +1758,14 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
         "质量：证据合格率 {}%（{} 条，auto {} / human {}）；重复证据 {} 条\n",
         q_pct, ev_total, auto_ev, ev_total - auto_ev, dup
     ));
+    if st.action_fail_count > 0 {
+        out.push_str(&format!(
+            "重试：动作失败 {} 次，退避剩余 {}s（{}）\n",
+            st.action_fail_count,
+            (st.action_retry_after - now_secs()).max(0),
+            st.last_action_error
+        ));
+    }
     let b = &st.budget;
     let big = |max: u64| {
         if max == 0 {
@@ -1905,6 +2003,13 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
             need,
             need
         ));
+        if t.validate_fail_count > 0 {
+            p.push_str(&format!(
+                "【validate 重试状态】连续失败 {} 次；退避中剩余 {}s 后 hook 自动重试（手动 `goal achieve` 不受退避限制）\n",
+                t.validate_fail_count,
+                validate_backoff_remaining(t, now)
+            ));
+        }
         if !t.last_validate_error.is_empty() {
             p.push_str(&format!(
                 "【validate 上次失败】{}（修到它通过；失败会清零连续计数）\n",
@@ -2142,6 +2247,9 @@ fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
         turns_since_progress: 0,
         recent_deliveries: vec![],
         handoff_pending: false,
+        action_fail_count: 0,
+        action_retry_after: 0,
+        last_action_error: String::new(),
     };
     let m = st.mission.clone();
     push_history(&mut st, "plan-created", &m);
@@ -2317,6 +2425,8 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
         kind: kind_eff.clone(),
         risk: risk_eff.clone(),
         last_validate_error: String::new(),
+        validate_fail_count: 0,
+        validate_retry_after: 0,
     });
     let no_criteria = st
         .tasks
@@ -2454,6 +2564,9 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
         t.status = "pending".into();
         t.block_reason.clear();
         t.validate_passes = 0;
+        t.validate_fail_count = 0;
+        t.validate_retry_after = 0;
+        t.last_validate_error.clear();
         if !t.phases.is_empty() {
             for (k, p) in t.phases.iter_mut().enumerate() {
                 p.status = if k == 0 { "active".into() } else { "pending".into() };
@@ -2763,9 +2876,11 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
             ),
             "failed" => {
                 push_history(&mut st, "validate-failed", &format!("{tid}: {summary}"));
+                let fc = st.tasks[idx].validate_fail_count;
+                let backoff = validate_backoff_remaining(&st.tasks[idx], now_secs());
                 save_state(dir, &st)?;
                 return Err(format!(
-                    "任务 {tid} 不能标记完成：validate（`{validate}`）未通过。先修到它通过再 achieve。输出：{summary}"
+                    "任务 {tid} 不能标记完成：validate（`{validate}`）未通过（连续失败 {fc} 次，hook 自动重试退避剩余 {backoff}s）。先修到它通过再 achieve。输出：{summary}"
                 ));
             }
             _ => {}
@@ -3372,13 +3487,29 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                                 "needs-human",
                                 "会话已死但有人类接管/连接，不自动重建".to_string(),
                             )
+                        } else if action_in_backoff(&g, now) {
+                            (
+                                "ok",
+                                format!(
+                                    "rebuild 失败重试退避中（失败 {} 次，剩余 {}s）：{}",
+                                    g.action_fail_count,
+                                    (g.action_retry_after - now).max(0),
+                                    g.last_action_error
+                                ),
+                            )
                         } else {
                             match rebuild_session(&rec.session, &cfg) {
-                                Ok(_) => (
-                                    "rebuilt",
-                                    "会话已死：已自动重建（同 key，--continue 续跑）".to_string(),
-                                ),
-                                Err(e) => ("dead", format!("会话已死且自动重建失败：{e}")),
+                                Ok(_) => {
+                                    let _ = update_state(dir_p, |s| record_action_success(s));
+                                    (
+                                        "rebuilt",
+                                        "会话已死：已自动重建（同 key，--continue 续跑）".to_string(),
+                                    )
+                                }
+                                Err(e) => {
+                                    let _ = update_state(dir_p, |s| { record_action_failure(s, &e, now); });
+                                    ("dead", format!("会话已死且自动重建失败：{e}"))
+                                }
                             }
                         }
                     } else {
@@ -3411,17 +3542,33 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                         // 用户正在聊的会话）、也不往终端里灌续跑指令抢输入。
                         ("ok", format!("{}（人工接管中，不打扰）", st.state.label()))
                     } else if matches!(st.state, crate::status::State::Idle) && need_rotate && auto {
+                            if action_in_backoff(&g, now) {
+                                (
+                                    "ok",
+                                    format!(
+                                        "rotate 失败重试退避中（失败 {} 次，剩余 {}s）：{}",
+                                        g.action_fail_count,
+                                        (g.action_retry_after - now).max(0),
+                                        g.last_action_error
+                                    ),
+                                )
+                            } else {
                             // 上下文超阈值且会话空闲：自动 rotate（换新会话继续同一 goal）
                             let mut g2 = g.clone();
                             match rotate_session_quiet(dir_p, &mut g2, &rec.session, &cfg, true) {
-                                Ok(_) => (
-                                    "rotated",
+                                Ok(_) => {
+                                    let _ = update_state(dir_p, |s| record_action_success(s));
+                                    ("rotated",
                                     format!(
                                         "transcript {} MiB 超阈值且 idle {age}s：已自动 rotate",
                                         transcript_bytes / (1024 * 1024)
-                                    ),
-                                ),
-                                Err(e) => ("rotate-failed", format!("自动 rotate 失败：{e}")),
+                                    ))
+                                }
+                                Err(e) => {
+                                    let _ = update_state(dir_p, |s| { record_action_failure(s, &e, now); });
+                                    ("rotate-failed", format!("自动 rotate 失败：{e}"))
+                                }
+                            }
                             }
                     } else if matches!(st.state, crate::status::State::Idle) && age >= stall {
                         if let Some(prompt) = watchdog_prompt(dir_p) {
@@ -3462,13 +3609,31 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                 }
                 None => {
                     if auto {
-                        match rebuild_session(&rec.session, &cfg) {
-                            Ok(_) => (
-                                "rebuilt",
-                                "tmux 里没有这个会话：已自动重建（同 key，--continue 续跑）"
-                                    .to_string(),
-                            ),
-                            Err(e) => ("missing", format!("会话缺失且自动重建失败：{e}")),
+                        if action_in_backoff(&g, now) {
+                            (
+                                "ok",
+                                format!(
+                                    "missing 重建失败重试退避中（失败 {} 次，剩余 {}s）：{}",
+                                    g.action_fail_count,
+                                    (g.action_retry_after - now).max(0),
+                                    g.last_action_error
+                                ),
+                            )
+                        } else {
+                            match rebuild_session(&rec.session, &cfg) {
+                                Ok(_) => {
+                                    let _ = update_state(dir_p, |s| record_action_success(s));
+                                    (
+                                        "rebuilt",
+                                        "tmux 里没有这个会话：已自动重建（同 key，--continue 续跑）"
+                                            .to_string(),
+                                    )
+                                }
+                                Err(e) => {
+                                    let _ = update_state(dir_p, |s| { record_action_failure(s, &e, now); });
+                                    ("missing", format!("会话缺失且自动重建失败：{e}"))
+                                }
+                            }
                         }
                     } else {
                         (
@@ -4205,7 +4370,11 @@ pub fn verify_checks(st: &GoalState, idx: usize, dir: &Path) -> Vec<CheckItem> {
             &mut items,
             "validate",
             true,
-            format!("`{}` 连续通过 {}/{} 轮", t.validate, t.validate_passes, t.min_validate_rounds_eff()),
+            format!(
+                "`{}` 连续通过 {}/{} 轮{}",
+                t.validate, t.validate_passes, t.min_validate_rounds_eff(),
+                if t.validate_fail_count > 0 { format!("（失败重试 {} 次，退避剩余 {}s）", t.validate_fail_count, validate_backoff_remaining(t, now_secs())) } else { String::new() }
+            ),
         );
     }
     // 4) 审查产物（有 review 阶段或有 review 文件的任务才查）
@@ -4268,6 +4437,7 @@ pub struct GoalAudit {
     pub stall_warn_total: usize,
     /// 质量摘要：证据合格率（小数点百分比 0-100）
     pub evidence_quality_pct: u64,
+    pub action_fail_count: u32,
     /// 重复证据条数（跨 criterion/同 criterion 指纹重复）
     pub duplicate_evidence_total: usize,
     /// 有效验收覆盖：达到质量/锚点校验的 criterion 数 / 总 criteria 数
@@ -4301,6 +4471,7 @@ pub struct TaskAudit {
     pub evidence: usize,
     pub validate_passes: u32,
     pub min_validate_rounds: u32,
+    pub validate_fail_count: u32,
     pub auto_achieved: bool,
     pub block_reason: String,
 }
@@ -4328,6 +4499,7 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
             evidence: t.evidence.len(),
             validate_passes: t.validate_passes,
             min_validate_rounds: t.min_validate_rounds_eff(),
+            validate_fail_count: t.validate_fail_count,
             auto_achieved: t.auto_achieved,
             block_reason: t.block_reason.clone(),
         })
@@ -4366,6 +4538,7 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
     }
     let evidence_quality_pct = if evidence_total == 0 { 100 } else { (q_ok as u64 * 100) / evidence_total as u64 };
     GoalAudit {
+        action_fail_count: st.action_fail_count,
         evidence_quality_pct,
         duplicate_evidence_total: dup_total,
         valid_criteria_covered: valid_cov,
@@ -4414,10 +4587,11 @@ pub fn render_audit(a: &GoalAudit) -> String {
     out.push_str("任务：\n");
     for t in &a.tasks {
         out.push_str(&format!(
-            "  - {} {} [{}] {}/{}[{}] {} 阶段 {}/{} 证据 {} validate {}/{} {}\n",
+            "  - {} {} [{}] {}/{}[{}] {} 阶段 {}/{} 证据 {} validate {}/{}{} {}\n",
             t.id, t.title, t.status, t.kind, t.risk, t.gate,
             if t.methodology == "—" { "" } else { &t.methodology },
             t.phases_passed, t.phases_total, t.evidence, t.validate_passes, t.min_validate_rounds,
+            if t.validate_fail_count > 0 { format!("({} 次失败)", t.validate_fail_count) } else { String::new() },
             if t.auto_achieved { "auto" } else if t.status == "achieved" { "human" } else { "" }
         ));
     }
@@ -4944,12 +5118,14 @@ fn cmd_hook() -> Result<i32, String> {
     }
     // validate 是慢操作（最长 120s），放在锁外并行跑：不阻塞同项目其他 goal 命令；
     // 结果带进锁内，锁内重读最新 state 后再应用（不会用旧快照覆盖并发写入）。
+    // 连续失败进入退避窗口时跳过重跑（不空耗预算/不每轮反复超时）。
     let pre_validate = active_task_index(&pre).and_then(|i| {
-        let v = pre.tasks[i].validate.clone();
-        if v.is_empty() || pre.tasks[i].criteria.is_empty() {
-            None
-        } else {
+        let t = &pre.tasks[i];
+        let v = t.validate.clone();
+        if hook_should_run_validate(t, now_secs()).is_ok() {
             Some(run_validate_for(&v, &dir))
+        } else {
+            None
         }
     });
     with_project_lock(&dir, || cmd_hook_locked(&input, &dir, pre_validate))
@@ -5034,6 +5210,19 @@ fn cmd_hook_locked(
         }
         // 自动执行 validate 的结果（已在锁外跑完）：通过只自动记 criterion 1（且要连续通过若干轮）；
         // criterion >= 2 必须由 agent 逐条给真证据，避免「测试绿了就全量验收通过」。
+        // 若因失败退避跳过，提示剩余时间（不刷失败计数）。
+        if pre_validate.is_none()
+            && !st.tasks[idx].validate.is_empty()
+            && !st.tasks[idx].criteria.is_empty()
+            && validate_in_backoff(&st.tasks[idx], now)
+        {
+            notes.push(format!(
+                "validate 失败 {} 次，退避中，{}s 后再重试（上次失败：{}）",
+                st.tasks[idx].validate_fail_count,
+                validate_backoff_remaining(&st.tasks[idx], now),
+                if st.tasks[idx].last_validate_error.is_empty() { "无摘要" } else { &st.tasks[idx].last_validate_error }
+            ));
+        }
         if let Some((kind, summary)) = pre_validate.clone() {
             let outcome = apply_validate(
                 &mut st.tasks[idx],
@@ -5833,6 +6022,9 @@ mod tests {
             turns_since_progress: 0,
             recent_deliveries: vec![],
             handoff_pending: false,
+            action_fail_count: 0,
+            action_retry_after: 0,
+            last_action_error: String::new(),
         }
     }
 
@@ -5926,6 +6118,9 @@ mod tests {
             turns_since_progress: 0,
             recent_deliveries: vec![],
             handoff_pending: false,
+            action_fail_count: 0,
+            action_retry_after: 0,
+            last_action_error: String::new(),
         };
         assert_eq!(budget_exhausted(&st, 1000), None);
         st.budget.turns_used = 2;
@@ -6621,6 +6816,54 @@ mod tests {
     }
 
     #[test]
+    fn validate_fail_retry_backoff_and_reset() {
+        // 退避纯函数：失败次数指数增长、封顶、0 次为 0
+        assert_eq!(validate_retry_backoff_secs(0), 0);
+        assert_eq!(validate_retry_backoff_secs(1), VALIDATE_RETRY_BASE_SECS);
+        assert!(validate_retry_backoff_secs(2) > validate_retry_backoff_secs(1));
+        assert_eq!(validate_retry_backoff_secs(100), VALIDATE_RETRY_MAX_SECS);
+        // apply_validate 失败计数/退避，成功清零
+        let mut t = task_with_criteria(2, 2);
+        assert_eq!(apply_validate(&mut t, None, 1000), "failed");
+        assert_eq!(t.validate_fail_count, 1);
+        assert_eq!(t.validate_retry_after, 1000 + validate_retry_backoff_secs(1));
+        assert!(validate_in_backoff(&t, 1000));
+        assert_eq!(validate_backoff_remaining(&t, 1000), validate_retry_backoff_secs(1));
+        assert!(!validate_in_backoff(&t, t.validate_retry_after + 1));
+        // 连续失败累加、退避加大
+        assert_eq!(apply_validate(&mut t, None, 2000), "failed");
+        assert_eq!(t.validate_fail_count, 2);
+        assert!(t.validate_retry_after > 2000 + validate_retry_backoff_secs(1));
+        // 成功清零
+        assert_eq!(apply_validate(&mut t, Some("exit 0".into()), 2010), "passed");
+        assert_eq!(t.validate_fail_count, 0);
+        assert_eq!(t.validate_retry_after, 0);
+        assert_eq!(t.validate_passes, 1);
+        // 老 state（无新字段）能反序列化默认 0
+        let mut v = serde_json::to_value(&t).unwrap();
+        v.as_object_mut().unwrap().remove("validate_fail_count");
+        v.as_object_mut().unwrap().remove("validate_retry_after");
+        let old: Task = serde_json::from_str(&v.to_string()).unwrap();
+        assert_eq!(old.validate_fail_count, 0);
+        assert_eq!(old.validate_retry_after, 0);
+        // hook 决策：退避期跳过、窗口外允许、失败计数被清后允许
+        let mut h = task_with_criteria(2, 2);
+        assert!(hook_should_run_validate(&h, 1000).is_ok());
+        apply_validate(&mut h, None, 1000);
+        assert!(hook_should_run_validate(&h, 1001).is_err());
+        assert!(hook_should_run_validate(&h, h.validate_retry_after + 1).is_ok());
+        // continuation_prompt 显示重试状态 + 上次失败
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.tasks[0].validate_fail_count = 2;
+        st.tasks[0].validate_retry_after = 1000 + 600;
+        st.tasks[0].last_validate_error = "`cargo test` 失败（退出码 101）：boom".into();
+        let p = continuation_prompt(&st, 1000);
+        assert!(p.contains("【validate 重试状态】连续失败 2 次"), "{p}");
+        assert!(p.contains("退避中剩余 600s"), "{p}");
+        assert!(p.contains("【validate 上次失败】"), "{p}");
+    }
+
+    #[test]
     fn validate_timeout_error_and_rounds_gate() {
         let dir = std::env::temp_dir().join(format!("va-goal-val-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -7215,6 +7458,161 @@ mod tests {
         assert_eq!(a.duplicate_evidence_total, 0);
         assert!(render_audit(&a).contains("质量摘要"));
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn regression_validate_failure_then_recovery_flow() {
+        // 回归：validate 失败 → 重试计数/退避 → 修复后通过 → 重试态清零且可验收
+        let dir = std::env::temp_dir().join(format!("va-reg-valfail-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = state_with(Task {
+            id: "T1".into(),
+            title: "retry flow".into(),
+            criteria: vec!["c1".into()],
+            validate: "echo boom >&2; exit 1".into(),
+            status: "active".into(),
+            methodology: "standard".into(),
+            kind: "fix".into(),
+            risk: "high".into(),
+            phases: vec![
+                Phase { name: "research".into(), status: "passed".into(), ..Default::default() },
+                Phase { name: "plan".into(), status: "passed".into(), ..Default::default() },
+                Phase { name: "implement".into(), status: "passed".into(), ..Default::default() },
+                Phase { name: "review".into(), status: "passed".into(), ..Default::default() },
+                Phase { name: "verify".into(), status: "passed".into(), ..Default::default() },
+                Phase { name: "retro".into(), status: "passed".into(), ..Default::default() },
+            ],
+            validate_passes: 0,
+            evidence: vec![Evidence { ts: 1, criterion: 1, note: "anchor.txt 实测输出 exit 0".into(), auto: false }],
+            ..Default::default()
+        });
+        st.goal_id = "g-regval".into();
+        st.lifecycle = L_PURSUING.into();
+        save_state(&dir, &st).unwrap();
+        // 第一次失败：cmd_achieve 应报具体错误并累计 fail_count
+        let err = crate::goal::run(&dir, &["achieve".into()]).unwrap_err();
+        assert!(err.contains("未通过"), "{err}");
+        let s1 = load_state(&dir).unwrap();
+        assert_eq!(s1.tasks[0].validate_fail_count, 1, "失败计数应累加");
+        assert!(s1.tasks[0].validate_retry_after > now_secs() - 5);
+        // 连续第二次失败：计数 2 且退避更久
+        let _ = crate::goal::run(&dir, &["achieve".into()]);
+        let s2 = load_state(&dir).unwrap();
+        assert_eq!(s2.tasks[0].validate_fail_count, 2);
+        // 修好 validate 后手动 achieve 成功：失败计数清零、validate_passes=1
+        let mut st3 = load_state(&dir).unwrap();
+        st3.tasks[0].validate = "true".into();
+        st3.tasks[0].min_validate_rounds = 1;
+        // 清掉旧证据让 validate 自动记 c1（auto 标记）再通过
+        st3.tasks[0].evidence.clear();
+        save_state(&dir, &st3).unwrap();
+        let _ = crate::goal::run(&dir, &["achieve".into()]);
+        let s3 = load_state(&dir).unwrap();
+        assert_eq!(s3.tasks[0].validate_fail_count, 0, "成功后失败计数必须清零");
+        assert_eq!(s3.tasks[0].validate_retry_after, 0);
+        assert_eq!(s3.tasks[0].status, "achieved", "修好后应可验收");
+        assert!(s3.tasks[0].evidence.iter().any(|e| e.auto && e.criterion == 1), "自动 c1 应带 auto");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_hook_auto_achieve_blocked_by_bad_or_dup_evidence() {
+        // 回归：hook 自动验收门禁——重复证据/无效证据不能让任务自动完成；
+        // 输入旧 state 已有重复证据时 can_auto 的条件（task_evidence_errors 非空）必须拦住。
+        let dir = std::env::temp_dir().join(format!("va-reg-autoach-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("anchor.txt"), "x").unwrap();
+        let mut t = task_with_criteria(2, 1);
+        t.methodology = "light".into();
+        t.kind = "docs".into();
+        t.risk = "low".into();
+        t.validate = "true".into();
+        t.phases = vec![Phase { name: "implement".into(), status: "passed".into(), ..Default::default() },
+                        Phase { name: "verify".into(), status: "passed".into(), ..Default::default() }];
+        let same = "anchor.txt 实测 exit 0";
+        t.evidence.push(Evidence { ts: 1, criterion: 1, note: same.into(), auto: false });
+        t.evidence.push(Evidence { ts: 2, criterion: 2, note: same.into(), auto: false });
+        t.validate_passes = 1;
+        let errs = task_evidence_errors(&t, &dir);
+        assert!(errs.iter().any(|e| e.contains("重复")), "重复证据必须被门禁拦住：{errs:?}");
+        // 无锚点证据也拦
+        let mut t2 = task_with_criteria(1, 1);
+        t2.evidence.push(Evidence { ts: 1, criterion: 1, note: "已经全部仔细检查并验证完毕".into(), auto: false });
+        assert!(!task_evidence_errors(&t2, &dir).is_empty(), "无真实锚点必须被拦");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regression_state_lock_and_atomic_roundtrip_under_failures() {
+        // 回归：连续写 state（模拟失败重试状态变更）后 JSON 完整且无残留 tmp 文件
+        let dir = std::env::temp_dir().join(format!("va-reg-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.goal_id = "g-reglock".into();
+        st.lifecycle = L_PURSUING.into();
+        save_state(&dir, &st).unwrap();
+        for i in 0..5 {
+            update_state(&dir, |s| {
+                let t = &mut s.tasks[0];
+                t.validate_fail_count += 1;
+                t.validate_retry_after = 1000 + i as i64 * 60;
+                t.last_validate_error = format!("fail {i} exit 2");
+            })
+            .unwrap();
+        }
+        let back = load_state(&dir).unwrap();
+        assert_eq!(back.tasks[0].validate_fail_count, 5);
+        assert_eq!(back.tasks[0].validate_retry_after, 1000 + 4 * 60);
+        // 目标目录无 tmp 残留
+        let leftovers: Vec<_> = std::fs::read_dir(goal_dir(&dir))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应残留临时文件：{:?}", leftovers);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn action_retry_backoff_and_reset() {
+        // 退避纯函数
+        assert_eq!(action_retry_backoff_secs(0), 0);
+        assert_eq!(action_retry_backoff_secs(1), ACTION_RETRY_BASE_SECS);
+        assert!(action_retry_backoff_secs(2) > action_retry_backoff_secs(1));
+        assert_eq!(action_retry_backoff_secs(100), ACTION_RETRY_MAX_SECS);
+        // 状态流转：失败累加+退避窗口、成功清零
+        let mut st = state_with(task_with_criteria(1, 2));
+        assert!(!action_in_backoff(&st, 1000));
+        let fc1 = record_action_failure(&mut st, "rotate 重建会话失败：boom", 1000);
+        assert_eq!(fc1, 1);
+        assert_eq!(st.action_fail_count, 1);
+        assert_eq!(st.action_retry_after, 1000 + ACTION_RETRY_BASE_SECS);
+        assert!(st.last_action_error.contains("boom"));
+        assert!(action_in_backoff(&st, 1000 + 1));
+        assert!(!action_in_backoff(&st, st.action_retry_after + 1));
+        let fc2 = record_action_failure(&mut st, "again", 2000);
+        assert_eq!(fc2, 2);
+        assert!(st.action_retry_after > 2000 + ACTION_RETRY_BASE_SECS);
+        record_action_success(&mut st);
+        assert_eq!(st.action_fail_count, 0);
+        assert_eq!(st.action_retry_after, 0);
+        assert!(st.last_action_error.is_empty());
+        // 老 state（无新字段）JSON 兼容
+        let mut v = serde_json::to_value(&st).unwrap();
+        v.as_object_mut().unwrap().remove("action_fail_count");
+        v.as_object_mut().unwrap().remove("action_retry_after");
+        v.as_object_mut().unwrap().remove("last_action_error");
+        let old: GoalState = serde_json::from_str(&v.to_string()).unwrap();
+        assert_eq!(old.action_fail_count, 0);
+        assert_eq!(old.action_retry_after, 0);
+        // status 展示重试行
+        st.action_fail_count = 2;
+        st.action_retry_after = 1000 + 300;
+        let txt = render_status(&st, 1000);
+        assert!(txt.contains("重试：动作失败 2 次"), "{txt}");
     }
 
 }
