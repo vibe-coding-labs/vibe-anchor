@@ -695,11 +695,11 @@ fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
 
     // 表头（行视图：表格列；树形视图：层级说明）
     if ui.view == ViewMode::Row {
-        let cols = [7usize, 10, 16, 4, 3, 7, 7, 7, 19];
+        let cols = [7usize, 10, 16, 4, 3, 7, 7, 20, 20];
         let fixed: usize = cols.iter().sum::<usize>() + cols.len() + 1;
         let sess_w = w.saturating_sub(fixed + 2).max(16);
         let header = format!(
-            " {:<7} {:<10} {:<16} {:<4} {:<3} {:<7} {:<7} {:<7} {:<19} {:<sess_w$}",
+            " {:<7} {:<10} {:<16} {:<4} {:<3} {:<7} {:<7} {:<20} {:<20} {:<sess_w$}",
             "STATE",
             "DETAIL",
             "LAUNCHER",
@@ -747,11 +747,11 @@ fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
                     "--".into()
                 };
                 if ui.view == ViewMode::Row {
-                    let cols = [7usize, 10, 16, 4, 3, 7, 7, 7, 19];
+                    let cols = [7usize, 10, 16, 4, 3, 7, 7, 20, 20];
                     let fixed: usize = cols.iter().sum::<usize>() + cols.len() + 1;
                     let sess_w = w.saturating_sub(fixed + 2).max(16);
                     format!(
-                        " {:<7} {:<10} {:<16} {:<4} {:<3} {:<7} {:<7} {:<7} {:<19} {:<sess_w$}",
+                        " {:<7} {:<10} {:<16} {:<4} {:<3} {:<7} {:<7} {:<20} {:<20} {:<sess_w$}",
                         util::truncate_width(r.state.label(), 7),
                         util::truncate_width(&r.detail, 10),
                         util::truncate_width(&r.launcher, 16),
@@ -759,8 +759,8 @@ fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
                         util::truncate_width(&att, 3),
                         util::truncate_width(&r.age, 7),
                         util::truncate_width(&r.duration, 7),
-                        util::truncate_width(&r.active, 7),
-                        util::truncate_width(&r.last_active, 24),
+                        util::truncate_width(&r.active, 20),
+                        util::truncate_width(&r.last_active, 20),
                         util::truncate_width(&crate::commands::session_display(&r.session), sess_w),
                         sess_w = sess_w
                     )
@@ -906,7 +906,7 @@ mod tests {
             attached_count: 0,
             age: "1m".into(),
             duration: "1m".into(),
-            active: "1m".into(),
+            active: "1分钟前".into(),
             last_active: "1天2小时前".into(),
             session: session.into(),
             dir: dir.into(),

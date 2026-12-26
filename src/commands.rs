@@ -638,7 +638,7 @@ pub(crate) fn list_column_widths(headers: &[&str], rows: &[Vec<String>], term_w:
     let n = headers.len();
     let overhead = n * 3 + 1; // 每列 " " + 内容 + " " + 边界竖线；最后补 1
     let caps: Vec<usize> = {
-        let mut c = vec![8usize, 14, 20, 6, 8, 8, 9, 9, 24, 36, 120];
+        let mut c = vec![8usize, 14, 20, 6, 8, 8, 9, 20, 24, 36, 120];
         c.truncate(n);
         c
     };
@@ -903,7 +903,8 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
             }
             (active, last)
         };
-        let active = util::human_duration(active_secs);
+        // ACTIVE 也按相对时间展示（与 LAST 同格式：刚刚 / x分钟前 / x小时x分钟前 / x天x小时x分钟前）
+        let active = util::human_ago(active_secs.max(0));
         // LAST 展示换算成多久之前（x分钟前 / x小时x分钟前 / x天x小时x分钟前）
         let last_active = if last_active > 0 {
             util::human_ago((now - last_active).max(0))
@@ -3834,7 +3835,7 @@ mod list_table_tests {
             attached_count: 0,
             age: "12h3m".into(),
             duration: "1d2h".into(),
-            active: "14h4m".into(),
+            active: "14小时4分钟前".into(),
             last_active: "3分钟前".into(),
             session: session.into(),
             dir: dir.into(),
