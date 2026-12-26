@@ -121,6 +121,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Events(a)) => with_ctx(json, |ctx| cmd_events(ctx, a)),
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
         Some(Command::View(a)) => with_ctx(json, |ctx| cmd_view(ctx, a)),
+        Some(Command::ViewCleanup(a)) => with_ctx(json, |ctx| cmd_view_cleanup(ctx, a)),
     }
 }
 
@@ -2909,6 +2910,21 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
     ctx.reload_registry();
     let mut report = Vec::new();
     let mut started = 0;
+    // 0) 给在用的老 view 补「不会被踢出外层 tmux」的护栏。护栏只在新版 `vc a` 那一刻挂上，
+    //    而用户手上常有一批旧版创建、正在用的 view；它们一旦 pane 退出就会被 detach 出去。
+    //    每分钟（ensure timer）扫一遍，把它们就地修好，不需要用户重新进入。
+    let guarded = tmux::guard_existing_views(&va_bin_path(), args.dry_run);
+    for g in &guarded {
+        report.push(format!(
+            "{}view 加固 {}（outer={} tty={} attached={}{}）",
+            if args.dry_run { "[dry-run] " } else { "" },
+            g.view,
+            if g.outer.is_empty() { "?" } else { &g.outer },
+            if g.tty.is_empty() { "?" } else { &g.tty },
+            g.attached,
+            if g.pane_dead { " pane=dead→已主动收尾" } else { "" }
+        ));
+    }
     // 先按 [limits] 清理（dead TTL / idle TTL / 内存 / 数量上限），再拉起缺失会话
     for (s, r) in run_prune(ctx, args.dry_run) {
         report.push(format!(
@@ -3211,10 +3227,31 @@ fn cmd_recover(ctx: &mut Ctx) -> Result<i32, String> {
 /// 流程：进入前记下原 mode → 置 hold → attach（阻塞）→ 分离后恢复 mode → 切回外层原会话 → 退出（临时会话销毁）。
 fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
     let name = args.target.clone();
+    // 本次 _view 所在的 view 会话名（从 TMUX_PANE 所在 session 取，不依赖 display-message -c tty）。
+    let my_view = std::env::var("TMUX_PANE").ok().and_then(|pane| {
+        let out = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "-t", &pane, "#{session_name}"])
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if s.is_empty() {
+            None
+        } else {
+            Some(s)
+        }
+    });
+    if let Some(view) = &my_view {
+        ctx.tmux.outer_set_opt(view, tmux::VIEW_PHASE, "starting");
+        // 清掉上一轮残留的失败原因，避免把旧错误显示给用户。
+        ctx.tmux.outer_set_opt(view, tmux::VIEW_ERR, "");
+    }
     events::log_with(
         "view.start",
         &name,
-        &format!("_view {} outer={} client_tty={:?}", name, args.outer_session, args.client_tty),
+        &format!("_view {} outer={} client_tty={:?} view={:?}", name, args.outer_session, args.client_tty, my_view),
         json!({}),
     );
     // 先把本次 attach 预置为 hold（与旧行为一致）；无论 attach 成功/失败/异常，
@@ -3235,6 +3272,8 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
     // 显示到外层客户端（display-message -c tty）而不是让用户「什么都没发生就弹回」。
     let mut attach_err = None;
     let mut attempts = 0;
+    // setup 完成（不管后面 attach 成没成，失败也要让 cleanup hook 知道原因）：
+    // 阶段改成 running，失败原因写进 view 的 session option，由 _view-cleanup 读到并显示。
     for attempt in 0..3 {
         attempts = attempt + 1;
         match ctx.tmux.attach_session_raw(&name) {
@@ -3260,6 +3299,12 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
             }
         }
     }
+    if let Some(view) = &my_view {
+        ctx.tmux.outer_set_opt(view, tmux::VIEW_PHASE, "running");
+        if let Some(e) = &attach_err {
+            ctx.tmux.outer_set_opt(view, tmux::VIEW_ERR, e);
+        }
+    }
     // 用户分离了（或 attach 失败）：若还有别的客户端连着（多客户端共享），保持 hold，
     // 由 hook 在最后一个客户端离开时恢复；否则恢复进入前的模式。
     let still = ctx
@@ -3281,7 +3326,27 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
     // 把发起本次 attach 的那个外层客户端切回它原来的会话；随后本 pane 退出，
     // 临时 view 会话自动销毁。必须带 -c <client_tty>：不带的话 tmux 会切最近活跃的
     // 客户端（多 SSH/mosh 时会切错别人的窗口）。
-    if !args.outer_session.is_empty() {
+    // 只在该客户端「仍在本 _view 所在的 view 会话里」时才切：用户可能已经自己
+    // 分离回外层、或又进了另一个会话，陈旧收尾不能把人从正在用的界面里拽走。
+    let switch_back = if args.outer_session.is_empty() {
+        false
+    } else if let Some(tty) = args.client_tty.as_deref().filter(|t| !t.is_empty()) {
+        // 客户端 tty 正停在本次 view 里才切；不在（已分离/已进别的会话）就不动它。
+        let here = std::process::Command::new("tmux")
+            .args(["display-message", "-p", "-c", tty, "#{session_name}"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        match my_view.as_deref() {
+            Some(view) => here == view,
+            None => true,
+        }
+    } else {
+        true
+    };
+    if switch_back {
         let mut cmd = std::process::Command::new("tmux");
         cmd.args(["switch-client"]);
         if let Some(tty) = &args.client_tty {
@@ -3290,7 +3355,13 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
             }
         }
         cmd.args(["-t", &args.outer_session]);
-        let _ = cmd.status();
+        let st = cmd.status();
+        events::log_with(
+            "view.switch_back",
+            &name,
+            &format!("switch-client -> {} ok={}", args.outer_session, st.map(|s| s.success()).unwrap_or(false)),
+            json!({"outer_session": args.outer_session, "client_tty": args.client_tty}),
+        );
     }
     if let Some(e) = attach_err {
         events::log_with(
@@ -3316,7 +3387,239 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
     } else {
         events::log("view.end", &name, "inner attach returned (user detached or session ended)");
     }
+    // 本 _view 的收尾已经走完（无论正常分离还是 attach 失败——失败分支已经在上面
+    // 把客户端切回外层并显示了原因）：标记 ended，随后本 pane 退出触发的
+    // _view-cleanup 据此只清掉 view 残壳，不再重复切回/弹第二次提示。
+    if let Some(view) = &my_view {
+        ctx.tmux.outer_set_opt(view, tmux::VIEW_PHASE, "ended");
+    }
     Ok(0)
+}
+
+/// `_view-cleanup`：view 会话的 pane（`_view` 进程）退出后，由外层 tmux 的 `pane-died` hook
+/// 以**独立进程**调用（`run-shell -b`）。为什么不放在 `_view` 里做：view 一销毁，它自己的
+/// `pane-died` hook 也被丢弃，所以收尾只能跑到 view 外面来。
+///
+/// 做三件事：
+/// 1. 把「原本在这个 view 里的那个客户端」切回它进入前的外层会话（带 -c tty，不抢别人终端）；
+/// 2. 在客户端屏幕上说明 view 为什么没了（并写 events.log，事后可查）；
+/// 3. 销毁 view 会话（它只剩一个 dead pane，留着只会在 `vc l` 里显形）。
+///
+/// 幂等：客户端已不在这个 view（自己先分离走了）、或外层会话已不存在时，只记日志不硬切。
+fn cmd_view_cleanup(_ctx: &mut Ctx, args: ViewCleanupArgs) -> Result<i32, String> {
+    let view = args.view.clone();
+    // 外层会话 / 发起客户端 tty 以「view 自己记下的」为准（spawn 时写过 @va_view_outer /
+    // @va_view_tty）。hook 参数来自创建那一刻，同名 view 被复用时可能已过期；
+    // 传进来的值只作兜底（例如扫描加固老 view 时只能从 pane_start_command 反解）。
+    let opt_outer = _ctx.tmux.outer_get_opt(&view, tmux::VIEW_OUTER);
+    let opt_tty = _ctx.tmux.outer_get_opt(&view, tmux::VIEW_TTY);
+    let outer = if opt_outer.is_empty() {
+        args.outer_session.clone()
+    } else {
+        opt_outer
+    };
+    let arg_tty = args
+        .client_tty
+        .clone()
+        .filter(|t| !t.is_empty())
+        .filter(|t| tty_still_on_view(t, &view));
+    let client_tty = if opt_tty.is_empty() {
+        arg_tty
+    } else {
+        Some(opt_tty)
+    };
+    // 注意：这里所有 tmux 调用都不带 -L va —— view 与它的外层会话都在用户的 default server 上，
+    // 用 Ctx 的 tmux（指向 va socket）会查到一个同名但无关的会话（真实事故：outer_exists 恒 false）。
+    // 收尾必须回到「view 所在的那个 server」。
+    let outer_has_session = |name: &str| -> bool {
+        std::process::Command::new("tmux")
+            .args(["has-session", "-t", name])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    };
+    // 该 view 上还连着哪些客户端；tty 为空时退回按 view 名找。
+    let clients = tmux::outer_list_clients().unwrap_or_default();
+    let view_clients: Vec<tmux::OuterClient> = clients
+        .iter()
+        .filter(|c| {
+            c.session == view
+                && client_tty
+                    .as_deref()
+                    .map(|t| c.tty == t)
+                    .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    // 收尾目标客户端：优先本次 view 的发起者 tty，其次 view 上还连着的最近活跃客户端。
+    let target_tty = client_tty
+        .clone()
+        .filter(|t| !t.is_empty())
+        .or_else(|| view_clients.first().map(|c| c.tty.clone()));
+    let outer_exists = !outer.is_empty() && outer_has_session(&outer);
+    // `_view` 的收尾阶段：ended = 用户正常分离（自收尾已跑完），不该报「异常结束」；
+    // 其它值（starting/running/空）= `_view` 死在 setup 或运行中途，是真异常。
+    // 再加一条更硬的判据：pane 的 exit status。`_view` 正常返回是 0。
+    let phase = _ctx.tmux.outer_get_opt(&view, tmux::VIEW_PHASE);
+    let view_err = _ctx.tmux.outer_get_opt(&view, tmux::VIEW_ERR);
+    let dead_status = view_pane_dead_status(&view);
+    let abnormal = view_cleanup_is_abnormal_ex(&phase, dead_status);
+    // 发起本次 view 的那个客户端现在还停在这个 view 里吗？（自己分离走了就不动它）
+    let still_in_view = target_tty
+        .as_deref()
+        .map(|tty| clients.iter().any(|c| c.tty == tty && c.session == view))
+        .unwrap_or(false);
+    events::log_with(
+        "view.cleanup",
+        &view,
+        &format!(
+            "pane died view={} outer={} outer_exists={} target_tty={:?} view_clients={} phase={:?} abnormal={} still_in_view={} err={:?}",
+            view,
+            outer,
+            outer_exists,
+            target_tty,
+            view_clients.len(),
+            phase,
+            abnormal,
+            still_in_view,
+            view_err
+        ),
+        json!({"outer_session": outer, "outer_exists": outer_exists, "target_tty": target_tty, "view_clients": view_clients.len(), "phase": phase, "abnormal": abnormal, "still_in_view": still_in_view}),
+    );
+    let mut switched = false;
+    if let Some(tty) = target_tty.as_deref() {
+        if outer_exists && view_cleanup_should_switch_ex(&phase, dead_status, still_in_view) {
+            let mut cmd = std::process::Command::new("tmux");
+            cmd.args(["switch-client", "-c", tty, "-t", &outer]);
+            if cmd.status().map(|s| s.success()).unwrap_or(false) {
+                switched = true;
+            }
+        }
+        if abnormal {
+            // 屏幕上给一句原因：view 消失不该是无声的（用户视角就是「会话自己退出」）。
+            let msg = if !view_err.is_empty() {
+                format!("vibe-anchor: 进入会话失败/中断：{view_err}（已切回原窗口，可用 vc l 查看）")
+            } else if outer_exists {
+                "vibe-anchor: 进入会话的临时窗口异常结束，已切回原窗口（可用 vc l 查看会话 / vc a <会话> 重进）"
+                    .to_string()
+            } else {
+                format!(
+                    "vibe-anchor: 进入会话的临时窗口异常结束，进入前的外层会话 {outer} 已不存在；可先 `vc l` 查看会话状态再重进"
+                )
+            };
+            let _ = std::process::Command::new("tmux")
+                .args(["display-message", "-c", tty, &msg])
+                .status();
+        }
+    }
+    // 销毁 view（只剩 dead pane 的残壳）；pane-exited 之后的会话级 hook 不可用，
+    // 所以这里直接 kill-session。若已有新客户端正重新用同名 view（并发重进），
+    // 且它不在上面的 view_clients 里，就不动它。
+    let still_used = tmux::outer_list_clients()
+        .unwrap_or_default()
+        .iter()
+        .any(|c| c.session == view);
+    if !still_used {
+        let _ = std::process::Command::new("tmux")
+            .args(["kill-session", "-t", &view])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+    events::log_with(
+        "view.cleanup_done",
+        &view,
+        &format!("switched={} killed={}", switched, !still_used),
+        json!({"switched": switched, "killed": !still_used}),
+    );
+    Ok(0)
+}
+
+/// 该 tty 上的客户端现在还停在这个 view 里吗？（用于判断 hook 参数是否过期）
+fn tty_still_on_view(tty: &str, view: &str) -> bool {
+    let out = std::process::Command::new("tmux")
+        .args(["display-message", "-p", "-c", tty, "#{session_name}"])
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {
+            String::from_utf8_lossy(&o.stdout).trim() == view
+        }
+        _ => false,
+    }
+}
+
+/// view 里那个 pane 的退出码（`_view` 正常结束时是 0）。拿不到返回 None。
+/// 必须在 `remain-on-exit on` 下读：pane 一旦被清掉，退出码也就没了。
+fn view_pane_dead_status(view: &str) -> Option<i32> {
+    let out = std::process::Command::new("tmux")
+        .args([
+            "display-message",
+            "-p",
+            "-t",
+            view,
+            "#{pane_dead}\t#{pane_dead_status}",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let s = String::from_utf8_lossy(&out.stdout);
+    let mut f = s.trim().split('\t');
+    let dead = f.next().unwrap_or("").trim();
+    let status = f.next().unwrap_or("").trim();
+    if dead != "1" || status.is_empty() {
+        return None;
+    }
+    status.parse::<i32>().ok()
+}
+
+/// 纯函数：view 收尾时该不该把客户端切回外层。
+/// - view 已自收尾（phase=ended）：`_view` 自己已经切回去过了，cleanup 只清残壳，不再切；
+/// - 客户端 tty 已不在这个 view 里（自己分离走了 / 进了别的会话）：不动它，避免陈旧收尾
+///   把用户从正在用的界面里拽走；
+/// - 其余（`_view` 死在 setup 或运行中途、客户端还卡在 view 里）：必须切回外层，
+///   否则 view 一销毁 `detach-on-destroy` 会把这个终端从外层 tmux 里直接踢掉。
+pub(crate) fn view_cleanup_should_switch(phase: &str, still_in_view: bool) -> bool {
+    if phase == "ended" {
+        return false;
+    }
+    still_in_view
+}
+
+/// 同 `view_cleanup_should_switch`，但按 `_view` 的退出码优先判定：正常退出码 0 说明
+/// `_view` 自己已经把客户端切回去了（老版本 view 没有 phase 标记也适用），cleanup 不必再切。
+pub(crate) fn view_cleanup_should_switch_ex(
+    phase: &str,
+    inner_attach_status: Option<i32>,
+    still_in_view: bool,
+) -> bool {
+    if inner_attach_status == Some(0) {
+        return false;
+    }
+    view_cleanup_should_switch(phase, still_in_view)
+}
+
+/// 纯函数：view 收尾要不要在用户屏幕上说明原因。只有「异常」才说明，
+/// 正常分离（phase=ended）静默，避免每次退出都弹一条提示。
+///
+/// `inner_attach_status` 是 view 里那个 pane 的 `#{pane_dead_status}`（`_view` 的退出码）：
+/// - `0`：`_view` 自己正常走完（它内部已经把客户端切回去了）→ 不是异常，即使 phase 没写上
+///   （例如老版本 view / 收尾前一刻被回收）；
+/// - `None`：拿不到（pane 已被清掉等）→ 按 phase 判；
+/// - 其它：`_view` 异常退出（被 kill / 崩溃 / attach 卡死被判死）。
+pub(crate) fn view_cleanup_is_abnormal_ex(phase: &str, inner_attach_status: Option<i32>) -> bool {
+    match inner_attach_status {
+        Some(0) => false,
+        Some(_) => true,
+        None => phase != "ended",
+    }
+}
+
+pub(crate) fn view_cleanup_is_abnormal(phase: &str) -> bool {
+    view_cleanup_is_abnormal_ex(phase, None)
 }
 
 /// 目录改名/移动后的对账：
@@ -4165,5 +4468,115 @@ mod kill_confirm_tests {
         // -f 强制：跳过确认
         assert!(!kill_needs_confirm(1, "hold", true));
         assert!(!kill_needs_confirm(0, "hold", true));
+    }
+}
+
+#[cfg(test)]
+mod view_cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn normal_detach_does_not_switch_or_warn() {
+        // _view 自己走完收尾（phase=ended）后 pane 退出：cleanup 只清残壳
+        assert!(!view_cleanup_should_switch("ended", true));
+        assert!(!view_cleanup_is_abnormal("ended"));
+    }
+
+    #[test]
+    fn crashed_view_switches_back_and_warns() {
+        // _view 死在 setup / 运行中途（phase 还是 starting/running，或根本没写上）：真异常
+        for phase in ["starting", "running", ""] {
+            assert!(view_cleanup_is_abnormal(phase), "phase={phase:?}");
+            assert!(view_cleanup_should_switch(phase, true), "phase={phase:?}");
+        }
+    }
+
+    #[test]
+    fn user_already_left_view_is_not_yanked_back() {
+        // 用户已经自己分离回外层 / 进了别的会话：即使 view 异常死亡也不动他的终端
+        for phase in ["starting", "running", ""] {
+            assert!(!view_cleanup_should_switch(phase, false), "phase={phase:?}");
+        }
+    }
+
+    #[test]
+    fn view_session_name_shape_is_recognizable() {
+        // view 名 = va-view-<target>-<tty hash>；收尾按名字 + tty 双重匹配，不能被别的会话误伤
+        let view = "va-view-va-demo-1-pts123";
+        assert!(view.starts_with("va-view-"));
+        assert!(view.contains("-1-"));
+    }
+
+    #[test]
+    fn normal_exit_code_0_is_not_abnormal_even_without_phase() {
+        // 老版本 view 没有 @va_view_phase 标记：靠 pane exit status=0 认出「_view 自己走完了」。
+        // 否则每次正常退出都会被当成异常，弹出「进入的临时窗口异常结束」。
+        assert!(!view_cleanup_is_abnormal_ex("", Some(0)));
+        assert!(!view_cleanup_is_abnormal_ex("running", Some(0)));
+        // 异常退出码（被 kill / 崩溃 / tmux attach 退出码 1）一律算异常
+        assert!(view_cleanup_is_abnormal_ex("ended", Some(1)));
+        assert!(view_cleanup_is_abnormal_ex("", Some(137)));
+        // 拿不到退出码时退回按 phase 判
+        assert!(!view_cleanup_is_abnormal_ex("ended", None));
+        assert!(view_cleanup_is_abnormal_ex("running", None));
+    }
+
+    #[test]
+    fn normal_exit_does_not_switch_back_again() {
+        // _view 正常（exit 0）已经自己切回外层：cleanup 不该再 switch-client，
+        // 否则在「用户已经切到别的会话」时把他拽回来。
+        assert!(!view_cleanup_should_switch_ex("running", Some(0), true));
+        assert!(!view_cleanup_should_switch_ex("", Some(0), true));
+        // 异常退出且客户端还卡在 view 里 → 必须切回
+        assert!(view_cleanup_should_switch_ex("running", Some(1), true));
+        assert!(view_cleanup_should_switch_ex("", None, true));
+        // 异常但用户已离开 view → 不动终端
+        assert!(!view_cleanup_should_switch_ex("running", Some(1), false));
+    }
+}
+
+#[cfg(test)]
+mod view_guard_tests {
+    use super::*;
+
+    #[test]
+    fn guard_version_is_at_least_v3() {
+        // v2 没关 destroy-unattached，客户端一断线 view 立刻销毁、客户端被踢出外层 tmux。
+        // v3 才补齐；版本号一旦下调，ensure 会把老 view 误当作已加固而跳过。
+        assert_eq!(crate::tmux::VIEW_GUARD_VERSION, "v3");
+        assert!(crate::tmux::VIEW_SPAWNING_GRACE_SECS > 0);
+    }
+
+    #[test]
+    fn view_cleanup_hook_has_no_template_expansion() {
+        // hook 命令里绝不能出现 #{...}：tmux 在解析期就按外层会话上下文展开，
+        // 会把 view 自己的 1 个窗口 / 会话名替换成外层的，条件判断全失效。
+        let hook = crate::tmux::view_cleanup_hook(
+            "/home/u/.local/bin/vibe-anchor",
+            "va-view-va-demo-1-pts9",
+            "l1-outer",
+            "/dev/pts/9",
+        );
+        assert!(!hook.contains("#{"), "hook 不应含 tmux 格式串: {hook}");
+        assert!(hook.contains("_view-cleanup"));
+        assert!(hook.contains("--client-tty"));
+        // 参数按 shell 单引号包起来，空格/特殊字符不会把命令拆坏
+        assert!(hook.contains("'va-view-va-demo-1-pts9'"));
+    }
+
+    #[test]
+    fn parses_legacy_view_start_command() {
+        // 老版本 view 只能从 pane_start_command 反解外层会话与 client tty
+        let cmd = "exec /home/u/.local/bin/vibe-anchor _view va-qimeng-1 l1-1798283781-1695 /dev/pts/27";
+        let parsed = crate::tmux::parse_view_start_command(cmd)
+            .expect("legacy view 启动命令应能反解");
+        assert_eq!(parsed.0, "l1-1798283781-1695");
+        assert_eq!(parsed.1, "/dev/pts/27");
+        // 非 view 会话 / 参数不全 → None（不能把普通会话误加固）
+        assert!(crate::tmux::parse_view_start_command("exec bash").is_none());
+        assert!(crate::tmux::parse_view_start_command(
+            "exec /home/u/.local/bin/vibe-anchor _view va-1 outer"
+        )
+        .is_none());
     }
 }

@@ -14,6 +14,28 @@ pub const OPT_CREATED: &str = "@va_created";
 
 pub const SESSION_PREFIX: &str = "va-";
 
+/// `_view` 生命周期阶段（挂在 view 会话的 session option 上，供 pane-died 收尾判定）：
+/// - starting：刚建好，`_view` 还没完成 setup（失败会记进 @va_view_err 供用户看到原因）
+/// - running：`_view` 已完成 setup，正常 attach 中
+/// - ended：`_view` 自己走完了收尾（正常分离/失败），cleanup hook 不必再弹异常提示
+pub const VIEW_PHASE: &str = "@va_view_phase";
+pub const VIEW_ERR: &str = "@va_view_err";
+/// view 会话自描述的收尾参数（由新版本写入；老版本留下的 view 没有，只能从
+/// pane_start_command 里的 `_view <target> <outer> <tty>` 反解）。
+pub const VIEW_OUTER: &str = "@va_view_outer";
+pub const VIEW_TTY: &str = "@va_view_tty";
+/// 护栏版本标记：有它说明该 view 已挂上「remain-on-exit + detach-on-destroy off +
+/// destroy-unattached off + pane-died hook」。v2 只看前三项中的两项且没关 destroy-unattached，
+/// 所以老 v2 view 也要重新打补丁。
+pub const VIEW_GUARD: &str = "@va_view_guard";
+pub const VIEW_GUARD_VERSION: &str = "v3";
+/// spawn 进行中的标记（值是 unix 秒）。view 从 new-session 到 switch-client 成功之间
+/// 有一小段 attached=0 的窗口，ensure 的残留清理不能在这段时间里把它杀掉，否则
+/// 用户会偶发看到「switch-client 失败」。超过 `VIEW_SPAWNING_GRACE_SECS` 仍未清掉，
+/// 说明 spawn 中途死掉了，按普通残留处理。
+pub const VIEW_SPAWNING: &str = "@va_view_spawning";
+pub const VIEW_SPAWNING_GRACE_SECS: i64 = 120;
+
 /// attach_or_switch 的结果：
 /// - Attached：本进程阻塞在 attach 里，用户分离后才返回，由调用方收尾
 /// - SwitchedSameServer：本就在 va socket 的 tmux 客户端里，switch-client 立刻返回（外层 tmux 负责一切）
@@ -350,6 +372,27 @@ impl Tmux {
             // 顺手关掉状态条，view 里只显示内层画面
             let _ = tmux_quiet(&["set-option", "-t", &view, "status", "off"]);
         }
+        // 先把自己的收尾参数写进 view 的 session option：
+        // 收尾进程（_view-cleanup）与「加固现存 view」的扫描都以这里为准，
+        // 不依赖崩掉的 _view 进程还活着。
+        let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_OUTER, &outer_sess]);
+        let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_TTY, &client_tty]);
+        // spawn 进行中的时间戳：在这段 attached=0 的窗口里，ensure 不能把这个 view 当残留杀掉。
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_SPAWNING, &now.to_string()]);
+        // 以下四项每次都要重设（不只是新建时）：复用「同名 view」时它可能是老版本创建的，
+        // 缺 remain-on-exit / detach-on-destroy off / destroy-unattached off / pane-died hook
+        // —— 那样 pane 一退出或客户端一断线，客户端就会被踢出外层 tmux（「会话莫名退出」的真因）。
+        install_view_guard(&view, &exe_s, &outer_sess, &client_tty);
+        let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_GUARD, VIEW_GUARD_VERSION]);
+        if !has {
+            // 收尾阶段标记：`_view` 正常做完自收尾后会改成 ended，cleanup hook 据此
+            // 区分「用户正常分离」和「_view 进程异常死亡」——前者不该弹异常提示。
+            let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_PHASE, "starting"]);
+        }
         crate::events::log_with(
             "view.spawn",
             target,
@@ -362,10 +405,16 @@ impl Tmux {
             let _ = tmux_quiet(&["kill-session", "-t", &view]);
             return Err("外层 tmux switch-client 失败（客户端已断开？）".into());
         }
-        // 客户端已切进 view，此时打开 destroy-unattached：客户端离开（分离/断线/切回）后
-        // 自动销毁 view 会话，连带结束里面的 inner attach。
-        // （不能提前设：无客户端时设置会立刻把 view 销毁，switch-client 就会 can't find session。）
-        let _ = tmux_quiet(&["set-option", "-t", &view, "destroy-unattached", "on"]);
+        // switch 成功 = spawn 阶段结束，清掉进行中的标记（此后无客户端就是真残留）。
+        let _ = tmux_quiet(&["set-option", "-u", "-t", &view, VIEW_SPAWNING]);
+        let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_GUARD, VIEW_GUARD_VERSION]);
+        // 这里**不能**打开 destroy-unattached on：它会在客户端断线（mosh 掉线）那一刻
+        // 立即销毁 view 会话，而 pane-died hook 来不及跑，客户端就会按全局
+        // detach-on-destroy on 被踢出外层 tmux —— 这正是「进入会话后莫名退出」的
+        // 最主要路径。收尾一律交给 `_view` 自己（正常分离时它自己切回外层）与
+        // pane-died hook 里的 `_view-cleanup`（异常时补刀）；懒清理由 ensure 的
+        // guard_existing_views 负责。install_view_guard 里已显式设 off。
+        let _ = tmux_quiet(&["set-option", "-t", &view, "destroy-unattached", "off"]);
         Ok(())
     }
 
@@ -373,7 +422,6 @@ impl Tmux {
     pub fn same_server(&self) -> bool {
         self.current_tmux_socket().is_some()
     }
-
     pub fn has_session(&self, name: &str) -> bool {
         self.run(&["has-session", "-t", name]).is_ok()
     }
@@ -402,6 +450,28 @@ impl Tmux {
 
     pub fn kill_session(&self, name: &str) -> Result<(), String> {
         self.run(&["kill-session", "-t", name]).map(|_| ())
+    }
+
+    /// 在**外层 tmux**（$TMUX 指向的用户 server，不是本实例的 va socket）上读 session option。
+    /// view 会话与用户的外层会话都活在那个 server 上，收尾时必须用这一套，不能用 `self.run`
+    /// （-L va 会查到 va socket 上同名但无关的会话）。
+    pub fn outer_get_opt(&self, session: &str, key: &str) -> String {
+        let out = Command::new("tmux")
+            .args(["show-options", "-t", session, "-q", "-v", key])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+            _ => String::new(),
+        }
+    }
+
+    /// 在外层 tmux 上写 session option（失败静默，收尾流程不该因为标记写不上就中断）。
+    pub fn outer_set_opt(&self, session: &str, key: &str, value: &str) {
+        let _ = Command::new("tmux")
+            .args(["set-option", "-q", "-t", session, key, value])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
     }
 
     pub fn send_text(&self, target: &str, text: &str) -> Result<(), String> {
@@ -542,3 +612,187 @@ pub fn tmux_quiet(args: &[&str]) -> bool {
     c.stderr(std::process::Stdio::null());
     c.status().map(|s| s.success()).unwrap_or(false)
 }
+
+/// 给 tmux hook / run-shell 的命令行做 shell 单引号转义（hook 命令由 tmux 交给 `/bin/sh -c` 执行）。
+pub fn shell_quote(s: &str) -> String {
+    crate::util::sh_quote(s)
+}
+
+/// 给一个 view 会话装上「pane 退出也不会把人踢出外层 tmux」的护栏：
+/// 1. `remain-on-exit on`：`_view` 进程退出后先留着会话（否则会话立即销毁，hook 来不及跑）；
+/// 2. `detach-on-destroy off`：会话真被销毁时切到别的会话，而不是把客户端 detach 出去
+///    （default server 全局默认是 on，一 detach 客户端进程就退出 = 「终端自己没了」）；
+/// 3. `destroy-unattached off`：客户端断线（mosh 掉线）时**不要**立刻销毁 view。
+///    这一项最关键：旧版把它设成 on，客户端一断线 view 就没了，pane-died hook 根本
+///    没机会跑，客户端随即被 detach-on-destroy 踢出外层 tmux = 用户看到的「莫名退出」。
+/// 4. 窗口级 `pane-died` hook：调 `_view-cleanup`（**独立进程**，在 view 之外）把客户端切回
+///    进入前的外层会话、说明原因、再清掉 view 残壳。pane-died 不是会话级 hook，
+///    所以必须 `-w`，目标仍是本 view，不会波及其他会话。
+///
+/// 这四项对「复用同名 view」和「扫描到的老版本残留 view」都要跑一遍。
+pub fn install_view_guard(view: &str, exe: &str, outer_sess: &str, client_tty: &str) {
+    let _ = tmux_quiet(&["set-option", "-t", view, "remain-on-exit", "on"]);
+    let _ = tmux_quiet(&["set-option", "-t", view, "detach-on-destroy", "off"]);
+    let _ = tmux_quiet(&["set-option", "-t", view, "destroy-unattached", "off"]);
+    let _ = tmux_quiet(&["set-hook", "-w", "-t", view, "pane-died", &view_cleanup_hook(exe, view, outer_sess, client_tty)]);
+}
+
+/// 没有外层信息（老 view 的 pane_start_command 也解不出来）时的兜底护栏：
+/// 至少保证「会话销毁不会把客户端踢出外层 tmux」，没有 hook 只是少一句原因说明。
+pub fn install_minimal_guard(view: &str) {
+    let _ = tmux_quiet(&["set-option", "-t", view, "remain-on-exit", "on"]);
+    let _ = tmux_quiet(&["set-option", "-t", view, "detach-on-destroy", "off"]);
+    let _ = tmux_quiet(&["set-option", "-t", view, "destroy-unattached", "off"]);
+}
+
+/// `_view-cleanup` 的 hook 命令行。抽出来是为了让「事后补护栏」与「pane 已经 dead 的
+/// 残留 view 立刻补一次收尾」用同一份命令（后者不能靠 hook，得直接执行）。
+pub fn view_cleanup_hook(exe: &str, view: &str, outer_sess: &str, client_tty: &str) -> String {
+    format!(
+        "run-shell -b '{} _view-cleanup {} {} --client-tty {}'",
+        shell_quote(exe),
+        shell_quote(view),
+        shell_quote(outer_sess),
+        shell_quote(client_tty)
+    )
+}
+
+/// 从 `pane_start_command`（形如 `exec /path/vibe-anchor _view <target> <outer> <tty>`）
+/// 反解出 `(outer_session, client_tty)`，用于给老版本留下的 view 补护栏。
+///
+/// tmux 的 `#{pane_start_command}` 会带一层双引号（`"exec … _view …"`），先剥掉；
+/// 再从 `_view` 这个 token 定位参数，不假设前面只有一个 `exec`（老版本可能还带别的前缀）。
+pub fn parse_view_start_command(cmd: &str) -> Option<(String, String)> {
+    let cmd = cmd.trim().trim_matches('"').trim();
+    let toks: Vec<&str> = cmd.split_whitespace().collect();
+    let idx = toks.iter().position(|t| *t == "_view")?;
+    let target = *toks.get(idx + 1)?;
+    let outer = toks.get(idx + 2)?.to_string();
+    let tty = toks.get(idx + 3)?.to_string();
+    let _ = target;
+    if outer.is_empty() || tty.is_empty() {
+        return None;
+    }
+    Some((outer, tty))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GuardedView {
+    pub view: String,
+    pub outer: String,
+    pub tty: String,
+    pub attached: u32,
+    /// view 里唯一的 pane（`_view` 进程）已经退出：这种 view 的 pane-died **早已触发过**，
+    /// 事后补 hook 不会重放，必须当场直接跑一次收尾，否则客户端会卡在 dead pane 上。
+    pub pane_dead: bool,
+}
+
+/// 给**现存**的所有 `va-view-*` 会话补护栏（不只本次 attach 新建的那个）。
+///
+/// 为什么需要：护栏只在新版运行时 `vc a` 那一刻才挂上去，而用户手上往往已经有一批
+/// 旧版创建、正在用的 view（这类 view 的 pane 一退出，用户当场被踢出外层 tmux）。
+/// 每次 ensure（systemd 每分钟一次）跑一遍，这些在用的老 view 就会被就地补上。
+///
+/// 处理三类：
+/// - 有 guard 标记 → 跳过；
+/// - pane 已经 dead（`_view` 进程没了）但客户端还连着 → **立刻**跑一次 `_view-cleanup`：
+///   pane-died 早已触发过，补 hook 不会再重放，只能主动收尾（否则客户端卡死在死 pane 上）；
+/// - pane 还活着、有客户端连着 → 补全套护栏（没有外层信息时也至少设三条选项）；
+/// - 没有客户端也没 guard 的残留 view → 直接清掉（不占 `vc l`）。
+pub fn guard_existing_views(exe: &str, dry_run: bool) -> Vec<GuardedView> {
+    let out = match Command::new("tmux")
+        .args([
+            "list-sessions",
+            "-F",
+            "#{session_name}\t#{session_attached}\t#{@va_view_guard}\t#{@va_view_outer}\t#{@va_view_tty}\t#{pane_dead}\t#{@va_view_spawning}\t#{pane_start_command}",
+        ])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    let mut done = Vec::new();
+    let mut stale: Vec<String> = Vec::new();
+    let mut needs_cleanup: Vec<(String, String, String)> = Vec::new();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let mut f = line.split('\t');
+        let view = f.next().unwrap_or("").to_string();
+        if !view.starts_with("va-view-") {
+            continue;
+        }
+        let attached: u32 = f.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+        let guard = f.next().unwrap_or("").trim().to_string();
+        let outer = f.next().unwrap_or("").trim().to_string();
+        let tty = f.next().unwrap_or("").trim().to_string();
+        let pane_dead = f.next().unwrap_or("").trim() == "1";
+        let spawning: i64 = f.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+        let start_cmd = f.next().unwrap_or("").trim().to_string();
+        if attached == 0 {
+            // spawn 刚建会话、还没 switch-client 的极短窗口：别当残留杀掉。
+            if spawning > 0 && now - spawning < VIEW_SPAWNING_GRACE_SECS {
+                continue;
+            }
+            // 没有客户端的残留 view（含已加固 v3 的：正常 view 一定有客户端，
+            // 没有就是断线/被杀的僵尸，留着会占住 va 会话的 hold 和 tmux 客户端）；
+            // 留着只会在 `vc l` 里显形，清掉。
+            stale.push(view);
+            continue;
+        }
+        if guard == VIEW_GUARD_VERSION {
+            continue;
+        }
+        let (outer, tty) = if outer.is_empty() || tty.is_empty() {
+            parse_view_start_command(&start_cmd).unwrap_or_default()
+        } else {
+            (outer, tty)
+        };
+        if !dry_run {
+            // 没有外层信息时也至少设三条选项：没有 hook 只是少一句原因说明，
+            // 但不会再把客户端踢出 tmux。
+            if outer.is_empty() || tty.is_empty() {
+                install_minimal_guard(&view);
+            } else {
+                install_view_guard(&view, exe, &outer, &tty);
+            }
+            if pane_dead {
+                needs_cleanup.push((view.clone(), outer.clone(), tty.clone()));
+            } else {
+                let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_GUARD, VIEW_GUARD_VERSION]);
+            }
+        }
+        done.push(GuardedView {
+            view,
+            outer,
+            tty,
+            attached,
+            pane_dead,
+        });
+    }
+    if !dry_run {
+        for view in stale {
+            let _ = tmux_quiet(&["kill-session", "-t", &view]);
+        }
+        for (view, outer, tty) in needs_cleanup {
+            crate::events::log_with(
+                "view.guard_cleanup",
+                &view,
+                &format!("pane dead but client still attached; invoking cleanup outer={outer} tty={tty}"),
+                serde_json::json!({"view": view, "outer": outer, "tty": tty}),
+            );
+            let _ = Command::new(exe)
+                .args(["_view-cleanup", &view, &outer, "--client-tty", &tty])
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+    done
+}
+

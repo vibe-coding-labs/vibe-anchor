@@ -134,9 +134,15 @@ vc kill <会话名> -f       # 旧写法 -y/--yes 仍兼容，等价 -f
 
 > 如果你外层本身就在 tmux 里（比如 SSH/mosh 登录后进的 tmux）：`vibe-claude attach` 会为**发起 attach 的那个客户端**单独开一个 view 会话（`va-view-<target>-<ttyhash>`），只把该客户端 `switch-client -c <client_tty>` 切过去；view 里禁用外层 prefix（`prefix None` / `prefix2 None`），按键穿透到内层 va tmux。
 > - 多个 mosh 客户端同时 attach 同一会话：各自独立 view + 独立内层 client，按 `Ctrl-z` 只退出自己，回到自己原来的外层会话，**不会** `switch-client` 切错到别的最 近活跃客户端上（之前没带 `-c`，会导致别人的 iTerm2 整条链路回退）。
-> - view 的 `destroy-unattached on`：客户端离开/断线后自动清理；下次 attach 也清理无客户端的残留 view。
+> - view 的 `destroy-unattached off`（**v3 起**）：客户端断线（mosh 掉线）时**不再**立刻销毁 view。旧版设的是 `on`，客户端一掉线 view 就没了，`pane-died` hook 来不及跑，客户端随即被全局 `detach-on-destroy on` 踢出外层 tmux —— 这就是「进入会话后莫名整个终端退出」的**最主要**路径。没有客户端、也没在 spawn 中的残留 view 由 `ensure`（每分钟）清扫。
 > - 离开外层 tmux 用外层自己的 prefix。
-> 万一 view 会话残留（比如外层客户端被强杀）：下次 attach 会自动清理；`tmux kill-session -t va-view-*` 也可手动清。
+> - **view 异常结束不会再把你踢出外层 tmux**（这是「进入会话后莫名整个终端退出」的真因修复）：view 里的唯一进程（`_view`）退出会让 view 会话销毁，而 default server 默认 `detach-on-destroy on` 会把客户端从外层 tmux 里直接踢掉。现在 view 同时设 `remain-on-exit on` + `detach-on-destroy off` + `destroy-unattached off`（护栏版本 `@va_view_guard=v3`），并挂 `pane-died` hook 调 `vibe-anchor _view-cleanup`：**在 view 之外**把用户客户端切回进入前的外层会话、在屏幕上一句话说明原因、再清掉 view 残壳。
+>   - 用户正常 `Ctrl-z` 分离：`_view` 自己走完收尾并把 view 标记 `@va_view_phase=ended`，cleanup 只清残壳，**不弹任何异常提示**；
+>   - `_view` 死在 setup（例如目标会话刚被重建）或运行中途（崩溃/被打死）：cleanup 切回外层并显示原因（`@va_view_err` 里有具体错误就把错误带上），同时写 `events.log` 的 `view.cleanup` / `view.cleanup_done`；
+>   - 客户端自己掉线（mosh 断线 / 终端被关）：view 留着，`_view` 进程随后退出触发 `pane-died` hook，cleanup 发现没人连着就只清残壳；示例：`view.guard_cleanup` 事件记录「pane 已 dead 但客户端还连着」的兜底收尾（`ensure` 每分钟扫一次）；
+>   - 用户已经自己离开这个 view 时，cleanup 不会再动他的终端（不会把正在用的界面又拽回外层）。
+> - 这四项（`remain-on-exit` / `detach-on-destroy` / `destroy-unattached` / `pane-died` hook）**每次 attach 都会重新应用到 view**，所以老版本留下的残留 view 也会被就地修好；`ensure` 每分钟扫描现存所有 `va-view-*`，把还没打上 v3 护栏的在用 view 就地补好（日志/报告里显示 `view 加固 …`），对「pane 已经 dead 但客户端还连着」的当场主动跑一次 cleanup。
+> 万一 view 会话残留（比如外层客户端被强杀）：`ensure` 会自动清理；`tmux kill-session -t va-view-*` 也可手动清。
 
 ### Claude Code 状态栏里的托管标记
 
@@ -181,7 +187,7 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
   - 有 `validate` 命令时，它**只**能自动覆盖第 1 条标准，且必须**连续通过 `min_validate_rounds` 轮**（默认 2；`task-add --min-validate-rounds N` 可调，失败即清零）。
   - 第 2 条起一律要真证据 —— 避免「validate 绿了就把所有标准打勾」的假验收。
   - **质量门禁**：`goal achieve` 会同步跑一遍 validate，失败直接拒绝；hook 自动 achieve 也要求 validate 已通过（`validate_passes >= 1`）。
-  - **可观测性事件日志**：`~/.local/state/vibe-anchor/events.log`（JSON Lines，10MiB 轮转）记录所有会导致会话变化的行为——`attach.begin`/`attach.mode`/`attach.end`、`view.start`/`view.spawn`/`view.attach_failed`/`view.end`、`detach`、`kill`、`restart`、`release`、`guard.blocked`、`ensure.dead_session`/`ensure.respawn`/`ensure.start`、`goal.rotate`/`session.rebuild_kill` 等，每条带时间、pid/ppid、`role`（claude/human）、`caller_session`、完整 argv、操作前 attached/mode。用 `vibe-anchor events [--session 名] [--tail N]` 查看；排查「会话莫名退出」先看它。AI/Claude 子 shell（`CLAUDECODE`/`VIBE_ANCHOR_SESSION`）对有人连着或 `hold` 中的会话执行 detach/kill/release/restart 会被拒绝（`guard.blocked`），需 `VIBE_ANCHOR_AGENT_FORCE=1` 才放行。`_view` 内层 attach 失败会重试 2 次，并把失败原因用 `display-message` 显示到外层客户端。
+  - **可观测性事件日志**：`~/.local/state/vibe-anchor/events.log`（JSON Lines，10MiB 轮转）记录所有会导致会话变化的行为——`attach.begin`/`attach.mode`/`attach.end`、`view.start`/`view.spawn`/`view.attach_failed`/`view.end`、`view.cleanup`/`view.cleanup_done`/`view.switch_back`、`view.guard_cleanup`、`detach`、`kill`、`restart`、`release`、`guard.blocked`、`ensure.dead_session`/`ensure.respawn`/`ensure.start`、`goal.rotate`/`session.rebuild_kill` 等，每条带时间、pid/ppid、`role`（claude/human）、`caller_session`、完整 argv、操作前 attached/mode。用 `vibe-anchor events [--session 名] [--tail N]` 查看；排查「会话莫名退出」先看它。AI/Claude 子 shell（`CLAUDECODE`/`VIBE_ANCHOR_SESSION`）对有人连着或 `hold` 中的会话执行 detach/kill/release/restart 会被拒绝（`guard.blocked`），需 `VIBE_ANCHOR_AGENT_FORCE=1` 才放行。`_view` 内层 attach 失败会重试 2 次，并把失败原因用 `display-message` 显示到外层客户端。
 - **证据质量**：`goal evidence` 拒绝过短（<8 字）或敷衍证据（`done`/`ok`/`完成`/`全部完成，测试通过` 等）；必须带真实可复核锚点（存在的文件路径 / 命令 / 输出数字，如 `cargo test --release passed exit 0`、`src/x.rs:10`）；同一句证据不能重复（同 criterion 或跨 criterion 复贴）；.validate 自动记的 c1 与 tag 证据带 `auto` 标记，人工为主；`goal verify`/`audit`/`status`/`report` 输出证据合格率、重复证据、有效覆盖与 auto/human 分布。
 - **完整工作流**：continuation prompt 要求像完整团队一样「调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 交付」，不能只做最小一步就停；`goal start` 输出同样带质量要求。
 - **首轮即干**：`goal start` 的输出直接点名当前任务并要求立即动手；`vibe-anchor start --no-attach` 起来后发现该目录有 pursuing 的 goal，会先把一条「立即开工」短指令投进会话（`SessionStart` 上下文只在会话启动时注入一次，交互式 claude 停在空提示符不会自己动）；新会话启动时 `SessionStart` hook 也会注入完整目标+当前任务+验收标准。

@@ -186,6 +186,9 @@ pub enum Command {
     /// 内部：外层 tmux 里的临时 view 会话入口（由 attach 自动调用）
     #[command(name = "_view", hide = true)]
     View(ViewArgs),
+    /// 内部：view 会话自行销毁前的兜底收尾（由 view 内的 pane-died hook 调用）
+    #[command(name = "_view-cleanup", hide = true)]
+    ViewCleanup(ViewCleanupArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -452,6 +455,21 @@ pub struct ViewArgs {
     pub target: String,
     pub outer_session: String,
     /// 发起本次 attach 的外层客户端 tty（/dev/pts/N），退出时只切回它
+    pub client_tty: Option<String>,
+}
+
+/// `_view-cleanup`：view 会话的 pane（即 `_view` 进程）退出时由 tmux `pane-died` hook 调用。
+/// 独立进程做收尾的原因：view 一旦销毁，它自己的 `pane-died` hook 也会跟着被丢弃，
+/// 所以「把客户端切回外层会话 / 显示原因」必须在 view 之外执行，否则客户端会被
+/// `detach-on-destroy` 直接踢出整个外层 tmux（就是「会话莫名自己退出」）。
+#[derive(Args, Debug, Clone)]
+pub struct ViewCleanupArgs {
+    /// 出问题的 view 会话名（va-view-<target>-<hash>）
+    pub view: String,
+    /// 该 view 原本要给用户回到的外层会话
+    pub outer_session: String,
+    /// 发起本次 attach 的外层客户端 tty（/dev/pts/N）；空 = 按外层会话取
+    #[arg(long)]
     pub client_tty: Option<String>,
 }
 
