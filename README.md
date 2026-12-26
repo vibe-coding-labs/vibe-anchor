@@ -168,7 +168,7 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
 
 机制要点（参考 `lokafinnsw/claude-code-goal-mode` 的思路重做，纯 Rust 零依赖）：
 - 状态存项目 `.vibe-anchor/goal/state.json`（并写 `.vibe-anchor/.gitignore` 忽略），跨 `/clear`/压缩/重开会话都在；目录不存在 goal 时 hook 直接放行（空操作）。
-- **项目隔离**：一个项目目录只有一套 state（子目录执行 `goal plan` 会重定向到已有 state 的项目根）；Stop/SessionStart hook 只认会话 cwd 向上最近的 state，不按 transcript slug 猜别的项目；手动 `goal watchdog` 默认只处理当前项目，只有 systemd timer 带 `--all` 才全局兜底。
+- **项目隔离**：一个项目目录只有一套 state（在子目录执行任意 `goal` 子命令都会重定向到同项目根的 state；向上查找止于最近 `.git` 边界，不借用嵌套工作区父项目的 state）；Stop/SessionStart hook 优先用会话启动脚本 export 的 `VIBE_ANCHOR_DIR`（@va_dir），其次 cwd 同项目边界内最近 state，不再按 transcript slug 猜目录；状态文件读写走 `state.lock`（flock）锁内重读-改-写，hook 的慢 validate 在锁外跑、结果在锁内合并，所有产物用唯一临时文件原子 rename；手动 `goal watchdog` 默认只处理当前项目，只有 systemd timer 带 `--all` 才全局兜底。
 - **预算三维**：`--turns N`（续跑轮次）、`--tokens N`（`5000000` / `5m` / `500k`，统计 transcript 里 `input+output+cache_creation`，增量读取）、`--minutes N`（`240` / `240m` / `4h`；暂停时间不计）。任一耗尽 → `budget-limited` 自动停止，`goal extend` 可加预算。
 - **真验收门槛（validate ≠ 完成）**：任务带 `criteria` 时，每条标准都需 `goal evidence --criterion N "..."`（或 `<evidence criterion="N" note="..."/>` 标签），否则 `achieve` 会被拒绝并列出缺哪条。
   - 有 `validate` 命令时，它**只**能自动覆盖第 1 条标准，且必须**连续通过 `min_validate_rounds` 轮**（默认 2；`task-add --min-validate-rounds N` 可调，失败即清零）。

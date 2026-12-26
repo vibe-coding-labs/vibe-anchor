@@ -748,21 +748,28 @@ pub fn project_dir() -> Result<PathBuf, String> {
 /// 不再根据 Claude 的 transcript_path（~/.claude/projects/<slug>）去 `slug.replace('-','/')`
 /// 猜一个目录并读取它的 state——那会把 '-' 猜错成别的项目目录，凭空读/写别的项目的 goal。
 fn resolve_hook_dir(input: &HookInput) -> Result<PathBuf, String> {
+    let env_dir = std::env::var("VIBE_ANCHOR_DIR").unwrap_or_default();
+    resolve_hook_dir_with_env(input, &env_dir)
+}
+
+fn resolve_hook_dir_with_env(input: &HookInput, env_dir: &str) -> Result<PathBuf, String> {
+    // 1) 启动脚本（launch::render_script）给会话窗口 export 的权威项目目录：
+    //    这是 tmux 会话唯一的 @va_dir，比 cwd（可能 cd 到子目录）更可信。
+    if !env_dir.trim().is_empty() {
+        let p = PathBuf::from(env_dir.trim());
+        if load_state(&p).is_some() {
+            return Ok(p);
+        }
+    }
     let cwd = if !input.cwd.is_empty() {
         Some(PathBuf::from(&input.cwd))
     } else {
         None
     };
     if let Some(c) = cwd {
-        // 从子目录往上找最近的 .vibe-anchor/goal/state.json（同项目祖先目录）
-        let mut cur: Option<&Path> = Some(c.as_path());
-        while let Some(dir) = cur {
-            if load_state(dir).is_some() {
-                return Ok(dir.to_path_buf());
-            }
-            cur = dir.parent();
-        }
-        return Ok(c);
+        // 2) 没有会话 env 时：从 cwd 在同项目边界（最近 .git）内向上找最近 state；
+        //    不越过 .git 边界，避免命中嵌套工作区的父项目 state。
+        return Ok(resolve_project_dir(&c));
     }
     project_dir()
 }
@@ -781,7 +788,89 @@ pub fn load_state(dir: &Path) -> Option<GoalState> {
     serde_json::from_str(&text).ok()
 }
 
-pub fn save_state(dir: &Path, st: &GoalState) -> Result<(), String> {
+fn goal_lock_path(dir: &Path) -> PathBuf {
+    goal_dir(dir).join("state.lock")
+}
+
+/// 进程内可重入的 goal state 锁：flock 只对跨进程生效，同进程嵌套加锁会自锁，
+/// 所以这里按锁文件记录重入深度；最外层才真正 flock，最外层释放才 unlock。
+fn goal_locks() -> &'static std::sync::Mutex<
+    std::collections::HashMap<(PathBuf, std::thread::ThreadId), usize>,
+> {
+    static LOCKS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(PathBuf, std::thread::ThreadId), usize>>,
+    > = std::sync::OnceLock::new();
+    LOCKS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+struct GoalLockGuard {
+    key: (PathBuf, std::thread::ThreadId),
+    outer: bool,
+    file: Option<std::fs::File>,
+    path: PathBuf,
+}
+
+fn flock_goal(dir: &Path) -> Result<GoalLockGuard, String> {
+    let gd = goal_dir(dir);
+    std::fs::create_dir_all(&gd).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
+    let lp = goal_lock_path(dir);
+    let canon = std::fs::canonicalize(&gd).unwrap_or(gd.clone());
+    let canon = canon.join("state.lock");
+    let key = (canon.clone(), std::thread::current().id());
+    {
+        let mut m = goal_locks().lock().unwrap();
+        if let Some(c) = m.get_mut(&key) {
+            *c += 1;
+            return Ok(GoalLockGuard { key, outer: false, file: None, path: canon });
+        }
+    }
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&lp)
+        .map_err(|e| format!("打开 goal 锁失败 {}：{e}", lp.display()))?;
+    loop {
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+        if rc == 0 {
+            break;
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::Interrupted {
+            return Err(format!("goal 加锁失败：{err}"));
+        }
+    }
+    goal_locks().lock().unwrap().insert(key.clone(), 1);
+    Ok(GoalLockGuard { key, outer: true, file: Some(file), path: canon })
+}
+
+impl Drop for GoalLockGuard {
+    fn drop(&mut self) {
+        let mut m = goal_locks().lock().unwrap();
+        if !self.outer {
+            if let Some(c) = m.get_mut(&self.key) {
+                *c -= 1;
+            }
+            return;
+        }
+        if let Some(entry) = m.get_mut(&self.key) {
+            *entry -= 1;
+            if *entry > 0 {
+                return;
+            }
+            m.remove(&self.key);
+        }
+        if let Some(f) = &self.file {
+            use std::os::unix::io::AsRawFd;
+            unsafe {
+                libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+            }
+        }
+    }
+}
+
+fn save_state_unlocked(dir: &Path, st: &GoalState) -> Result<(), String> {
     let gd = goal_dir(dir);
     std::fs::create_dir_all(&gd).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
     let gi = gd.parent().unwrap_or(&gd).join(".gitignore");
@@ -790,10 +879,43 @@ pub fn save_state(dir: &Path, st: &GoalState) -> Result<(), String> {
     }
     let text =
         serde_json::to_string_pretty(st).map_err(|e| format!("序列化 goal state 失败：{e}"))?;
-    let tmp = gd.join("state.json.tmp");
-    std::fs::write(&tmp, text).map_err(|e| format!("写 goal state 失败：{e}"))?;
-    std::fs::rename(&tmp, state_path(dir)).map_err(|e| format!("更新 goal state 失败：{e}"))?;
+    write_atomic(&state_path(dir), &text)
+}
+
+/// 原子写文件：同目录唯一临时文件 + rename，避免并发读到半截/互踩固定 tmp 名。
+pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tid = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_alphanumeric(), "");
+    let tmp = path.with_extension(format!("tmp.{}.{}.{seq}", std::process::id(), tid));
+    std::fs::write(&tmp, content).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("更新 {} 失败：{e}", path.display()))?;
     Ok(())
+}
+
+/// 锁内读-改-写 goal state：读最新磁盘内容 → 应用闭包 → 原子写回。
+/// 所有修改 state 的入口都应走这里，杜绝「锁外旧快照整份覆盖并发写入」。
+pub fn update_state<R>(dir: &Path, f: impl FnOnce(&mut GoalState) -> R) -> Result<R, String> {
+    let _lock = flock_goal(dir)?;
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    let out = f(&mut st);
+    save_state_unlocked(dir, &st)?;
+    Ok(out)
+}
+
+pub fn save_state(dir: &Path, st: &GoalState) -> Result<(), String> {
+    let _lock = flock_goal(dir)?;
+    save_state_unlocked(dir, st)
+}
+
+/// 整个命令期间持有项目 goal 锁（跨进程互斥 + 进程内可重入），
+/// 从而保证命令里「load → 多步改 → save」期间别的进程无法插队覆盖。
+pub fn with_project_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let _lock = flock_goal(dir)?;
+    f()
 }
 
 /// 有实质进展：清零连续 block 计数并刷新进展时间（防死循环判断用）。
@@ -1245,7 +1367,7 @@ pub fn write_report(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, Str
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
     }
-    std::fs::write(&p, render_report(st, now)).map_err(|e| format!("写报告失败：{e}"))?;
+    write_atomic(&p, &render_report(st, now)).map_err(|e| format!("写报告失败：{e}"))?;
     Ok(p)
 }
 
@@ -1402,7 +1524,7 @@ pub fn write_handoff(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, St
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
     }
-    std::fs::write(&p, render_handoff(st, now)).map_err(|e| format!("写 handoff.md 失败：{e}"))?;
+    write_atomic(&p, &render_handoff(st, now)).map_err(|e| format!("写 handoff.md 失败：{e}"))?;
     Ok(p)
 }
 
@@ -1816,16 +1938,30 @@ Stop hook 会在你结束本轮后自动把你带回下一轮，直到目标达�
 
 /// 同项目防分裂检查：cwd 位于某项目子目录时，如果祖先目录已经有一份 goal state，
 /// 直接在该祖先目录上操作（而不是在子目录再建第二套 `.vibe-anchor/goal/state.json`）。
-/// 返回最近的已有 state 的祖先目录（不含 dir 自身）；没有则 None。
+/// 只向上爬到最近的「项目边界」（`.git`）为止：越过 `.git` 就是另一个项目（例如
+/// 嵌套工作区 myaigchub/token-book 的父目录 myaigchub 也有一份 state），绝不能命中。
 pub(crate) fn project_root_with_state(dir: &Path) -> Option<PathBuf> {
     let mut cur = dir.parent();
     while let Some(d) = cur {
         if load_state(d).is_some() {
             return Some(d.to_path_buf());
         }
+        // 到达最近的 git 项目根（且没有自己的 state）：停止向上，不借用父项目 state。
+        if d.join(".git").exists() {
+            return None;
+        }
         cur = d.parent();
     }
     None
+}
+
+/// 项目目录统一解析：dir 自己有 state → dir；否则在同项目边界内找最近祖先 state；
+/// 都没有就返回 dir 自身（供 plan/new 建新 state）。
+pub(crate) fn resolve_project_dir(dir: &Path) -> PathBuf {
+    if load_state(dir).is_some() {
+        return dir.to_path_buf();
+    }
+    project_root_with_state(dir).unwrap_or_else(|| dir.to_path_buf())
 }
 
 fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
@@ -1835,8 +1971,13 @@ fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
     let mission = rest.join(" ");
     // 隔离防分裂：在子目录执行 goal plan 时，如果祖先目录已有本项目的 goal state，
     // 就用祖先目录（同项目唯一一套 state），不在子目录另建第二套。
-    let effective_dir = project_root_with_state(dir);
-    let dir: &Path = effective_dir.as_deref().unwrap_or(dir);
+    let resolved = resolve_project_dir(dir);
+    let effective_dir = if resolved != dir && load_state(&resolved).is_some() {
+        Some(resolved.clone())
+    } else {
+        None
+    };
+    let dir: &Path = resolved.as_path();
     if effective_dir.is_some() {
         println!("检测到祖先目录已有本项目 goal state，使用项目根：{}", dir.display());
     }
@@ -2550,7 +2691,7 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
         let rp = write_report(dir, &st, now).ok();
         // 达成时自动生成复盘（retro.md），沉淀经验
         let retro_path = goal_dir(dir).join("retro.md");
-        let _ = std::fs::write(&retro_path, render_retro(&st, now));
+        let _ = write_atomic(&retro_path, &render_retro(&st, now));
         push_history(&mut st, "retro", &retro_path.display().to_string());
         let _ = save_state(dir, &st);
         println!("🎉 全部任务完成，goal 达成（achieved）：{}", st.goal_id);
@@ -2606,6 +2747,8 @@ fn cmd_block(dir: &Path, rest: &[String]) -> Result<i32, String> {
 /// 人类接管：把该目录 pursuing 的 goal 暂停（避免 Stop hook 和人抢终端）。
 /// 返回被暂停的 goal_id（本来就没在跑则返回 None）。
 pub fn pause_for_human(dir: &Path, session: &str) -> Option<String> {
+    // 锁内重读-改-写：人类接管暂停与 hook/命令并发时不能丢更新
+    let lock = flock_goal(dir).ok()?;
     let mut st = load_state(dir)?;
     if st.lifecycle != L_PURSUING {
         return None;
@@ -2615,12 +2758,15 @@ pub fn pause_for_human(dir: &Path, session: &str) -> Option<String> {
     st.paused_by = "human-attached".into();
     let note = format!("human attach {session}");
     push_history(&mut st, "human-attached", &note);
-    let _ = save_state(dir, &st);
-    Some(st.goal_id)
+    let gid = st.goal_id.clone();
+    let _ = save_state_unlocked(dir, &st);
+    drop(lock);
+    Some(gid)
 }
 
 /// 最后一个客户端离开：若 goal 是「因为人类接管」而暂停的，自动恢复 pursuing。
 pub fn resume_if_human(dir: &Path) -> bool {
+    let Ok(lock) = flock_goal(dir) else { return false };
     let mut st = match load_state(dir) {
         Some(s) => s,
         None => return false,
@@ -2635,7 +2781,8 @@ pub fn resume_if_human(dir: &Path) -> bool {
     st.lifecycle = L_PURSUING.into();
     st.paused_by.clear();
     push_history(&mut st, "human-released", "");
-    let _ = save_state(dir, &st);
+    let _ = save_state_unlocked(dir, &st);
+    drop(lock);
     true
 }
 
@@ -2862,6 +3009,17 @@ fn rotate_session_quiet(
     cfg: &crate::config::Config,
     quiet: bool,
 ) -> Result<i32, String> {
+    // 整段 rotate 锁住项目 state：写 handoff/归档/清基线/重建间隙别的进程不能改 state。
+    with_project_lock(dir, || rotate_session_quiet_locked(dir, st, session, cfg, quiet))
+}
+
+fn rotate_session_quiet_locked(
+    dir: &Path,
+    st: &mut GoalState,
+    session: &str,
+    cfg: &crate::config::Config,
+    quiet: bool,
+) -> Result<i32, String> {
     let now = now_secs();
     // 0) 归档旧 transcript（保留现场备查；不会自动载入新会话）
     let archived = archive_transcript(dir, st, now);
@@ -3017,14 +3175,15 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
             }
             seen_dirs.push(rec.dir.clone());
             let dir_p = std::path::Path::new(&rec.dir);
-            // 预算硬检查：hook 断了没来得及结算时，watchdog 兜底把已耗尽预算的 goal 停掉
+            // 预算硬检查：hook 断了没来得及结算时，watchdog 兜底把已耗尽预算的 goal 停掉。
+            // 锁内重读最新 state 后再应用（用旧快照整份写会吞掉并发 evidence）。
             if let Some((axis, detail)) = budget_exhausted_detail(&g, now) {
-                let mut g2 = g.clone();
-                g2.lifecycle = L_BUDGET.into();
-                g2.ended_at = Some(now);
-                g2.ended_reason = Some(detail);
-                push_history(&mut g2, "budget-limited", &format!("watchdog: {axis}"));
-                let _ = save_state(dir_p, &g2);
+                let _ = update_state(dir_p, |g2| {
+                    g2.lifecycle = L_BUDGET.into();
+                    g2.ended_at = Some(now);
+                    g2.ended_reason = Some(detail.clone());
+                    push_history(g2, "budget-limited", &format!("watchdog: {axis}"));
+                });
                 out.push(serde_json::json!({
                     "goal": g.goal_id,
                     "dir": rec.dir,
@@ -3126,9 +3285,9 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                                 let _ = tmux.send_text(&rec.session, &prompt);
                                 std::thread::sleep(std::time::Duration::from_millis(150));
                                 let _ = tmux.send_enter(&rec.session);
-                                let mut g3 = g.clone();
-                                record_delivery(&mut g3, "nudge", &digest, now);
-                                let _ = save_state(dir_p, &g3);
+                                let _ = update_state(dir_p, |g3| {
+                                    record_delivery(g3, "nudge", &digest, now);
+                                });
                                 ("nudged", format!("idle {age}s，已投递续跑指令"))
                             }
                         } else {
@@ -3650,7 +3809,7 @@ fn cmd_review(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
     }
-    std::fs::write(&p, &text).map_err(|e| format!("写审查记录失败：{e}"))?;
+    write_atomic(&p, &text).map_err(|e| format!("写审查记录失败：{e}"))?;
     if !note.trim().is_empty() {
         push_history(&mut st, "review", &format!("{tid}: {}", note.trim()));
         save_state(dir, &st)?;
@@ -4044,7 +4203,7 @@ fn cmd_audit(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
     }
-    std::fs::write(&p, serde_json::to_string_pretty(&a).unwrap()).map_err(|e| format!("写 audit.json 失败：{e}"))?;
+    write_atomic(&p, &serde_json::to_string_pretty(&a).unwrap()).map_err(|e| format!("写 audit.json 失败：{e}"))?;
     if rest.iter().any(|x| x == "--json") {
         println!("{}", serde_json::to_string_pretty(&a).unwrap());
     } else {
@@ -4100,7 +4259,7 @@ fn cmd_retro(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
     }
-    std::fs::write(&p, &text).map_err(|e| format!("写复盘失败：{e}"))?;
+    write_atomic(&p, &text).map_err(|e| format!("写复盘失败：{e}"))?;
     push_history(&mut st, "retro", &p.display().to_string());
     save_state(dir, &st)?;
     if rest.iter().any(|a| a == "--print") {
@@ -4545,9 +4704,41 @@ fn cmd_hook() -> Result<i32, String> {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
-    // 目录定位优先级：transcript_path 所属项目目录 > cwd。Claude 会话可能 cd 到子目录，
-    // 若只用 cwd 会把状态写到子目录（找不到本项目的 state），或更糟：写到别处已有 state 的目录。
+    // 目录定位：会话启动脚本 export 的 VIBE_ANCHOR_DIR（权威 @va_dir）> cwd 同项目边界内最近 state。
     let dir = resolve_hook_dir(&input)?;
+    let pre = match load_state(&dir) {
+        Some(s) => s,
+        None => return Ok(0), // 本项目没有 goal：放行
+    };
+    if pre.lifecycle != L_PURSUING || !pre.stop_hook_driver {
+        return Ok(0);
+    }
+    // validate 是慢操作（最长 120s），放在锁外并行跑：不阻塞同项目其他 goal 命令；
+    // 结果带进锁内，锁内重读最新 state 后再应用（不会用旧快照覆盖并发写入）。
+    let pre_validate = active_task_index(&pre).and_then(|i| {
+        let v = pre.tasks[i].validate.clone();
+        if v.is_empty() || pre.tasks[i].criteria.is_empty() {
+            None
+        } else {
+            Some(run_validate_for(&v, &dir))
+        }
+    });
+    with_project_lock(&dir, || cmd_hook_locked(&input, &dir, pre_validate))
+}
+
+fn run_validate_for(cmd: &str, dir: &Path) -> (&'static str, String) {
+    match run_validate_with_timeout(dir, cmd, validate_timeout_secs()) {
+        Ok(note) => ("ok", note),
+        Err(err) => ("err", err.chars().take(400).collect::<String>()),
+    }
+}
+
+fn cmd_hook_locked(
+    input: &HookInput,
+    dir: &Path,
+    pre_validate: Option<(&'static str, String)>,
+) -> Result<i32, String> {
+    let dir = dir.to_path_buf();
     let mut st = match load_state(&dir) {
         Some(s) => s,
         None => return Ok(0), // 本项目没有 goal：放行
@@ -4611,11 +4802,14 @@ fn cmd_hook() -> Result<i32, String> {
             });
             push_history(&mut st, "evidence(tag)", &format!("{tid} c{c}: {note}"));
         }
-        // 自动执行 validate：通过只自动记 criterion 1（且要连续通过若干轮）；
+        // 自动执行 validate 的结果（已在锁外跑完）：通过只自动记 criterion 1（且要连续通过若干轮）；
         // criterion >= 2 必须由 agent 逐条给真证据，避免「测试绿了就全量验收通过」。
-        let validate = st.tasks[idx].validate.clone();
-        if !validate.is_empty() && !st.tasks[idx].criteria.is_empty() {
-            let (outcome, summary) = apply_validate_run(&mut st.tasks[idx], &dir, &validate, now);
+        if let Some((kind, summary)) = pre_validate.clone() {
+            let outcome = apply_validate(
+                &mut st.tasks[idx],
+                if kind == "ok" { Some(summary.clone()) } else { None },
+                now,
+            );
             let passes = st.tasks[idx].validate_passes;
             match outcome {
                 "recorded-c1" => push_history(
@@ -4657,7 +4851,7 @@ fn cmd_hook() -> Result<i32, String> {
                     st.ended_reason = Some("all tasks achieved".into());
                     push_history(&mut st, "achieved", "");
                     let _ = write_report(&dir, &st, now);
-                    let _ = std::fs::write(goal_dir(&dir).join("retro.md"), render_retro(&st, now));
+                    let _ = write_atomic(&goal_dir(&dir).join("retro.md"), &render_retro(&st, now));
                 }
             }
         }
@@ -4684,7 +4878,7 @@ fn cmd_hook() -> Result<i32, String> {
                         st.ended_reason = Some("all tasks achieved".into());
                         push_history(&mut st, "achieved", "");
                         let _ = write_report(&dir, &st, now);
-                        let _ = std::fs::write(goal_dir(&dir).join("retro.md"), render_retro(&st, now));
+                        let _ = write_atomic(&goal_dir(&dir).join("retro.md"), &render_retro(&st, now));
                     }
                 } else {
                     notes.push(format!("任务 {tid} 声称已完成，但验收标准还没有逐条证据，未通过；请用 `vibe-anchor goal evidence --criterion N` 补证据。"));
@@ -4795,11 +4989,9 @@ fn cmd_session_start() -> Result<i32, String> {
     let mut raw = String::new();
     let _ = std::io::stdin().read_to_string(&mut raw);
     let input: HookInput = serde_json::from_str(&raw).unwrap_or_default();
-    let dir = if !input.cwd.is_empty() {
-        PathBuf::from(&input.cwd)
-    } else {
-        project_dir()?
-    };
+    // 与 Stop hook 用同一套目录解析：会话 env VIBE_ANCHOR_DIR > cwd 同项目边界内最近 state，
+    // 不再裸用 cwd 命中子目录/父项目 state。
+    let dir = resolve_hook_dir(&input)?;
     let st = match load_state(&dir) {
         Some(s) => s,
         None => return Ok(0),
@@ -5227,6 +5419,34 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
     }
     let sub = args[0].as_str();
     let rest = &args[1..];
+    // 统一项目解析：子目录执行任意 goal 子命令都落到同项目最近的 state（不越过 .git 边界），
+    // 与 plan 的防分裂一致；hook/session-start/watchdog/human-detach/install 走各自入口。
+    let resolved_storage;
+    let dir: &Path = match sub {
+        "hook" | "session-start" | "watchdog" | "human-detach" | "install" | "uninstall" | "help" | "--help" | "-h" => dir,
+        _ => {
+            resolved_storage = resolve_project_dir(dir);
+            if resolved_storage != dir {
+                println!("检测到同项目已有 goal state，使用项目根：{}", resolved_storage.display());
+            }
+            resolved_storage.as_path()
+        }
+    };
+    // 所有会改 state 的子命令整段持项目 goal 锁：load→多步改→save 期间别的进程无法插队，
+    // 避免同项目并发命令/会话用旧快照互相覆盖（锁可重入，save_state 内层再加锁无害）。
+    let mutating = matches!(
+        sub,
+        "plan" | "task-add" | "task" | "task-rm" | "task-remove" | "approve" | "start"
+            | "evidence" | "ev" | "achieve" | "block" | "pause" | "resume" | "phase" | "ph"
+            | "review" | "rv" | "retro" | "ret" | "extend" | "abandon" | "clear" | "rotate"
+    );
+    if mutating {
+        return with_project_lock(dir, || run_locked(dir, sub, rest));
+    }
+    run_locked(dir, sub, rest)
+}
+
+fn run_locked(dir: &Path, sub: &str, rest: &[String]) -> Result<i32, String> {
     match sub {
         "help" | "--help" | "-h" => {
             print!("{}", help_text());
@@ -5256,10 +5476,22 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
         "block" => cmd_block(dir, rest),
         "pause" => {
             let d = take_dir_arg(rest)?;
+            if !d.join(".vibe-anchor").join("goal").join("state.json").is_file() {
+                return Err(format!(
+                    "--dir {} 没有 goal state（拒绝跨项目 pause）",
+                    d.display()
+                ));
+            }
             cmd_pause(&d)
         }
         "resume" => {
             let d = take_dir_arg(rest)?;
+            if !d.join(".vibe-anchor").join("goal").join("state.json").is_file() {
+                return Err(format!(
+                    "--dir {} 没有 goal state（拒绝跨项目 resume）",
+                    d.display()
+                ));
+            }
             cmd_resume(&d)
         }
         "phase" | "ph" => cmd_phase(dir, rest),
@@ -5279,10 +5511,14 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
         }
         "human-detach" => {
             // tmux client-detached hook 调用：最后一个客户端离开时恢复因接管而暂停的 goal
+            // 必须带 --dir（来自该会话 @va_dir）；缺省时只认 cwd 自身/同项目边界内 state。
             let dir = match arg_value(rest, "--dir") {
                 Some(d) => PathBuf::from(d),
-                None => project_dir()?,
+                None => resolve_project_dir(&project_dir()?),
             };
+            if load_state(&dir).is_none() {
+                return Ok(0);
+            }
             if resume_if_human(&dir) {
                 let gid = load_state(&dir).map(|g| g.goal_id).unwrap_or_default();
                 println!("▶ goal {gid} 已自动恢复 pursuing（人类已离开）");
@@ -6356,7 +6592,7 @@ mod tests {
         st.lifecycle = L_PURSUING.into();
         save_state(&root, &st).unwrap();
         let input = HookInput { cwd: sub.to_string_lossy().to_string(), ..Default::default() };
-        assert_eq!(resolve_hook_dir(&input).unwrap(), root);
+        assert_eq!(resolve_hook_dir_with_env(&input, "").unwrap(), root);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -6445,7 +6681,7 @@ mod tests {
             transcript_path: fake_tp,
             ..Default::default()
         };
-        assert_eq!(resolve_hook_dir(&input).unwrap(), a);
+        assert_eq!(resolve_hook_dir_with_env(&input, "").unwrap(), a);
         let _ = std::fs::remove_dir_all(&a);
         let _ = std::fs::remove_dir_all(&b);
     }
@@ -6463,6 +6699,144 @@ mod tests {
         // 根目录自己调用时不重定向
         assert_eq!(project_root_with_state(&root), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn update_state_preserves_concurrent_writes() {
+        let dir = std::env::temp_dir().join(format!("va-state-lock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut st = state_with(task_with_criteria(2, 0));
+        st.goal_id = "g-lock".into();
+        st.lifecycle = L_PURSUING.into();
+        save_state(&dir, &st).unwrap();
+        // 两个线程各自在锁内 update_state 不同字段（一个追加证据、一个改预算）→ 互不覆盖
+        let d1 = dir.clone();
+        let h1 = std::thread::spawn(move || {
+            update_state(&d1, |st| {
+                st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "thread A evidence".into() });
+            }).unwrap();
+        });
+        let d2 = dir.clone();
+        let h2 = std::thread::spawn(move || {
+            update_state(&d2, |st| { st.budget.turns_used = 7; }).unwrap();
+        });
+        h1.join().unwrap(); h2.join().unwrap();
+        let back = load_state(&dir).unwrap();
+        assert_eq!(back.budget.turns_used, 7);
+        assert_eq!(back.tasks[0].evidence.len(), 1);
+        assert!(back.tasks[0].evidence[0].note.contains("thread A"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolver_stops_at_git_boundary_not_parent_project() {
+        // parent(p) 有 state；child(c) 自己的项目（.git）没有 state，c 子目录执行不得借用 parent state
+        let root = std::env::temp_dir().join(format!("va-resolve-parent-{}", std::process::id()));
+        let child = root.join("childproj");
+        let sub = child.join("src");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut st = state_with(task_with_criteria(1, 0));
+        st.goal_id = "parent-g".into();
+        save_state(&root, &st).unwrap();
+        std::fs::create_dir_all(child.join(".git")).unwrap();
+        assert_eq!(project_root_with_state(&sub), None, "越过 .git 边界不得借父项目 state");
+        assert_eq!(resolve_project_dir(&sub), sub, "无 state 的独立项目解析到自己是");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hook_respects_session_env_over_cwd() {
+        let env_proj = std::env::temp_dir().join(format!("va-env-proj-{}", std::process::id()));
+        let cwd_dir = std::env::temp_dir().join(format!("va-cwd-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&env_proj);
+        let _ = std::fs::remove_dir_all(&cwd_dir);
+        std::fs::create_dir_all(&env_proj).unwrap();
+        std::fs::create_dir_all(&cwd_dir).unwrap();
+        let mut se = state_with(task_with_criteria(1, 0));
+        se.goal_id = "env-g".into();
+        save_state(&env_proj, &se).unwrap();
+        let input = HookInput { cwd: cwd_dir.to_string_lossy().to_string(), ..Default::default() };
+        assert_eq!(resolve_hook_dir_with_env(&input, &env_proj.to_string_lossy()).unwrap(), env_proj);
+        let _ = std::fs::remove_dir_all(&env_proj);
+        let _ = std::fs::remove_dir_all(&cwd_dir);
+    }
+
+    #[test]
+    fn subdir_any_command_resolves_to_project_root() {
+        // 子目录（含 .git 边界内）执行 status 等任意命令都应解析到项目根 state
+        let root = std::env::temp_dir().join(format!("va-resolve-any-{}", std::process::id()));
+        let sub = root.join("src/sub");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        let mut st = state_with(task_with_criteria(1, 0));
+        st.goal_id = "root-any".into();
+        save_state(&root, &st).unwrap();
+        assert_eq!(resolve_project_dir(&sub), root);
+        assert_eq!(resolve_project_dir(&root), root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn e2e_two_projects_isolated_under_concurrent_ops() {
+        // 端到端：两个独立项目目录同时建 goal/并发写 evidence，互不写入对方 state；
+        // 子目录操作落回各自项目根，不串台。
+        let a = std::env::temp_dir().join(format!("va-e2e-a-{}", std::process::id()));
+        let b = std::env::temp_dir().join(format!("va-e2e-b-{}", std::process::id()));
+        for d in [&a, &b] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d.join(".git")).unwrap();
+            std::fs::create_dir_all(d.join("sub")).unwrap();
+        }
+
+        // 项目 A、B 各自 plan/start（直接调用 goal::run，模拟 CLI）
+        assert_eq!(crate::goal::run(&a, &["plan".into(), "goal A mission".into()]).unwrap(), 0);
+        assert_eq!(crate::goal::run(&b, &["plan".into(), "goal B mission".into()]).unwrap(), 0);
+        for (d, title) in [(&a, "task A"), (&b, "task B")] {
+            let args: Vec<String> = vec![
+                "task-add".into(), "--title".into(), title.into(),
+                "--criteria".into(), "c1;;c2".into(),
+                "--validate".into(), "true".into(),
+                "--methodology".into(), "light".into(),
+                "--kind".into(), "docs".into(),
+                "--risk".into(), "low".into(),
+            ];
+            assert_eq!(crate::goal::run(d, &args).unwrap(), 0);
+            assert_eq!(crate::goal::run(d, &["start".into(), "--turns".into(), "10".into()]).unwrap(), 0);
+        }
+        // 子目录执行：A/sub 只写 A，B/sub 只写 B
+        let ev_a: Vec<String> = vec![
+            "evidence".into(), "--criterion".into(), "1".into(),
+            "PROJA concurrent evidence written from subdir with concrete output".into(),
+        ];
+        let ev_b: Vec<String> = vec![
+            "evidence".into(), "--criterion".into(), "1".into(),
+            "PROJB concurrent evidence written from subdir with concrete output".into(),
+        ];
+        let da = a.join("sub");
+        let db = b.join("sub");
+        let cl_a = ev_a.clone();
+        let cl_b = ev_b.clone();
+        let h1 = std::thread::spawn(move || {
+            for _ in 0..5 { crate::goal::run(&da, &cl_a).unwrap(); }
+        });
+        let h2 = std::thread::spawn(move || {
+            for _ in 0..5 { crate::goal::run(&db, &cl_b).unwrap(); }
+        });
+        h1.join().unwrap(); h2.join().unwrap();
+        let sa = load_state(&a).unwrap();
+        let sb = load_state(&b).unwrap();
+        assert!(sa.mission.contains("goal A"), "{}", sa.mission);
+        assert!(sb.mission.contains("goal B"), "{}", sb.mission);
+        assert_eq!(sa.tasks[0].evidence.len(), 5);
+        assert_eq!(sb.tasks[0].evidence.len(), 5);
+        assert!(!load_state(&a.join("sub")).is_some(), "子目录不应另建 state");
+        assert!(!load_state(&b.join("sub")).is_some(), "子目录不应另建 state");
+        assert!(sa.tasks[0].evidence.iter().all(|e| e.note.contains("PROJA")));
+        assert!(sb.tasks[0].evidence.iter().all(|e| e.note.contains("PROJB")));
+        for d in [&a, &b] { let _ = std::fs::remove_dir_all(d); }
     }
 
 }
