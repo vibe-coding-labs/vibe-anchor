@@ -135,6 +135,8 @@ pub enum Command {
     Goal(GoalArgs),
     /// 环境体检：tmux、claude、快捷启动器、systemd linger、Pillow 等
     Doctor(DoctorArgs),
+    /// 查看可观测性事件日志（谁在什么时候做了什么导致会话变化）
+    Events(EventsArgs),
     /// 打印当前生效的配置路径与内容
     Config,
     /// 内部：外层 tmux 里的临时 view 会话入口（由 attach 自动调用）
@@ -427,6 +429,19 @@ pub struct PruneArgs {
     /// 只报告将清理的会话，不实际执行
     #[arg(long)]
     pub dry_run: bool,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct EventsArgs {
+    /// 只看某个会话（名字 / 目录子串）；省略=全部
+    #[arg(long, short)]
+    pub session: Option<String>,
+    /// 只看最近 N 条（默认 50）
+    #[arg(long, short, default_value_t = 50)]
+    pub tail: usize,
+    /// 输出 JSON Lines（默认也是 JSONL，便于排查）
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug, Clone)]

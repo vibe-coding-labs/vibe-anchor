@@ -10,6 +10,7 @@ use serde_json::json;
 
 use crate::cli::*;
 use crate::config::Config;
+use crate::events;
 use crate::launch;
 use crate::output;
 use crate::status::{self, State, Status};
@@ -117,6 +118,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Prune(a)) => with_ctx(json, |ctx| cmd_prune(ctx, a)),
         Some(Command::Goal(a)) => cmd_goal(a),
         Some(Command::Doctor(a)) => with_ctx(json, |ctx| cmd_doctor(ctx, a)),
+        Some(Command::Events(a)) => with_ctx(json, |ctx| cmd_events(ctx, a)),
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
         Some(Command::View(a)) => with_ctx(json, |ctx| cmd_view(ctx, a)),
     }
@@ -390,6 +392,52 @@ pub(crate) fn looks_like_session_id(target: &str) -> bool {
     let has_hex_letter = t.chars().any(|c| c.is_ascii_hexdigit() && !c.is_ascii_digit());
     let has_digit = t.chars().any(|c| c.is_ascii_digit());
     has_hex_letter && has_digit
+}
+
+/// 防 AI 误踢人：Claude Code 的 Bash 工具派生子 shell（CLAUDECODE / VIBE_ANCHOR_SESSION）
+/// 不允许对「有人类客户端连着 / 人工接管中」的会话做破坏性操作（detach/kill/release/restart），
+/// 否则会把人正在看的终端踢出会话，表现就是「莫名其妙退出会话」。
+fn agent_guard(p: &PaneInfo, action: &str) -> Result<(), String> {
+    let force = std::env::var("VIBE_ANCHOR_AGENT_FORCE").ok().as_deref() == Some("1");
+    match agent_guard_pure(
+        crate::events::role(),
+        force,
+        p.attached_count,
+        &p.va_mode,
+        &p.session,
+        action,
+    ) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            crate::events::log_with(
+                "guard.blocked",
+                &p.session,
+                &e,
+                json!({"action": action, "attached": p.attached_count, "mode": p.va_mode}),
+            );
+            Err(e)
+        }
+    }
+}
+
+/// 纯函数：AI/Agent 角色（claude）不得对有人连着或处于 hold 的会话做破坏性动作。
+pub(crate) fn agent_guard_pure(
+    role: &str,
+    force: bool,
+    attached_count: u32,
+    va_mode: &str,
+    session: &str,
+    action: &str,
+) -> Result<(), String> {
+    if role != "claude" || force {
+        return Ok(());
+    }
+    if attached_count > 0 || va_mode == "hold" {
+        return Err(format!(
+            "拒绝 {action} 会话 {session}：当前有客户端连接或处于人工接管（attached={attached_count} mode={va_mode}）；AI/脚本子 shell 不能踢掉人类正在使用的会话（确需强行操作：VIBE_ANCHOR_AGENT_FORCE=1）"
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn dir_of(p: &PaneInfo) -> String {
@@ -1718,6 +1766,21 @@ fn attach_session(
             cur_mode.clone()
         }
     });
+    let before = ctx.tmux.find_session(name);
+    events::log_with(
+        "attach.begin",
+        name,
+        &format!(
+            "attach_session set_hold={} release_on_exit={} tty={}",
+            set_hold,
+            release_on_exit,
+            std::env::var("TMUX_PANE").unwrap_or_default()
+        ),
+        json!({
+            "attached_before": before.as_ref().map(|p| p.attached_count).unwrap_or(0),
+            "mode_before": before.as_ref().map(|p| p.va_mode.clone()).unwrap_or_default(),
+        }),
+    );
     if set_hold {
         let _ = ctx.tmux.set_opt(name, tmux::OPT_MODE, "hold");
         let now = now_secs();
@@ -1736,6 +1799,12 @@ fn attach_session(
     install_detach_hook(ctx, name);
     print_attach_hint(ctx, name);
     let mode = ctx.tmux.attach_or_switch(name)?;
+    events::log_with(
+        "attach.mode",
+        name,
+        &format!("attach_or_switch -> {:?}", mode),
+        json!({"mode": format!("{:?}", mode)}),
+    );
     if mode != tmux::AttachMode::Attached {
         // 同一 server 的 switch-client 或外层 tmux 的 view 会话：mode 由对方/maintain；
         // 这里不能立刻改回，否则刚进入就变回 auto 了。
@@ -1772,6 +1841,7 @@ fn attach_session(
             rec.mode = new_mode.clone();
         }
     });
+    events::log("attach.end", name, &format!("detached; mode restored to {new_mode}"));
     Ok(0)
 }
 
@@ -1923,6 +1993,7 @@ fn cmd_release(ctx: &mut Ctx, args: ReleaseArgs) -> Result<i32, String> {
     let r = resolve_target(ctx, &args.target)?;
     let name = r.pane.session.clone();
     let pane = ctx.tmux.find_session(&name).ok_or("会话消失了")?;
+    agent_guard(&pane, "release")?;
     let st = if r.screen.is_empty() {
         r.status.state
     } else {
@@ -1934,6 +2005,12 @@ fn cmd_release(ctx: &mut Ctx, args: ReleaseArgs) -> Result<i32, String> {
             "会话 {name} 正在运行（working），现在释放可能和自动回合抢输入；确认要打断请用 VIBE_ANCHOR_FORCE=1 va release {name}"
         ));
     }
+    events::log_with(
+        "release",
+        &name,
+        "human/script released session to auto mode",
+        json!({"attached_before": pane.attached_count, "mode_before": pane.va_mode}),
+    );
     ctx.tmux.set_opt(&name, tmux::OPT_MODE, "auto")?;
     let _ = Registry::update(|reg| {
         if let Some(rec) = reg.get_mut(&name) {
@@ -1950,7 +2027,14 @@ fn cmd_release(ctx: &mut Ctx, args: ReleaseArgs) -> Result<i32, String> {
 
 fn cmd_detach(ctx: &mut Ctx, args: DetachArgs) -> Result<i32, String> {
     let r = resolve_target(ctx, &args.target)?;
+    agent_guard(&r.pane, "detach")?;
     let name = r.pane.session.clone();
+    events::log_with(
+        "detach",
+        &name,
+        &format!("detach-client -s {} (attached={})", name, r.pane.attached_count),
+        json!({"attached_before": r.pane.attached_count, "mode_before": r.pane.va_mode}),
+    );
     let out = ctx.tmux.run(&["detach-client", "-s", &name]);
     match out {
         Ok(_) => {
@@ -2153,6 +2237,7 @@ fn wait_state(ctx: &Ctx, name: &str, want: &[State], timeout: Duration) -> bool 
 
 fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
     let r = resolve_target(ctx, &args.target)?;
+    agent_guard(&r.pane, "restart")?;
     let p = r.pane.clone();
     if !p.is_managed() {
         return Err(format!(
@@ -2183,6 +2268,12 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
     );
     launch::write_script(&script_path, &script)?;
 
+    events::log_with(
+        "restart",
+        &name,
+        &format!("restart_session {} (attached={} mode={} dead={})", name, p.attached_count, p.va_mode, p.pane_dead),
+        json!({"attached_before": p.attached_count, "mode_before": p.va_mode}),
+    );
     if p.pane_dead {
         // 置换已死 pane
         let cmd = format!("exec sh {}", util::sh_quote(&script_path.to_string_lossy()));
@@ -2251,6 +2342,7 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
         }
     };
     let r = resolve_target(ctx, &target)?;
+    agent_guard(&r.pane, "kill")?;
     let name = r.pane.session.clone();
     if !args.yes && !ctx.json {
         println!(
@@ -2273,6 +2365,12 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
             return Ok(1);
         }
     }
+    events::log_with(
+        "kill",
+        &name,
+        &format!("kill_session {} (attached={} mode={})", name, r.pane.attached_count, r.pane.va_mode),
+        json!({"attached_before": r.pane.attached_count, "mode_before": r.pane.va_mode}),
+    );
     let _ = ctx.tmux.kill_session(&name);
     let _ = std::fs::remove_file(launch::run_script_path(&name));
     Registry::update(|reg| reg.remove(&name))?;
@@ -2764,6 +2862,12 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
             // 已死 pane：若还有客户端连着或处于人工接管(hold)，先不动它——
             // kill-session+重建会把正在看它的人踢出终端，看起来就是会话莫名退出。
             // 等人工分离后下一轮 ensure 再处理。
+            events::log_with(
+                "ensure.dead_session",
+                &rec.session,
+                &format!("pane_dead attached={} mode={}", pane.as_ref().map(|p| p.attached_count).unwrap_or(0), pane.as_ref().map(|p| p.va_mode.clone()).unwrap_or_default()),
+                json!({"pane_dead": true}),
+            );
             if let Some(p) = &pane {
                 if p.attached_count > 0 || p.va_mode == "hold" {
                     report.push(format!(
@@ -2821,6 +2925,7 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
                 &script_path,
             ) {
                 Ok(_) => {
+                    events::log("ensure.respawn", &rec.session, "respawned dead session");
                     started += 1;
                     report.push(format!("respawn {}", rec.session));
                 }
@@ -2881,6 +2986,7 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
             &script_path,
         ) {
             Ok(_) => {
+                events::log("ensure.start", &rec.session, "started missing session");
                 started += 1;
                 report.push(format!("start {}", rec.session));
             }
@@ -3037,6 +3143,12 @@ fn cmd_recover(ctx: &mut Ctx) -> Result<i32, String> {
 /// 流程：进入前记下原 mode → 置 hold → attach（阻塞）→ 分离后恢复 mode → 切回外层原会话 → 退出（临时会话销毁）。
 fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
     let name = args.target.clone();
+    events::log_with(
+        "view.start",
+        &name,
+        &format!("_view {} outer={} client_tty={:?}", name, args.outer_session, args.client_tty),
+        json!({}),
+    );
     // 先把本次 attach 预置为 hold（与旧行为一致）；无论 attach 成功/失败/异常，
     // 都要走下面的收尾：恢复 mode + 把外层客户端切回原会话。否则一旦 attach 失败
     // （例如目标会话恰好被 ensure 重建/进程刚退出），客户端会卡在 view 里或直接被
@@ -3051,7 +3163,35 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
     if ctx.tmux.get_opt(&name, tmux::OPT_PREV_MODE).is_empty() {
         let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, &prev);
     }
-    let attach_err = ctx.tmux.attach_session_raw(&name).err();
+    // 内层 attach 可能撞上目标会话刚被重建/瞬间切换；做 2 次短重试，失败时把原因
+    // 显示到外层客户端（display-message -c tty）而不是让用户「什么都没发生就弹回」。
+    let mut attach_err = None;
+    let mut attempts = 0;
+    for attempt in 0..3 {
+        attempts = attempt + 1;
+        match ctx.tmux.attach_session_raw(&name) {
+            Ok(()) => {
+                attach_err = None;
+                break;
+            }
+            Err(e) => {
+                crate::events::log_with(
+                    "view.attach_failed",
+                    &name,
+                    &format!("attempt {attempts}/3 failed: {e}"),
+                    json!({"attempt": attempts, "client_tty": args.client_tty}),
+                );
+                let transient = e.contains("can't find session")
+                    || e.contains("no such session")
+                    || e.contains("退出码 1");
+                attach_err = Some(e);
+                if !transient || attempt == 2 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+        }
+    }
     // 用户分离了（或 attach 失败）：若还有别的客户端连着（多客户端共享），保持 hold，
     // 由 hook 在最后一个客户端离开时恢复；否则恢复进入前的模式。
     let still = ctx
@@ -3085,7 +3225,28 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
         let _ = cmd.status();
     }
     if let Some(e) = attach_err {
+        events::log_with(
+            "view.attach_failed_final",
+            &name,
+            &e,
+            json!({"attempts": attempts, "client_tty": args.client_tty}),
+        );
         eprintln!("vibe-anchor：attach {name} 失败：{e}（已切回外层会话）");
+        // 把原因显示到外层客户端屏幕，避免用户只看到「进入会话…」提示后直接弹回无从定位。
+        if let Some(tty) = &args.client_tty {
+            if !tty.is_empty() {
+                let _ = std::process::Command::new("tmux")
+                    .args([
+                        "display-message",
+                        "-c",
+                        tty,
+                        &format!("vibe-anchor: attach {name} 失败：{e}（已回到外层会话）"),
+                    ])
+                    .status();
+            }
+        }
+    } else {
+        events::log("view.end", &name, "inner attach returned (user detached or session ended)");
     }
     Ok(0)
 }
@@ -3867,5 +4028,52 @@ mod target_tests {
             MatchResult::Many(v) => assert_eq!(v, vec![0, 1]),
             _ => panic!("expected many"),
         }
+    }
+}
+
+fn cmd_events(_ctx: &mut Ctx, args: EventsArgs) -> Result<i32, String> {
+    let lines = crate::events::read_lines();
+    let filtered: Vec<&String> = lines
+        .iter()
+        .rev()
+        .filter(|l| {
+            args.session
+                .as_deref()
+                .map(|s| s.trim().is_empty() || l.contains(s))
+                .unwrap_or(true)
+        })
+        .take(args.tail)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    if filtered.is_empty() {
+        println!("（没有事件记录；events.log 路径：{}）", crate::events::events_path().display());
+        return Ok(0);
+    }
+    for l in filtered {
+        println!("{l}");
+    }
+    Ok(0)
+}
+
+#[cfg(test)]
+mod agent_guard_tests {
+    use super::*;
+
+    #[test]
+    fn agent_guard_blocks_detach_when_human_attached() {
+        // Claude 子 shell 试图 detach 人类正连着的会话 → 必须拒绝
+        let e = agent_guard_pure("claude", false, 1, "auto", "va-x-1", "detach").unwrap_err();
+        assert!(e.contains("拒绝 detach"), "{e}");
+        assert!(e.contains("attached=1"), "{e}");
+        // hold 模式同样拒绝
+        let e2 = agent_guard_pure("claude", false, 0, "hold", "va-x-1", "kill").unwrap_err();
+        assert!(e2.contains("mode=hold"), "{e2}");
+        // 人类自己操作放行；强制环境变量放行
+        assert!(agent_guard_pure("human", false, 1, "hold", "va-x-1", "detach").is_ok());
+        assert!(agent_guard_pure("claude", true, 1, "hold", "va-x-1", "detach").is_ok());
+        // 无人连接且 auto：AI 允许（脚本正常清理场景）
+        assert!(agent_guard_pure("claude", false, 0, "auto", "va-x-1", "detach").is_ok());
     }
 }

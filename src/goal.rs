@@ -3098,6 +3098,12 @@ fn cmd_rotate(dir: &Path, rest: &[String]) -> Result<i32, String> {
         p
     };
     if target.attached_count > 0 || target.va_mode == "hold" {
+        crate::events::log_with(
+            "goal.rotate_blocked",
+            &target.session,
+            &format!("rotate 被拒：attached={} mode={}", target.attached_count, target.va_mode),
+            serde_json::json!({"attached": target.attached_count, "mode": target.va_mode}),
+        );
         return Err(format!(
             "会话 {} 有客户端连接或处于人工接管（attached={} mode={}），拒绝 rotate；先分离/交还自动后再试",
             target.session, target.attached_count, target.va_mode
@@ -3229,6 +3235,12 @@ fn rebuild_from_rec(
     use crate::tmux::Tmux;
     let tmux = Tmux::from_config(cfg);
     let was_hold = rec.mode == "hold";
+    crate::events::log_with(
+        "session.rebuild_kill",
+        session,
+        &format!("kill_session for rebuild session={} fresh={} dir={}", session, fresh, rec.dir),
+        serde_json::json!({"fresh": fresh, "dir": rec.dir}),
+    );
     tmux.kill_session(session).ok();
     std::thread::sleep(std::time::Duration::from_millis(200));
     {
@@ -3332,7 +3344,16 @@ fn rotate_session_quiet_locked(
             }
         }
     }
-    rebuild_session_mode(session, cfg, true).map_err(|e| format!("rotate 重建会话失败：{e}"))?;
+    crate::events::log_with(
+        "goal.rotate",
+        session,
+        &format!("rotate goal dir={} handoff={}", dir.display(), handoff.display()),
+        serde_json::json!({"dir": dir.to_string_lossy()}),
+    );
+    rebuild_session_mode(session, cfg, true).map_err(|e| {
+        crate::events::log_with("goal.rotate_failed", session, &e, serde_json::json!({}));
+        format!("rotate 重建会话失败：{e}")
+    })?;
     if !quiet {
         println!(
             "goal {} 已 rotate：会话 {session} 已用干净上下文重建（不带 --continue），交接记录：{}；旧 transcript 已归档，任务进度保留。",
@@ -5939,6 +5960,12 @@ fn run_locked(dir: &Path, sub: &str, rest: &[String]) -> Result<i32, String> {
             if load_state(&dir).is_none() {
                 return Ok(0);
             }
+            crate::events::log_with(
+                "goal.human-detach",
+                &dir.to_string_lossy(),
+                &format!("human-detach hook dir={}", dir.display()),
+                serde_json::json!({}),
+            );
             if resume_if_human(&dir) {
                 let gid = load_state(&dir).map(|g| g.goal_id).unwrap_or_default();
                 println!("▶ goal {gid} 已自动恢复 pursuing（人类已离开）");

@@ -350,13 +350,21 @@ impl Tmux {
             // 顺手关掉状态条，view 里只显示内层画面
             let _ = tmux_quiet(&["set-option", "-t", &view, "status", "off"]);
         }
+        crate::events::log_with(
+            "view.spawn",
+            target,
+            &format!("spawn_view_switch outer={} client={} view={} created={}", outer_sess, client_tty, view, !has),
+            serde_json::json!({"outer_session": outer_sess, "client_tty": client_tty, "view": view}),
+        );
         let ok = tmux_quiet(&["switch-client", "-c", &client_tty, "-t", &view]);
         if !ok {
+            crate::events::log("view.spawn_failed", target, &format!("switch-client failed client={} view={}", client_tty, view));
             let _ = tmux_quiet(&["kill-session", "-t", &view]);
             return Err("外层 tmux switch-client 失败（客户端已断开？）".into());
         }
         // 客户端已切进 view，此时打开 destroy-unattached：客户端离开（分离/断线/切回）后
         // 自动销毁 view 会话，连带结束里面的 inner attach。
+        // （不能提前设：无客户端时设置会立刻把 view 销毁，switch-client 就会 can't find session。）
         let _ = tmux_quiet(&["set-option", "-t", &view, "destroy-unattached", "on"]);
         Ok(())
     }
