@@ -720,6 +720,11 @@ pub(crate) fn watchdog_rec_rank(
     (!(alive && pane_dir_ok), !not_hold, -created_at)
 }
 
+/// 纯逻辑：watchdog 是否处理某条 registry 记录（默认只看本投影目录）。
+pub(crate) fn watchdog_record_in_scope(rec_dir: &str, self_dir: &str, all_projects: bool) -> bool {
+    all_projects || rec_dir == self_dir
+}
+
 /// `--dir <路径>` 参数（pause/resume/status 等需要在指定项目目录上操作时用）。
 fn take_dir_arg(rest: &[String]) -> Result<PathBuf, String> {
     let mut it = rest.iter();
@@ -739,35 +744,15 @@ pub fn project_dir() -> Result<PathBuf, String> {
     std::env::current_dir().map_err(|e| format!("取当前目录失败：{e}"))
 }
 
-/// 由 Claude 的 transcript_path（~/.claude/projects/<slug>/<sid>.jsonl）反推项目目录：
-/// slug 是目录绝对路径把 `/` 换成 `-`；再验证该目录下确实有本项目/同 slug 的 state 才采用。
-fn dir_from_transcript_project(tp: &str) -> Option<PathBuf> {
-    let p = Path::new(tp);
-    let projects = p.parent()?.parent()?;
-    if projects.file_name()?.to_string_lossy() != "projects" {
-        return None;
-    }
-    let slug = p.parent()?.file_name()?.to_string_lossy().to_string();
-    let cand = PathBuf::from(slug.replace('-', "/"));
-    if cand.is_dir() && load_state(&cand).is_some() {
-        return Some(cand);
-    }
-    // slug 对含 `-` 的真实目录有歧义：从 ~/.claude/projects/<slug> 里找 cwd 线索不现实，
-    // 这里退回检查 cwd 是否匹配 slug 前缀（cwd 可能就在项目内或子目录）。
-    None
-}
-
+/// Hook 的项目目录只认会话的 cwd 树：从 cwd 逐级向上找最近的 `.vibe-anchor/goal/state.json`。
+/// 不再根据 Claude 的 transcript_path（~/.claude/projects/<slug>）去 `slug.replace('-','/')`
+/// 猜一个目录并读取它的 state——那会把 '-' 猜错成别的项目目录，凭空读/写别的项目的 goal。
 fn resolve_hook_dir(input: &HookInput) -> Result<PathBuf, String> {
     let cwd = if !input.cwd.is_empty() {
         Some(PathBuf::from(&input.cwd))
     } else {
         None
     };
-    let from_tp = dir_from_transcript_project(&input.transcript_path);
-    if let Some(d) = from_tp {
-        // 若 cwd 在项目内但 state 不在 cwd：本 hook 只影响 state 所在的项目目录。
-        return Ok(d);
-    }
     if let Some(c) = cwd {
         // 从子目录往上找最近的 .vibe-anchor/goal/state.json（同项目祖先目录）
         let mut cur: Option<&Path> = Some(c.as_path());
@@ -1829,11 +1814,32 @@ Stop hook 会在你结束本轮后自动把你带回下一轮，直到目标达�
 // 子命令
 // ---------------------------------------------------------------------------
 
+/// 同项目防分裂检查：cwd 位于某项目子目录时，如果祖先目录已经有一份 goal state，
+/// 直接在该祖先目录上操作（而不是在子目录再建第二套 `.vibe-anchor/goal/state.json`）。
+/// 返回最近的已有 state 的祖先目录（不含 dir 自身）；没有则 None。
+pub(crate) fn project_root_with_state(dir: &Path) -> Option<PathBuf> {
+    let mut cur = dir.parent();
+    while let Some(d) = cur {
+        if load_state(d).is_some() {
+            return Some(d.to_path_buf());
+        }
+        cur = d.parent();
+    }
+    None
+}
+
 fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
     if rest.is_empty() {
         return Err("用法：vibe-anchor goal plan <目标描述>".into());
     }
     let mission = rest.join(" ");
+    // 隔离防分裂：在子目录执行 goal plan 时，如果祖先目录已有本项目的 goal state，
+    // 就用祖先目录（同项目唯一一套 state），不在子目录另建第二套。
+    let effective_dir = project_root_with_state(dir);
+    let dir: &Path = effective_dir.as_deref().unwrap_or(dir);
+    if effective_dir.is_some() {
+        println!("检测到祖先目录已有本项目 goal state，使用项目根：{}", dir.display());
+    }
     if let Some(st) = load_state(dir) {
         if !force
             && matches!(
@@ -2949,7 +2955,10 @@ pub fn watchdog_state_action(state: crate::status::State) -> Option<(&'static st
 }
 
 fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
-    let _ = dir;
+    // 隔离边界：默认只处理当前项目（dir）自己；只有显式 --all（systemd 兜底 timer 专用）
+    // 才扫描所有项目。手动敲 `goal watchdog` 绝不去读/写别的项目的 goal state。
+    let all_projects = rest.iter().any(|a| a == "--all");
+    let self_dir = dir.to_string_lossy().to_string();
     let stall = arg_value(rest, "--stall-secs")
         .and_then(|v| v.parse::<i64>().ok())
         .unwrap_or(600);
@@ -2974,7 +2983,11 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
         let mut seen_dirs: Vec<String> = Vec::new();
         // 同一个目录可能有多条 registry 记录（历史遗留 / 多会话）：优先取活着的那个，
         // 全部已死才报 dead —— 否则死记录会把正在跑的兄弟会话挡掉。
-        let mut recs: Vec<&crate::store::SessionRec> = reg.sessions.iter().collect();
+        let mut recs: Vec<&crate::store::SessionRec> = reg
+            .sessions
+            .iter()
+            .filter(|r| watchdog_record_in_scope(&r.dir, &self_dir, all_projects))
+            .collect();
         // 同一目录可能有多条记录：优先选 tmux 里活着且 @va_dir 指向该目录的会话，
         // 其次选 registry 最新的；绝不拿一条过期/占位记录去 rebuild/nudge 别的项目。
         recs.sort_by_key(|r| {
@@ -5073,7 +5086,7 @@ fn install_watchdog_timer(bin: &str) -> Result<(), String> {
     std::fs::create_dir_all(&unit_dir)
         .map_err(|e| format!("创建 {} 失败：{e}", unit_dir.display()))?;
     let svc = format!(
-        "[Unit]\nDescription=vibe-anchor goal watchdog (auto recover pursuing goals)\nAfter=default.target\n\n[Service]\nType=oneshot\nExecStart={} goal watchdog --once --auto\nEnvironment=PATH={}/.local/bin:{}/bin:{}/.cargo/bin:/usr/local/bin:/usr/bin:/bin\n",
+        "[Unit]\nDescription=vibe-anchor goal watchdog (auto recover pursuing goals)\nAfter=default.target\n\n[Service]\nType=oneshot\nExecStart={} goal watchdog --once --auto --all\nEnvironment=PATH={}/.local/bin:{}/bin:{}/.cargo/bin:/usr/local/bin:/usr/bin:/bin\n",
         crate::util::sh_quote(bin),
         home_dir(),
         home_dir(),
@@ -5150,7 +5163,7 @@ fn help_text() -> &'static str {
   /vibe-goal retro [--print]    生成复盘 retro.md（做了什么/卡在哪/下次如何避免/方法论是否有效）
   /vibe-goal verify [--task Tx] 一次性验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL，不改状态
   /vibe-goal audit [--json]     运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 audit.json
-  /vibe-goal watchdog [--loop] [--auto]  兜底驱动：会话死了/卡住/空闲太久/上下文满自动拉回来继续跑
+  /vibe-goal watchdog [--loop] [--auto] [--all]  兜底驱动：默认只处理当前项目；--all 扫描所有项目（仅 timer 兜底用）
   /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/report.md）
   /vibe-goal help               本说明
 
@@ -5200,7 +5213,7 @@ API 重试：`status.rs` 识别 503/retrying/attempt 为 retrying（只扫底部
 投递去重：recent_deliveries 记录 (kind,digest)；同一条续跑指令 600s 内只发一次；nudge 阈值随停滞轮数退避（最多 +1200s）。
 自审清单：continuation prompt 的【自审清单】5 项（对照标准/回归/边界/TODO/证据可复核）；证据拒绝敷衍长句与无锚点短句；
   自动验收任务标 auto_achieved（status/report 显示 [achieved/auto]，报告含「质量摘要」表）。
-兜底驱动：`goal watchdog [--loop] [--auto]` 定期扫 pursuing goal 的会话：dead/missing→（--auto 自动重建）、
+兜底驱动：`goal watchdog [--loop] [--auto] [--all]` 定期处理 pursuing goal：默认只处理当前项目；显式 --all 才扫所有项目（systemd timer 使用 --all）：dead/missing→（--auto 自动重建）、
   idle 超阈值→投递续跑、transcript 超阈值→（--auto 自动 rotate）、waiting→needs-human；goal install 会装每 2 分钟的 watchdog timer。
 停滞感知：continuation prompt 显示距上次进展轮数，≥5 轮加【停滞警告】、≥15 轮加【严重停滞】；剩余 turns≤3 提示收尾。
 交付报告：goal 达成自动写 .vibe-anchor/goal/report.md；`goal report [--print]` 随时生成/打印。
@@ -6392,6 +6405,64 @@ mod tests {
         }] };
         assert!(r.get("markdown-render").is_none(), "短名/目录后缀不得命中，避免跨项目串台");
         assert!(r.get("ren-1").is_none());
+    }
+
+    #[test]
+    fn watchdog_default_scoped_to_project_only() {
+        // 默认（无 --all）只看当前项目 dir
+        assert!(watchdog_record_in_scope("/proj/a", "/proj/a", false));
+        assert!(!watchdog_record_in_scope("/proj/b", "/proj/a", false));
+        // --all 才放行其他项目
+        assert!(watchdog_record_in_scope("/proj/b", "/proj/a", true));
+        // 不存在的自项目目录不会误匹配别项目
+        assert!(!watchdog_record_in_scope("/proj/a/sub", "/proj/a", false));
+    }
+
+    #[test]
+    fn hook_dir_never_reads_other_project_via_transcript() {
+        // 模拟：cwd 在项目 A 子目录；transcript_path 的 slug 拼出项目 B（含 '-' 的路径歧义）。
+        // 旧实现会把 B 的 state 读进来；新实现只认 cwd 祖先（A），绝不碰 B。
+        let a = std::env::temp_dir().join(format!("va-hook-a-{}", std::process::id()));
+        let b = std::env::temp_dir().join(format!("va-hook-b-{}", std::process::id()));
+        let sub = a.join("src/deep");
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut sa = state_with(task_with_criteria(1, 2));
+        sa.goal_id = "g-a".into();
+        sa.lifecycle = L_PURSUING.into();
+        save_state(&a, &sa).unwrap();
+        let mut sb = state_with(task_with_criteria(1, 2));
+        sb.goal_id = "g-b".into();
+        sb.lifecycle = L_PURSUING.into();
+        save_state(&b, &sb).unwrap();
+        // 构造一个指向 B 的 transcript_path（projects/<slug>/x.jsonl）
+        let slug_b = b.to_string_lossy().replace('/', "-");
+        let fake_tp = format!("/home/cc11001100/.claude/projects/{slug_b}/{}.jsonl", "sid");
+        let input = HookInput {
+            cwd: sub.to_string_lossy().to_string(),
+            transcript_path: fake_tp,
+            ..Default::default()
+        };
+        assert_eq!(resolve_hook_dir(&input).unwrap(), a);
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
+    #[test]
+    fn subdir_plan_redirects_to_project_root_state() {
+        let root = std::env::temp_dir().join(format!("va-substate-{}", std::process::id()));
+        let sub = root.join("src/deep");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&sub).unwrap();
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.goal_id = "g-root".into();
+        save_state(&root, &st).unwrap();
+        assert_eq!(project_root_with_state(&sub), Some(root.clone()));
+        // 根目录自己调用时不重定向
+        assert_eq!(project_root_with_state(&root), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
 }

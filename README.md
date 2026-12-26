@@ -168,6 +168,7 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
 
 机制要点（参考 `lokafinnsw/claude-code-goal-mode` 的思路重做，纯 Rust 零依赖）：
 - 状态存项目 `.vibe-anchor/goal/state.json`（并写 `.vibe-anchor/.gitignore` 忽略），跨 `/clear`/压缩/重开会话都在；目录不存在 goal 时 hook 直接放行（空操作）。
+- **项目隔离**：一个项目目录只有一套 state（子目录执行 `goal plan` 会重定向到已有 state 的项目根）；Stop/SessionStart hook 只认会话 cwd 向上最近的 state，不按 transcript slug 猜别的项目；手动 `goal watchdog` 默认只处理当前项目，只有 systemd timer 带 `--all` 才全局兜底。
 - **预算三维**：`--turns N`（续跑轮次）、`--tokens N`（`5000000` / `5m` / `500k`，统计 transcript 里 `input+output+cache_creation`，增量读取）、`--minutes N`（`240` / `240m` / `4h`；暂停时间不计）。任一耗尽 → `budget-limited` 自动停止，`goal extend` 可加预算。
 - **真验收门槛（validate ≠ 完成）**：任务带 `criteria` 时，每条标准都需 `goal evidence --criterion N "..."`（或 `<evidence criterion="N" note="..."/>` 标签），否则 `achieve` 会被拒绝并列出缺哪条。
   - 有 `validate` 命令时，它**只**能自动覆盖第 1 条标准，且必须**连续通过 `min_validate_rounds` 轮**（默认 2；`task-add --min-validate-rounds N` 可调，失败即清零）。
@@ -184,13 +185,13 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
 - **上下文自愈（rotate）**：continuation prompt 带「transcript MiB / rotate 阈值（40 MiB）/ block 计数」体检行；超阈值时追加【上下文将满】段——先落证据/achieve，再 `goal rotate`：**归档旧 transcript 到 `.vibe-anchor/goal/archive/` → 写 `.vibe-anchor/goal/handoff.md`（目标/当前任务/验收标准/已有证据/已完成要点/下一步）→ kill 旧会话 → 同 key 重建，且启动脚本带 `--va-fresh`（去掉 `--continue/-c/--resume`，不再复灌旧历史）**；新会话的 SessionStart/Stop hook 续跑提示首段会要求【先读交接记录】`handoff.md`，goal 进度与任务全保留。
 - **watchdog 投递去重 + 退避**：`GoalState.recent_deliveries` 记录最近投递（kind+digest+ts，最多 20 条）；同一条续跑指令（同 kind+digest）在 `DELIVERY_DEDUP_SECS=600s` 内只发一次（动作 `ok` + note `deduped：...`）；nudge 等待阈值按 `turns_since_progress` 退避（每 3 轮 +600s，最多 +1200s），会话越停滞灌得越稀。
 - **死循环保护**：连续 block ≥ 30 轮且距上次实质进展（evidence/achieve）≥ 45 分钟 → 自动 `paused`（history `auto-paused`），放行并提示人去检查，不会无限烧 token。
-- **兜底驱动 `goal watchdog`**：`--once`（默认）/`--loop`（`--iterations N`，0=常驻）扫 registry 中 pursuing goal 的目录会话：
+- **兜底驱动 `goal watchdog`**：`--once`（默认）/`--loop`（`--iterations N`，0=常驻）处理 pursuing goal 的会话。**默认只处理当前项目目录**，显式 `--all` 才扫描所有项目（systemd timer 兜底专用）：
   - `dead`（pane 已退出）→ 报告并提示 `vibe-anchor ensure` 重建；
   - `missing`（tmux 里没有）→ 报告（ensure 会重建）；
   - `idle` 超过 `--stall-secs`（默认 600）→ 把续跑指令投进会话（`nudged`）；
   - `waiting`（权限确认弹窗）→ `needs-human`，不代答；
   - 每轮输出 JSON（goal/dir/session/cursor/turns/action/note），可挂 cron/systemd。
-  - **`--auto` 自动恢复**（`goal install` 会装 `vibe-anchor-goal-watchdog.timer`，每 2 分钟跑一次）：
+  - **`--auto` 自动恢复**（`goal install` 会装 `vibe-anchor-goal-watchdog.timer`，每 2 分钟跑一次 `--once --auto --all`）：
     `dead`/`missing` → 自动重建会话（同 key，`--continue` 续跑）；`idle` 且 transcript 超 rotate 阈值 → 自动 `rotate`；
     `idle` 超阈值 → 投递续跑指令；动作写入 `~/.local/state/vibe-anchor/goal-watchdog.log`（只记非 ok 条目）。
 - **停滞感知**：continuation prompt 显示「距上次进展 N 轮」；连续 ≥5 轮无新证据加【停滞警告】（换方案/别空转），
