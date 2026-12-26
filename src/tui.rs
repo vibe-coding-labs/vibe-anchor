@@ -760,7 +760,7 @@ fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
                         util::truncate_width(&r.age, 7),
                         util::truncate_width(&r.duration, 7),
                         util::truncate_width(&r.active, 7),
-                        util::truncate_width(&r.last_active, 19),
+                        util::truncate_width(&r.last_active, 24),
                         util::truncate_width(&crate::commands::session_display(&r.session), sess_w),
                         sess_w = sess_w
                     )
@@ -907,7 +907,7 @@ mod tests {
             age: "1m".into(),
             duration: "1m".into(),
             active: "1m".into(),
-            last_active: "2026-12-24 00:00:00".into(),
+            last_active: "1天2小时前".into(),
             session: session.into(),
             dir: dir.into(),
             status_line: String::new(),

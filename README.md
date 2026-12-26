@@ -110,15 +110,16 @@ vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话
 **直接按 `Ctrl-z`**（推荐；`vibe-claude` 的 va tmux 已把 `root` 表的 `C-z` 绑成 `detach-client`）：
 只分离你自己这个客户端，回到你进入前的终端/外层 tmux 会话；Claude 继续在后台跑，`mode` 按原逻辑恢复。
 `Ctrl-b d` 也可以，但不要按 `Ctrl-C` / `Ctrl-D`（那会打断/交出 Claude 输入）。
-进入会话时底部会显示一条 6 秒提示条：`离开：Ctrl-z 或 Ctrl-b d · 关闭：vc kill <会话> -y · 回看：PageUp/PageDown 或 C-b [`。
+进入会话时底部会显示一条 6 秒提示条：`离开：Ctrl-z 或 Ctrl-b d · 关闭：vc k <会话> [<会话2>] · 回看：PageUp/PageDown 或 C-b [`。
 
 ### 怎么杀掉某个会话？
 
 ```bash
-vc kill <会话名>          # 交互终端里会问「确认关闭？[y/N]」，输入 y 才关
-vc kill <会话名> -y       # 直接关闭（脚本/非 tty 必须加 -y）
-vc kill -y                # 当前目录只绑定 1 个会话时可省略目标
-vc k <子串> -y            # 子串匹配（唯一时）
+vc k <会话名>             # 直接关闭，不再询问确认
+vc k <会话1> <会话2> ...  # 一次关闭多个会话（支持连续输入多个 ID；先全量校验，非法/被拒则整体不执行）
+vc k                      # 当前目录只绑定 1 个会话时可省略目标
+vc k <子串>               # 子串匹配（唯一时）
+vc kill <会话名> -y       # 旧写法仍兼容（-y/--yes 现在是空操作）
 ```
 
 - 关闭 = `tmux kill-session` + 删启动脚本 + 从 registry 移除；`list` 里不再显示，`ensure` 也不会再把它拉起来。
@@ -261,7 +262,7 @@ vibe-anchor anchor  <目标>                     # PNG 截图 -> ~/.local/state/
 vibe-anchor release <目标>      # 交还 auto（working 时拒绝，VIBE_ANCHOR_FORCE=1 强制）
 vibe-anchor detach  <目标>      # 从外面分离所有客户端（安全退出 attach 的远程版）
 vibe-anchor restart <目标>      # 重新拉起（同目录 key 不变，保留原启动参数）
-vibe-anchor kill    <目标> [-y]  # 关闭并移除（tty 下交互确认 y/N；-y 直接关；目标可省略=当前目录）
+vibe-anchor kill <目标> [<目标2> ...]  # 关闭并移除（默认不询问；可一次关多个；目标可省略=当前目录；-y 兼容保留）
 vibe-anchor recover             # registry 记录 vs tmux 实际存活
 vibe-anchor ensure              # 按 registry 拉起所有消失/死掉的会话（timer 每分钟跑）
 vibe-anchor ensure --dry-run
@@ -274,7 +275,7 @@ vibe-anchor config              # 当前生效配置
 直接敲 `va`（无参数，交互终端）进入 TUI：
 
 - **两种视图**：`v` 切换 **行视图**（平铺表格：STATE/DETAIL/LAUNCHER/MODE/ATT/AGE/DUR/ACTIVE/LAST/SESSION）与 **树形视图**（按目录层级分组：`▾ /tmp/va5proj/ → ▾ sub/ → ▾ a/ → · va-xxx`，目录节点显示该目录下会话数）。
-- **`list` / `vc l` 表格**：每个会话严格独占一行（多会话之间用横线分隔，单元格内容超宽时截断而非折行）；列宽按真实终端宽度自适应，终端 <140 列时自动切紧凑列集（STATE/SESSION/LAUNCHER/MODE/AGE/DIR），宽终端显示完整 11 列并把剩余空间给 DIR。SESSION 列只显示会话名一次（短号输入仍可用，不再在列表里重复展示）。
+- **`list` / `vc l` 表格**：每个会话严格独占一行（多会话之间用横线分隔，单元格内容超宽时截断而非折行）；列宽按真实终端宽度自适应，终端 <140 列时自动切紧凑列集（STATE/SESSION/LAUNCHER/MODE/AGE/DIR），宽终端显示完整 11 列并把剩余空间给 DIR。SESSION 列只显示会话名一次（短号输入仍可用，不再在列表里重复展示）。**LAST 列显示相对时间**（`刚刚` / `x分钟前` / `x小时x分钟前` / `x天x小时x分钟前`），不再显示绝对时间戳。
   - **单链目录合并**：父目录到子目录之间没有会话且只有一个子目录时合并成一行（如 `/tmp/va5proj/`、`deep/x/`），把屏幕高度留给会话；有会话或多子目录处才断开。
 - **树形视图折叠/展开**：`←` 折叠当前目录（已折叠则跳到父目录）、`→` 展开（已展开则进第一个子项）、`Space` 或 `Enter` 在目录上切换折叠/展开（在会话上 `Enter` 接管、`Space` 也接管）、`z` 全部折叠/全部展开。
 - **翻页与滚动**：`↑↓/jk` 选择、`PgUp/PgDn` 按可见行数翻页、`g/G` 首尾；标题右侧显示位置 `[start-end/total]`（如 `[276-304/304]`）。几百个会话时自动放慢刷新（>150 个 2.5s、>60 个 1.5s、否则 700ms），抓屏并发化。

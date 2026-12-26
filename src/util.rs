@@ -197,6 +197,31 @@ pub fn human_duration(secs: i64) -> String {
     format!("{}d{}h", secs / 86400, (secs % 86400) / 3600)
 }
 
+/// 相对时间：x 分钟前 / x 小时 x 分钟前 / x 天 x 小时 x 分钟前。
+pub fn human_ago(secs: i64) -> String {
+    if secs < 0 {
+        return "刚刚".into();
+    }
+    if secs < 60 {
+        return "刚刚".into();
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins}分钟前");
+    }
+    let hours = mins / 60;
+    let rem_m = mins % 60;
+    if hours < 24 {
+        if rem_m > 0 {
+            return format!("{hours}小时{rem_m}分钟前");
+        }
+        return format!("{hours}小时前");
+    }
+    let days = hours / 24;
+    let rem_h = hours % 24;
+    format!("{days}天{rem_h}小时{rem_m}分钟前")
+}
+
 /// 按字符宽度截断（近似：CJK 记 2 列）。
 pub fn display_width(s: &str) -> usize {
     s.chars().map(char_width).sum()
@@ -425,4 +450,18 @@ mod tests {
         assert_eq!(parse_session_name("va-solo"), None);
         assert_eq!(parse_session_name("va-x-0"), None);
     }
+    #[test]
+    fn human_ago_formats() {
+        assert_eq!(human_ago(0), "刚刚");
+        assert_eq!(human_ago(59), "刚刚");
+        assert_eq!(human_ago(60), "1分钟前");
+        assert_eq!(human_ago(59 * 60), "59分钟前");
+        assert_eq!(human_ago(60 * 60), "1小时前");
+        assert_eq!(human_ago(60 * 60 + 60 * 5), "1小时5分钟前");
+        assert_eq!(human_ago(23 * 3600 + 59 * 60), "23小时59分钟前");
+        assert_eq!(human_ago(24 * 3600), "1天0小时0分钟前");
+        assert_eq!(human_ago(25 * 3600 + 7 * 60), "1天1小时7分钟前");
+        assert_eq!(human_ago(3 * 86400 + 4 * 3600 + 5 * 60), "3天4小时5分钟前");
+    }
+
 }

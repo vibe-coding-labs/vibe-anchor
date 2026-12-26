@@ -638,7 +638,7 @@ pub(crate) fn list_column_widths(headers: &[&str], rows: &[Vec<String>], term_w:
     let n = headers.len();
     let overhead = n * 3 + 1; // 每列 " " + 内容 + " " + 边界竖线；最后补 1
     let caps: Vec<usize> = {
-        let mut c = vec![8usize, 14, 20, 6, 8, 8, 9, 9, 19, 36, 120];
+        let mut c = vec![8usize, 14, 20, 6, 8, 8, 9, 9, 24, 36, 120];
         c.truncate(n);
         c
     };
@@ -904,7 +904,12 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
             (active, last)
         };
         let active = util::human_duration(active_secs);
-        let last_active = util::fmt_time(last_active);
+        // LAST 展示换算成多久之前（x分钟前 / x小时x分钟前 / x天x小时x分钟前）
+        let last_active = if last_active > 0 {
+            util::human_ago((now - last_active).max(0))
+        } else {
+            "-".into()
+        };
         rows.push(ListRow {
             state: st.state,
             detail: st.detail,
@@ -1118,7 +1123,7 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
             let alive_dir2 = alive_all2.iter().filter(|p| dir_of(p) == dir).count();
             if lim.max_per_dir > 0 && alive_dir2 >= lim.max_per_dir {
                 return Err(format!(
-                    "目录 {} 已有 {} 个活会话，达到上限 max_per_dir={}；先 `vibe-anchor kill <会话名>` 或调大 ~/.config/vibe-anchor/config.toml 的 [limits] max_per_dir",
+                    "目录 {} 已有 {} 个活会话，达到上限 max_per_dir={}；先 `vibe-anchor k <会话名>` 或调大 ~/.config/vibe-anchor/config.toml 的 [limits] max_per_dir",
                     dir, alive_dir2, lim.max_per_dir
                 ));
             }
@@ -1600,7 +1605,7 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
     eprintln!(
         "  回看多屏：PageUp / PageDown 翻 tmux 历史（滚轮滚的是终端自身回滚缓冲）；C-b [ 进 copy-mode，q 退出"
     );
-    eprintln!("  关闭会话：vc kill <会话> -y（或 TUI 里选中按 x 确认）");
+    eprintln!("  关闭会话：vc k <会话> [<会话2> ...]（可一次关多个；或 TUI 里选中按 x 确认）");
     let _ = std::io::stderr().flush();
 }
 
@@ -1609,7 +1614,7 @@ const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux disp
 
 /// client-attached：客户端进入会话时在底部显示一条操作提示（几秒后自动消失）。
 /// 解决「进去之后不知道怎么退出 / 怎么杀会话」的问题。
-const ATTACH_HINT_HOOK_CMD: &str = r##"display-message -d 6000 '离开：Ctrl-z 或 Ctrl-b d · 再进：vc <会话|短号|session-id前缀> · 关闭：vc k <会话> -y · 回看：PageUp/PageDown' "##;
+const ATTACH_HINT_HOOK_CMD: &str = r##"display-message -d 6000 '离开：Ctrl-z 或 Ctrl-b d · 再进：vc <会话|短号|session-id前缀> · 关闭：vc k <会话> [<会话2>] · 回看：PageUp/PageDown' "##;
 
 /// detach hook / 其他 tmux run-shell 里需要调用的 vibe-anchor 可执行文件路径。
 fn va_bin_path() -> String {
@@ -2321,64 +2326,77 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
 }
 
 fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
-    let target = match &args.target {
-        Some(t) => t.clone(),
-        None => {
-            let dir = util::normalize_abs(".")?.to_string_lossy().to_string();
-            let mine: Vec<PaneInfo> = ctx
-                .managed_panes()
-                .into_iter()
-                .filter(|p| dir_of(p) == dir)
-                .collect();
-            if mine.len() > 1 {
-                let names: Vec<String> = mine.iter().map(|p| p.session.clone()).collect();
-                return Err(format!(
-                    "当前目录有 {} 个会话：{}；请指定要关闭的会话名（vc kill <会话> -y）",
-                    mine.len(),
-                    names.join(", ")
-                ));
-            }
-            dir
+    // 支持一次传多个目标（vc k va-a-1 va-b-2 cc-agent-003 ...）；省略目标 = 当前目录绑定的会话。
+    let targets: Vec<String> = if args.targets.is_empty() {
+        let dir = util::normalize_abs(".")?.to_string_lossy().to_string();
+        let mine: Vec<PaneInfo> = ctx
+            .managed_panes()
+            .into_iter()
+            .filter(|p| dir_of(p) == dir)
+            .collect();
+        if mine.len() > 1 {
+            let names: Vec<String> = mine.iter().map(|p| p.session.clone()).collect();
+            return Err(format!(
+                "当前目录有 {} 个会话：{}；请指定要关闭的会话名（vc k <会话> [<会话> ...]）",
+                mine.len(),
+                names.join(", ")
+            ));
         }
+        vec![dir]
+    } else {
+        args.targets.clone()
     };
-    let r = resolve_target(ctx, &target)?;
-    agent_guard(&r.pane, "kill")?;
-    let name = r.pane.session.clone();
-    if !args.yes && !ctx.json {
-        println!(
-            "将关闭会话 {name}（{}）及其进程；退出后 list 不再显示（remaining registry 记录保留）",
-            r.pane.session
-        );
-        // 交互终端里直接问 y/N；非 tty（脚本/管道）保持旧行为：打印提示并返回 1，要求加 --yes。
-        if std::io::stdin().is_terminal() {
-            eprint!("确认关闭？[y/N] ");
-            let _ = std::io::Write::flush(&mut std::io::stderr());
-            let mut line = String::new();
-            let _ = std::io::stdin().read_line(&mut line);
-            let ans = line.trim().to_ascii_lowercase();
-            if ans != "y" && ans != "yes" {
-                println!("已取消关闭 {name}");
-                return Ok(1);
+
+    // 先解析并校验全部目标，再统一执行：不会有「关了一半才发现目标非法」。
+    let mut resolved: Vec<Resolved> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for t in &targets {
+        match resolve_target(ctx, t) {
+            Ok(r) => {
+                if let Err(e) = agent_guard(&r.pane, "kill") {
+                    errors.push(e);
+                } else {
+                    resolved.push(r);
+                }
             }
-        } else {
-            println!("如确认，加 --yes 重跑。");
-            return Ok(1);
+            Err(e) => errors.push(e),
         }
     }
-    events::log_with(
-        "kill",
-        &name,
-        &format!("kill_session {} (attached={} mode={})", name, r.pane.attached_count, r.pane.va_mode),
-        json!({"attached_before": r.pane.attached_count, "mode_before": r.pane.va_mode}),
-    );
-    let _ = ctx.tmux.kill_session(&name);
-    let _ = std::fs::remove_file(launch::run_script_path(&name));
-    Registry::update(|reg| reg.remove(&name))?;
+    if !errors.is_empty() {
+        // 任何目标无效/被护栏拒绝：不执行任何 kill，整体报错（原子语义，便于脚本使用）。
+        return Err(errors.join("；"));
+    }
+    // 去重（同一会话被多个别名指向时只关一次）
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    resolved.retain(|r| seen.insert(r.pane.session.clone()));
+
+    // 不再交互确认（vc k 直接关闭；保留 --yes/-y 只为兼容旧脚本）。
+    let _ = args.yes;
+    let mut killed: Vec<String> = Vec::new();
+    for r in &resolved {
+        let name = r.pane.session.clone();
+        events::log_with(
+            "kill",
+            &name,
+            &format!(
+                "kill_session {} (attached={} mode={})",
+                name, r.pane.attached_count, r.pane.va_mode
+            ),
+            json!({"attached_before": r.pane.attached_count, "mode_before": r.pane.va_mode}),
+        );
+        let _ = ctx.tmux.kill_session(&name);
+        let _ = std::fs::remove_file(launch::run_script_path(&name));
+        Registry::update(|reg| reg.remove(&name))?;
+        killed.push(name);
+    }
     ctx.reload_registry();
     if ctx.json {
-        println!("{}", json!({"ok": true, "killed": name}));
+        let v: Vec<&str> = killed.iter().map(String::as_str).collect();
+        println!("{}", json!({"ok": true, "killed": v}));
+    } else if killed.len() == 1 {
+        println!("已关闭：{}", killed[0]);
     } else {
-        println!("已关闭：{name}");
+        println!("已关闭 {} 个会话：{}", killed.len(), killed.join("、"));
     }
     Ok(0)
 }
@@ -3775,7 +3793,7 @@ mod list_table_tests {
             age: "12h3m".into(),
             duration: "1d2h".into(),
             active: "14h4m".into(),
-            last_active: "2026-12-26 01:16:13".into(),
+            last_active: "3分钟前".into(),
             session: session.into(),
             dir: dir.into(),
             status_line: String::new(),

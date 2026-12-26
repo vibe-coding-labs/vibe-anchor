@@ -351,10 +351,11 @@ pub struct RestartArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct KillArgs {
-    /// 会话名 / 目录 / 子串；省略 = 当前目录绑定的会话
-    pub target: Option<String>,
-    /// 不询问
-    #[arg(long, short)]
+    /// 会话名 / 短序号 / session_id 前缀 / 目录 / 子串，可连续传多个；省略 = 当前目录绑定的会话
+    #[arg(num_args = 0..)]
+    pub targets: Vec<String>,
+    /// 兼容旧参数（现在默认直接关闭，不再询问）
+    #[arg(long, short, hide = true)]
     pub yes: bool,
 }
 
@@ -499,4 +500,31 @@ mod tests {
         assert_eq!(implicit_attach_index(&v(&["vc"])), None);
         assert_eq!(implicit_attach_index(&v(&["vc", "--", "foo"])), None);
     }
+    #[test]
+    fn kill_accepts_multiple_targets() {
+        let cli = Cli::try_parse_from(["vibe-anchor", "k", "va-a-1", "va-b-2", "cc-agent-003"]).unwrap();
+        match cli.command {
+            Some(Command::Kill(k)) => {
+                assert_eq!(k.targets, vec!["va-a-1", "va-b-2", "cc-agent-003"]);
+                assert!(!k.yes);
+            }
+            other => panic!("expected kill, got {other:?}"),
+        }
+        // 省略目标 = 空 vec
+        let cli0 = Cli::try_parse_from(["vibe-anchor", "k"]).unwrap();
+        match cli0.command {
+            Some(Command::Kill(k)) => assert!(k.targets.is_empty()),
+            other => panic!("expected kill, got {other:?}"),
+        }
+        // 旧 -y 兼容
+        let cli1 = Cli::try_parse_from(["vibe-anchor", "k", "va-a-1", "-y"]).unwrap();
+        match cli1.command {
+            Some(Command::Kill(k)) => {
+                assert_eq!(k.targets, vec!["va-a-1"]);
+                assert!(k.yes);
+            }
+            other => panic!("expected kill, got {other:?}"),
+        }
+    }
+
 }

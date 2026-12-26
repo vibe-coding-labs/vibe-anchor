@@ -265,7 +265,7 @@ _va_complete() {
           *) pos=$((pos + 1)) ;;
         esac
       done
-      if [[ $pos -eq 0 ]]; then
+      if [[ $pos -eq 0 || "$sub" == "kill" || "$sub" == "k" ]]; then
         if [[ "$sub" == "rename" ]]; then
           COMPREPLY=($(compgen -W "$(_va_targets "$cur")" -- "$cur"))
           return 0
