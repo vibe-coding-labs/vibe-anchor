@@ -606,7 +606,7 @@ fn print_list_tree(rows: &[ListRow]) {
                 format!("  {}", r.detail)
             };
             out.push_str(&format!(
-                "{prefix}{branch}{}  [{}]{}  {}  mode={}  {}  age={}  dur={}  active={}  last={}\n",
+                "{prefix}{branch}{}  [{}]{}  {}  mode={}  {}  idle={}  uptime={}  active={}  last={}\n",
                 r.session,
                 r.state.label(),
                 detail,
@@ -638,7 +638,7 @@ pub(crate) fn list_column_widths(headers: &[&str], rows: &[Vec<String>], term_w:
     let n = headers.len();
     let overhead = n * 3 + 1; // 每列 " " + 内容 + " " + 边界竖线；最后补 1
     let caps: Vec<usize> = {
-        let mut c = vec![8usize, 14, 20, 6, 8, 8, 9, 20, 24, 36, 120];
+        let mut c = vec![8usize, 14, 20, 6, 8, 16, 16, 20, 16, 36, 120];
         c.truncate(n);
         c
     };
@@ -728,12 +728,12 @@ pub(crate) fn format_list_table(rows: &[ListRow], term_w: usize) -> String {
     // 终端太窄时切到紧凑列集（STATE/SESSION/LAUNCHER/MODE/AGE/DIR），
     // 保证每列仍有可读宽度、每个会话独占一行，而不是把 11 列压成 1 个字符宽。
     let full_headers = [
-        "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "AGE", "DURATION", "ACTIVE", "LAST",
+        "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "IDLE", "UPTIME", "ACTIVE", "LAST",
         "SESSION", "DIR",
     ];
     let compact = term_w < 140;
     let headers: Vec<&str> = if compact {
-        vec!["STATE", "SESSION", "LAUNCHER", "MODE", "AGE", "DIR"]
+        vec!["STATE", "SESSION", "LAUNCHER", "MODE", "IDLE", "DIR"]
     } else {
         full_headers.to_vec()
     };
@@ -797,6 +797,11 @@ pub(crate) fn format_list_table(rows: &[ListRow], term_w: usize) -> String {
     }
     out.push_str(&border("└", "┴", "┘"));
     out.push('\n');
+    if !compact {
+        let legend = "说明：IDLE=当前状态持续多久 · UPTIME=会话已存活多久 · ACTIVE=累计干活时长 · LAST=最后活跃（距现在）";
+        out.push_str(&util::truncate_width(legend, term_w));
+        out.push('\n');
+    }
     out
 }
 
@@ -875,11 +880,13 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
             p.current_command.clone()
         };
         let now = now_secs();
+        // IDLE：当前状态持续多久（idle/waiting/dead 从上次活动起算；working 从创建起算）
         let age = match st.idle_since {
-            Some(t) => util::human_duration(now - t),
-            None => util::human_duration(now - p.created),
+            Some(t) => util::human_span(now - t),
+            None => util::human_span(now - p.created),
         };
-        let duration = util::human_duration(now - p.created);
+        // UPTIME：会话从创建到现在存活多久
+        let duration = util::human_span(now - p.created);
         // 累计活跃时间：从 registry 读，按「上次采样到现在的间隔」在 working 时累加
         let (active_secs, last_active) = {
             let rec = reg.get(&p.session);
@@ -903,9 +910,9 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
             }
             (active, last)
         };
-        // ACTIVE 也按相对时间展示（与 LAST 同格式：刚刚 / x分钟前 / x小时x分钟前 / x天x小时x分钟前）
-        let active = util::human_ago(active_secs.max(0));
-        // LAST 展示换算成多久之前（x分钟前 / x小时x分钟前 / x天x小时x分钟前）
+        // ACTIVE：累计干活时长（不是时间点，不带「前」，如 1天14小时43分钟）
+        let active = util::human_span(active_secs.max(0));
+        // LAST：最后活跃距现在（刚刚 / x分钟前 / x小时x分钟前 / x天x小时x分钟前）
         let last_active = if last_active > 0 {
             util::human_ago((now - last_active).max(0))
         } else {
@@ -3833,9 +3840,9 @@ mod list_table_tests {
             mode: "auto".into(),
             attached: false,
             attached_count: 0,
-            age: "12h3m".into(),
-            duration: "1d2h".into(),
-            active: "14小时4分钟前".into(),
+            age: "12小时3分钟".into(),
+            duration: "1天2小时".into(),
+            active: "14小时4分钟".into(),
             last_active: "3分钟前".into(),
             session: session.into(),
             dir: dir.into(),
@@ -3887,8 +3894,12 @@ mod list_table_tests {
             }
             // 会话列不含 `· 短号` 重复展示
             assert!(!out.contains("· vibe-anchor-2"), "不应重复展示短号：{out}");
-            // 行数 = 顶边框 + 表头 + 分隔 + 2 数据行 + 行间分隔 + 底边框 = 7
-            assert_eq!(out.lines().count(), 7, "term_w={term_w}\n{out}");
+            // 行数 = 顶边框 + 表头 + 分隔 + 2 数据行 + 行间分隔 + 底边框 = 7；宽终端另有 1 行图例
+            let expect_lines = if term_w < 140 { 7 } else { 8 };
+            assert_eq!(out.lines().count(), expect_lines, "term_w={term_w}\n{out}");
+            if term_w >= 140 {
+                assert!(out.contains("说明：IDLE="), "宽终端应带列说明：{out}");
+            }
         }
         // 很宽的终端：DIR 能完整展示（不截断）
         let out = format_list_table(&rows, 260);
@@ -3898,7 +3909,7 @@ mod list_table_tests {
     #[test]
     fn column_widths_degrade_gracefully() {
         let headers = [
-            "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "AGE", "DURATION", "ACTIVE", "LAST",
+            "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "IDLE", "UPTIME", "ACTIVE", "LAST",
             "SESSION", "DIR",
         ];
         let body: Vec<Vec<String>> = vec![

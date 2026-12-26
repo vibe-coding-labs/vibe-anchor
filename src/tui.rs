@@ -695,18 +695,18 @@ fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
 
     // 表头（行视图：表格列；树形视图：层级说明）
     if ui.view == ViewMode::Row {
-        let cols = [7usize, 10, 16, 4, 3, 7, 7, 20, 20];
+        let cols = [7usize, 10, 16, 4, 3, 12, 12, 16, 16];
         let fixed: usize = cols.iter().sum::<usize>() + cols.len() + 1;
         let sess_w = w.saturating_sub(fixed + 2).max(16);
         let header = format!(
-            " {:<7} {:<10} {:<16} {:<4} {:<3} {:<7} {:<7} {:<20} {:<20} {:<sess_w$}",
+            " {:<7} {:<10} {:<16} {:<4} {:<3} {:<12} {:<12} {:<16} {:<16} {:<sess_w$}",
             "STATE",
             "DETAIL",
             "LAUNCHER",
             "MODE",
             "ATT",
-            "AGE",
-            "DUR",
+            "IDLE",
+            "UPTIME",
             "ACTIVE",
             "LAST",
             "SESSION",
@@ -747,33 +747,35 @@ fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
                     "--".into()
                 };
                 if ui.view == ViewMode::Row {
-                    let cols = [7usize, 10, 16, 4, 3, 7, 7, 20, 20];
+                    let cols = [7usize, 10, 16, 4, 3, 12, 12, 16, 16];
                     let fixed: usize = cols.iter().sum::<usize>() + cols.len() + 1;
                     let sess_w = w.saturating_sub(fixed + 2).max(16);
                     format!(
-                        " {:<7} {:<10} {:<16} {:<4} {:<3} {:<7} {:<7} {:<20} {:<20} {:<sess_w$}",
+                        " {:<7} {:<10} {:<16} {:<4} {:<3} {:<12} {:<12} {:<16} {:<16} {:<sess_w$}",
                         util::truncate_width(r.state.label(), 7),
                         util::truncate_width(&r.detail, 10),
                         util::truncate_width(&r.launcher, 16),
                         util::truncate_width(&r.mode, 4),
                         util::truncate_width(&att, 3),
-                        util::truncate_width(&r.age, 7),
-                        util::truncate_width(&r.duration, 7),
-                        util::truncate_width(&r.active, 20),
-                        util::truncate_width(&r.last_active, 20),
+                        util::truncate_width(&r.age, 12),
+                        util::truncate_width(&r.duration, 12),
+                        util::truncate_width(&r.active, 16),
+                        util::truncate_width(&r.last_active, 16),
                         util::truncate_width(&crate::commands::session_display(&r.session), sess_w),
                         sess_w = sess_w
                     )
                 } else {
                     let indent = "  ".repeat(*depth);
                     format!(
-                        " {indent}· {}  [{}]  {}  mode={}  {}  age={}  last={}",
+                        " {indent}· {}  [{}]  {}  mode={}  {}  idle={}  uptime={}  active={}  last={}",
                         r.session,
                         r.state.label(),
                         r.launcher,
                         r.mode,
                         att,
                         r.age,
+                        r.duration,
+                        r.active,
                         r.last_active
                     )
                 }
@@ -904,9 +906,9 @@ mod tests {
             mode: "auto".into(),
             attached: false,
             attached_count: 0,
-            age: "1m".into(),
-            duration: "1m".into(),
-            active: "1分钟前".into(),
+            age: "1分钟".into(),
+            duration: "1分钟".into(),
+            active: "1分钟".into(),
             last_active: "1天2小时前".into(),
             session: session.into(),
             dir: dir.into(),

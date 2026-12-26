@@ -222,6 +222,39 @@ pub fn human_ago(secs: i64) -> String {
     format!("{days}天{rem_h}小时{rem_m}分钟前")
 }
 
+/// 中文时长（不带方向词）：x秒 / x分钟 / x小时x分钟 / x天x小时x分钟。
+/// 与 `human_ago` 的区别：不带「前」，用于表示「持续了多久 / 累计多久」。
+pub fn human_span(secs: i64) -> String {
+    if secs < 0 {
+        return "-".into();
+    }
+    if secs < 60 {
+        return format!("{secs}秒");
+    }
+    let mins = secs / 60;
+    if mins < 60 {
+        return format!("{mins}分钟");
+    }
+    let hours = mins / 60;
+    let rem_m = mins % 60;
+    if hours < 24 {
+        if rem_m > 0 {
+            return format!("{hours}小时{rem_m}分钟");
+        }
+        return format!("{hours}小时");
+    }
+    let days = hours / 24;
+    let rem_h = hours % 24;
+    let mut out = format!("{days}天");
+    if rem_h > 0 {
+        out.push_str(&format!("{rem_h}小时"));
+    }
+    if rem_m > 0 {
+        out.push_str(&format!("{rem_m}分钟"));
+    }
+    out
+}
+
 /// 按字符宽度截断（近似：CJK 记 2 列）。
 pub fn display_width(s: &str) -> usize {
     s.chars().map(char_width).sum()
@@ -450,6 +483,20 @@ mod tests {
         assert_eq!(parse_session_name("va-solo"), None);
         assert_eq!(parse_session_name("va-x-0"), None);
     }
+    #[test]
+    fn human_span_formats() {
+        assert_eq!(human_span(0), "0秒");
+        assert_eq!(human_span(33), "33秒");
+        assert_eq!(human_span(60), "1分钟");
+        assert_eq!(human_span(59 * 60), "59分钟");
+        assert_eq!(human_span(3600), "1小时");
+        assert_eq!(human_span(3600 + 5 * 60), "1小时5分钟");
+        assert_eq!(human_span(24 * 3600), "1天");
+        assert_eq!(human_span(24 * 3600 + 20 * 60), "1天20分钟");
+        assert_eq!(human_span(24 * 3600 + 2 * 3600), "1天2小时");
+        assert_eq!(human_span(3 * 86400 + 4 * 3600 + 5 * 60), "3天4小时5分钟");
+    }
+
     #[test]
     fn human_ago_formats() {
         assert_eq!(human_ago(0), "刚刚");
