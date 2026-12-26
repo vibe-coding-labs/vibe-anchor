@@ -174,7 +174,7 @@ vibe-anchor goal hook             # Stop hook 入口（Claude Code 自动调用�
   - 有 `validate` 命令时，它**只**能自动覆盖第 1 条标准，且必须**连续通过 `min_validate_rounds` 轮**（默认 2；`task-add --min-validate-rounds N` 可调，失败即清零）。
   - 第 2 条起一律要真证据 —— 避免「validate 绿了就把所有标准打勾」的假验收。
   - **质量门禁**：`goal achieve` 会同步跑一遍 validate，失败直接拒绝；hook 自动 achieve 也要求 validate 已通过（`validate_passes >= 1`）。
-  - **证据质量**：`goal evidence` 拒绝过短（<8 字）或敷衍证据（`done`/`ok`/`完成`/`全部完成，测试通过` 等），要求写清文件/行号/命令与真实输出。
+  - **证据质量**：`goal evidence` 拒绝过短（<8 字）或敷衍证据（`done`/`ok`/`完成`/`全部完成，测试通过` 等）；必须带真实可复核锚点（存在的文件路径 / 命令 / 输出数字，如 `cargo test --release passed exit 0`、`src/x.rs:10`）；同一句证据不能重复（同 criterion 或跨 criterion 复贴）；.validate 自动记的 c1 与 tag 证据带 `auto` 标记，人工为主；`goal verify`/`audit`/`status`/`report` 输出证据合格率、重复证据、有效覆盖与 auto/human 分布。
 - **完整工作流**：continuation prompt 要求像完整团队一样「调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 交付」，不能只做最小一步就停；`goal start` 输出同样带质量要求。
 - **首轮即干**：`goal start` 的输出直接点名当前任务并要求立即动手；`vibe-anchor start --no-attach` 起来后发现该目录有 pursuing 的 goal，会先把一条「立即开工」短指令投进会话（`SessionStart` 上下文只在会话启动时注入一次，交互式 claude 停在空提示符不会自己动）；新会话启动时 `SessionStart` hook 也会注入完整目标+当前任务+验收标准。
 - **自动续跑**：Stop hook 在 `pursuing` 且还有预算时返回 `{"decision":"block","reason":<渲染好的当前任务+验收标准+证据+下一步指令+上下文体检>}`，Claude Code 立即开始下一轮（同一会话内）。也兼容 agent 输出 `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` 标签（代码块内的不解析）。

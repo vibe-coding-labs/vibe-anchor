@@ -32,6 +32,9 @@ pub struct Evidence {
     pub criterion: usize,
     #[serde(default)]
     pub note: String,
+    /// 自动记录（validate 通过自动记 c1 / tag 自动记）标志，区分人工证据
+    #[serde(default)]
+    pub auto: bool,
 }
 
 /// 任务的一个执行阶段（门控）：research → plan → tdd → implement → review → verify → retro 等。
@@ -404,6 +407,79 @@ pub fn evidence_quality(note: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 归一化证据文本用于查重：去空白/标点/大小写，剔除虚词与常见前缀差异。
+pub fn evidence_fingerprint(note: &str) -> String {
+    note.chars()
+        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && !"，。、；：！？`'\"()（）【】[]{}<>".contains(*c))
+        .flat_map(|c| c.to_lowercase())
+        .collect()
+}
+
+/// 证据查重：同一任务内相同/近乎相同的证据（同一 criterion 或跨 criterion 复贴同一句）不允许重复。
+pub fn duplicate_evidence(t: &Task, criterion: usize, note: &str) -> Option<String> {
+    let fp = evidence_fingerprint(note);
+    if fp.is_empty() {
+        return None;
+    }
+    for e in &t.evidence {
+        if e.criterion == criterion && evidence_fingerprint(&e.note) == fp {
+            return Some(format!(
+                "与已有证据重复（同 criterion {criterion}）：{}",
+                e.note.chars().take(60).collect::<String>()
+            ));
+        }
+        // 跨 criterion 复贴同一句也拒绝（避免用一条证据填满多条标准）
+        if evidence_fingerprint(&e.note) == fp {
+            return Some(format!(
+                "该证据已用于 criterion {}，不能原样复贴到 criterion {criterion}",
+                e.criterion
+            ));
+        }
+    }
+    None
+}
+
+/// 证据锚点有效性：note 必须至少含一个可复核的锚点：
+/// - 存在的文件路径（extract_paths 命中 dir 内或绝对存在）
+/// - 或命令/输出线索：`exit 0` / `passed` / `failed` / 数字+命令词 / 反引号内容 / 冒号行号
+/// 无锚点的长句也拒绝（「全做完了并仔细检查过」这类没有可查证内容）。
+pub fn evidence_has_anchor(note: &str, dir: &Path) -> bool {
+    let existing = extract_paths(note).iter().any(|p| {
+        PathBuf::from(p).exists() || dir.join(p).exists()
+    });
+    if existing {
+        return true;
+    }
+    let t = note.trim();
+    let low = t.to_lowercase();
+    let cmdish = low.contains("exit 0")
+        || low.contains("exit=")
+        || low.contains("passed")
+        || low.contains("failed")
+        || low.contains(" ok")
+        || t.contains('`')
+        || (t.contains(':') && t.chars().any(|c| c.is_ascii_digit()))
+        || (t.chars().any(|c| c.is_ascii_digit())
+            && (low.contains("test") || low.contains("单测") || low.contains("实测") || low.contains("输出") || low.contains("命令")));
+    cmdish
+}
+
+/// 综合证据校验（写入/achieve 门禁共用）：
+/// 1) evidence_quality 格式/敷衍词；2) 查重；3) 锚点存在/可复核。
+pub fn validate_evidence_entry(t: &Task, criterion: usize, note: &str, dir: &Path) -> Result<(), String> {
+    evidence_quality(note)?;
+    if let Some(d) = duplicate_evidence(t, criterion, note) {
+        return Err(format!("证据被拒：{d}；请写新的、独立的验证内容"));
+    }
+    if !evidence_has_anchor(note, dir) {
+        return Err(format!(
+            "证据「{}」缺少真实可复核锚点：请写存在的文件路径/命令行/真实输出数字（如 `cargo test passed`、src/x.rs:10、exit 0）",
+            note.chars().take(80).collect::<String>()
+        ));
+    }
+    Ok(())
+}
+
 /// 当前处于 active 的阶段下标；没有则返回第一个未完成（pending）阶段的下标。
 pub fn current_phase_index(t: &Task) -> Option<usize> {
     if let Some(i) = t.phases.iter().position(|p| p.status_eff() == "active") {
@@ -559,6 +635,7 @@ pub fn apply_validate(task: &mut Task, ok: Option<String>, now: i64) -> &'static
                 ts: now,
                 criterion: 1,
                 note: format!("validate 连续通过 {} 轮：{note}", task.validate_passes),
+                auto: true,
             });
             "recorded-c1"
         }
@@ -1214,6 +1291,25 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
         }
         out.push('\n');
     }
+    // 质量摘要：证据合格率/重复/auto-human/有效覆盖
+    {
+        let ev_total: usize = st.tasks.iter().map(|t| t.evidence.len()).sum();
+        let ev_ok: usize = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| evidence_quality(&e.note).is_ok()).count();
+        let auto_ev = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| e.auto).count();
+        let mut fps = std::collections::HashSet::new();
+        let dup = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| {
+            let fp = evidence_fingerprint(&e.note);
+            !fp.is_empty() && !fps.insert(fp)
+        }).count();
+        let pct = if ev_total == 0 { 100 } else { ev_ok * 100 / ev_total };
+        let cov = st.tasks.iter().map(|t| covered_criteria(t).len()).sum::<usize>();
+        let crit: usize = st.tasks.iter().map(|t| t.criteria.len()).sum();
+        out.push_str("## 质量摘要（真实产出）\n\n");
+        out.push_str(&format!(
+            "- 证据合格率 {}%（{} 条；auto {} / human {}）；重复证据 {} 条；有效验收覆盖 {}/{}；距上次进展停滞 {} 轮\n\n",
+            pct, ev_total, auto_ev, ev_total.saturating_sub(auto_ev), dup, cov, crit, st.turns_since_progress
+        ));
+    }
     // 验收自检：每任务的阶段/证据/validate/strict 状态（不改状态、纯函数化；磁盘相关的 review 检查在 `goal verify`）
     out.push_str("## 验收自检\n\n");
     for (i, t) in st.tasks.iter().enumerate() {
@@ -1557,6 +1653,20 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
     out.push_str(&format!(
         "goal: {} ({})\nmission: {}\nlifecycle: {}\n",
         st.goal_id, st.lifecycle, st.mission, st.lifecycle
+    ));
+    // 质量健康行：证据合格、重复证据、自动/人工占比（让 status 一眼看到真实产出质量）
+    let ev_total: usize = st.tasks.iter().map(|t| t.evidence.len()).sum();
+    let ev_ok: usize = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| evidence_quality(&e.note).is_ok()).count();
+    let mut fps: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let dup: usize = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| {
+        let fp = evidence_fingerprint(&e.note);
+        !fp.is_empty() && !fps.insert(fp)
+    }).count();
+    let auto_ev: usize = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| e.auto).count();
+    let q_pct = if ev_total == 0 { 100 } else { (ev_ok * 100) / ev_total };
+    out.push_str(&format!(
+        "质量：证据合格率 {}%（{} 条，auto {} / human {}）；重复证据 {} 条\n",
+        q_pct, ev_total, auto_ev, ev_total - auto_ev, dup
     ));
     let b = &st.budget;
     let big = |max: u64| {
@@ -2521,7 +2631,6 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if note.trim().is_empty() {
         return Err("用法：vibe-anchor goal evidence --criterion N \"证据说明\"".into());
     }
-    evidence_quality(&note)?;
     let idx = active_task_index(&st).ok_or("没有正在执行的任务")?;
     if criterion > st.tasks[idx].criteria.len() && !st.tasks[idx].criteria.is_empty() {
         return Err(format!(
@@ -2530,10 +2639,12 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
             st.tasks[idx].criteria.len()
         ));
     }
+    validate_evidence_entry(&st.tasks[idx], criterion, &note, dir)?;
     st.tasks[idx].evidence.push(Evidence {
         ts: now_secs(),
         criterion,
         note: note.clone(),
+        auto: false,
     });
     let tid = st.tasks[idx].id.clone();
     mark_progress(&mut st);
@@ -2551,6 +2662,49 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
         );
     }
     Ok(0)
+}
+
+/// 任务证据门槛（纯函数化便于测试）：对每条验收标准取到的证据逐条校验质量/锚点，
+/// 并保证全任务内证据不重复、每个 criterion 都有至少一条有效证据。
+pub fn task_evidence_errors(t: &Task, dir: &Path) -> Vec<String> {
+    let mut errs = Vec::new();
+    let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for e in &t.evidence {
+        if e.criterion == 0 {
+            continue;
+        }
+        if let Err(msg) = evidence_quality(&e.note) {
+            errs.push(format!("c{}: {}", e.criterion, msg));
+        }
+        let fp = evidence_fingerprint(&e.note);
+        if !fp.is_empty() {
+            if let Some(prev) = seen.get(&fp) {
+                errs.push(format!(
+                    "c{} 证据与 c{} 重复：{}",
+                    e.criterion,
+                    prev,
+                    e.note.chars().take(50).collect::<String>()
+                ));
+            } else {
+                seen.insert(fp, e.criterion);
+            }
+        }
+    }
+    if !t.criteria.is_empty() {
+        for n in 1..=t.criteria.len() {
+            let ok = t
+                .evidence
+                .iter()
+                .filter(|e| e.criterion == n)
+                .any(|e| evidence_quality(&e.note).is_ok() && evidence_has_anchor(&e.note, dir));
+            if !ok {
+                errs.push(format!(
+                    "c{n} 没有通过质量/锚点/去重校验的有效证据"
+                ));
+            }
+        }
+    }
+    errs
 }
 
 fn task_achieved(st: &mut GoalState, idx: usize) -> bool {
@@ -2635,6 +2789,15 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
             render_phases_line(t),
             cur,
             phase_requirement(&cur)
+        ));
+    }
+    let ev_errs = task_evidence_errors(&st.tasks[idx], dir);
+    if !ev_errs.is_empty() {
+        let tid = st.tasks[idx].id.clone();
+        save_state(dir, &st)?;
+        return Err(format!(
+            "任务 {tid} 的证据未通过质量/去重门禁：{}",
+            ev_errs.join("；")
         ));
     }
     if !task_achieved(&mut st, idx) {
@@ -4016,6 +4179,21 @@ pub fn verify_checks(st: &GoalState, idx: usize, dir: &Path) -> Vec<CheckItem> {
             parts.join("；")
         };
         push(&mut items, "验收证据", pass, detail);
+        let qerrs = task_evidence_errors(t, dir);
+        let qbad = t.evidence.iter().filter(|e| e.criterion >= 1 && evidence_quality(&e.note).is_err()).count();
+        let dup = t.evidence.iter().enumerate().filter(|(i, e)| {
+            t.evidence.iter().enumerate().any(|(j, o)| j != *i && e.criterion >= 1 && evidence_fingerprint(&o.note) == evidence_fingerprint(&e.note) && !evidence_fingerprint(&e.note).is_empty())
+        }).count();
+        push(
+            &mut items,
+            "证据质量/去重",
+            qerrs.is_empty(),
+            if qerrs.is_empty() {
+                format!("{} 条证据锚点/质量/去重均通过", t.evidence.len())
+            } else {
+                format!("质量不合格 {} 条，疑似重复 {} 条：{}", qbad, dup, qerrs.join("；"))
+            },
+        );
     }
     // 3) validate 轮数
     if t.validate.is_empty() {
@@ -4088,6 +4266,18 @@ pub struct GoalAudit {
     pub validate_failed_total: usize,
     pub rotate_total: usize,
     pub stall_warn_total: usize,
+    /// 质量摘要：证据合格率（小数点百分比 0-100）
+    pub evidence_quality_pct: u64,
+    /// 重复证据条数（跨 criterion/同 criterion 指纹重复）
+    pub duplicate_evidence_total: usize,
+    /// 有效验收覆盖：达到质量/锚点校验的 criterion 数 / 总 criteria 数
+    pub valid_criteria_covered: usize,
+    pub criteria_total: usize,
+    /// 自动记录证据数 / 人工证据数
+    pub auto_evidence: usize,
+    pub human_evidence: usize,
+    /// 无产出轮次（turns_used - 自上次进展后的实质动作轮无法精确算，这里给进展率）
+    pub turns_since_progress: u32,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -4148,7 +4338,41 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
     let validate_failed_total = counts.get("validate-failed").copied().unwrap_or(0);
     let rotate_total = counts.get("rotate").copied().unwrap_or(0);
     let stall_warn_total = st.turns_since_progress as usize;
+    // 质量摘要：按 evidence_quality(纯格式) 统计合格率（锚点级需 dir，由 verify 精查）
+    let mut q_ok = 0usize;
+    let mut dup_total = 0usize;
+    let mut auto_ev = 0usize;
+    let mut human_ev = 0usize;
+    let mut valid_cov = 0usize;
+    let mut crit_total = 0usize;
+    for t in &st.tasks {
+        crit_total += t.criteria.len();
+        let mut fps: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for e in &t.evidence {
+            if evidence_quality(&e.note).is_ok() {
+                q_ok += 1;
+            }
+            if e.auto { auto_ev += 1; } else { human_ev += 1; }
+            let fp = evidence_fingerprint(&e.note);
+            if !fp.is_empty() && !fps.insert(fp) {
+                dup_total += 1;
+            }
+        }
+        for n in 1..=t.criteria.len() {
+            if t.evidence.iter().any(|e| e.criterion == n && evidence_quality(&e.note).is_ok()) {
+                valid_cov += 1;
+            }
+        }
+    }
+    let evidence_quality_pct = if evidence_total == 0 { 100 } else { (q_ok as u64 * 100) / evidence_total as u64 };
     GoalAudit {
+        evidence_quality_pct,
+        duplicate_evidence_total: dup_total,
+        valid_criteria_covered: valid_cov,
+        criteria_total: crit_total,
+        auto_evidence: auto_ev,
+        human_evidence: human_ev,
+        turns_since_progress: st.turns_since_progress,
         goal_id: st.goal_id.clone(),
         lifecycle: st.lifecycle.clone(),
         generated_at: now,
@@ -4181,6 +4405,11 @@ pub fn render_audit(a: &GoalAudit) -> String {
     out.push_str(&format!(
         "  统计：evidence {} 条；validate 失败 {} 次；rotate {} 次；连续无进展 {} 轮；auto-achieved {:?}；人工 achieve {:?}\n",
         a.evidence_total, a.validate_failed_total, a.rotate_total, a.stall_warn_total, a.auto_achieved_tasks, a.human_achieved_tasks
+    ));
+    out.push_str(&format!(
+        "  质量摘要：证据合格率 {}%（{} 条，auto {} / human {}）；重复证据 {} 条；有效验收覆盖 {}/{}；距上次进展停滞 {} 轮\n",
+        a.evidence_quality_pct, a.evidence_total, a.auto_evidence, a.human_evidence,
+        a.duplicate_evidence_total, a.valid_criteria_covered, a.criteria_total, a.turns_since_progress
     ));
     out.push_str("任务：\n");
     for t in &a.tasks {
@@ -4790,7 +5019,7 @@ fn cmd_hook_locked(
         let tid = st.tasks[idx].id.clone();
         // <evidence criterion="N" note="..." [file="..." line="N"]/> 标签 → 自动记录证据
         for (crit, note) in parse_evidence_tags(&msg) {
-            if let Err(e) = evidence_quality(&note) {
+            if let Err(e) = validate_evidence_entry(&st.tasks[idx], crit.min(st.tasks[idx].criteria.len().max(crit)), &note, &dir) {
                 notes.push(format!("<evidence> 标签被拒绝：{e}"));
                 continue;
             }
@@ -4799,6 +5028,7 @@ fn cmd_hook_locked(
                 ts: now,
                 criterion: c,
                 note: note.clone(),
+                auto: true,
             });
             push_history(&mut st, "evidence(tag)", &format!("{tid} c{c}: {note}"));
         }
@@ -4830,6 +5060,7 @@ fn cmd_hook_locked(
             || st.tasks[idx].criteria.is_empty()
             || st.tasks[idx].validate_passes >= st.tasks[idx].min_validate_rounds_eff();
         let can_auto = phases_done(&st.tasks[idx])
+            && task_evidence_errors(&st.tasks[idx], &dir).is_empty()
             && (st.tasks[idx].criteria.is_empty() || {
                 let covered: BTreeSet<usize> = st.tasks[idx]
                     .evidence
@@ -4868,7 +5099,7 @@ fn cmd_hook_locked(
                         "任务 {tid} 声称已完成，但阶段还没走完（{}）；当前阶段：{cur} — 先 `goal phase next` 走完阶段再 achieve。",
                         render_phases_line(t)
                     ));
-                } else if task_achieved(&mut st, idx) {
+                } else if task_evidence_errors(&st.tasks[idx], &dir).is_empty() && task_achieved(&mut st, idx) {
                     st.tasks[idx].auto_achieved = true;
                     push_history(&mut st, "task-achieved(tag)", &tid);
                     let next = advance_cursor(&mut st);
@@ -5342,7 +5573,7 @@ fn help_text() -> &'static str {
   /vibe-goal start [--turns N] [--tokens N] [--minutes N]
                                  开始执行（pursuing），Stop hook 自动续跑；无参数=不设上限
   /vibe-goal status | current   查看计划/预算/当前任务/验收标准覆盖（带上下文/rotate 体检）
-  /vibe-goal evidence --criterion N "说明"   为验收标准记录证据
+  /vibe-goal evidence --criterion N "说明"   为验收标准记录证据（需真实锚点：文件/命令/输出；拒绝敷衍与重复，auto 证据带标记）
   /vibe-goal achieve            当前任务验收通过（每条标准都要有证据），切到下一任务
   /vibe-goal block "原因"       当前任务阻塞，切到下一任务或结束
   /vibe-goal pause | resume [--dir D]   暂停 / 恢复（--dir 在非当前目录上操作）
@@ -5640,18 +5871,21 @@ mod tests {
             ts: 0,
             criterion: 1,
             note: "c1".into(),
+            auto: false,
         });
         assert!(!task_achieved(&mut st, 0));
         st.tasks[0].evidence.push(Evidence {
             ts: 0,
             criterion: 2,
             note: "c2".into(),
+            auto: false,
         });
         assert!(!task_achieved(&mut st, 0));
         st.tasks[0].evidence.push(Evidence {
             ts: 0,
             criterion: 3,
             note: "c3".into(),
+            auto: false,
         });
         assert!(task_achieved(&mut st, 0), "三条都齐了就该通过");
     }
@@ -5726,6 +5960,7 @@ mod tests {
             ts: 1,
             criterion: 1,
             note: "src/x.rs:10 实现，cargo test 通过".into(),
+            auto: false,
         });
         st.tasks[0].status = "achieved".into();
         st.lifecycle = L_ACHIEVED.into();
@@ -5800,6 +6035,7 @@ mod tests {
             ts: 1,
             criterion: 1,
             note: "src/x.rs:1 完成并 cargo test 通过".into(),
+            auto: false,
         });
         assert!(task_achieved(&mut st2, 0));
         assert!(!st2.tasks[0].auto_achieved, "task_achieved 默认是人工路径");
@@ -5809,6 +6045,7 @@ mod tests {
             ts: 1,
             criterion: 1,
             note: "src/x.rs:1 完成并 cargo test 通过".into(),
+            auto: false,
         });
         if task_achieved(&mut st3, 0) {
             st3.tasks[0].auto_achieved = true;
@@ -5834,6 +6071,49 @@ mod tests {
         v["tasks"][0].as_object_mut().unwrap().remove("auto_achieved");
         let old: GoalState = serde_json::from_str(&v.to_string()).unwrap();
         assert!(!old.tasks[0].auto_achieved);
+    }
+
+    #[test]
+    fn task_evidence_errors_rejects_duplicates_and_accepts_quality() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut t = task_with_criteria(2, 2);
+        // 同一条证据复贴到 c1 和 c2：c2 重复报错
+        let note = "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0";
+        t.evidence.push(Evidence { ts: 1, criterion: 1, note: note.into(), auto: false });
+        t.evidence.push(Evidence { ts: 2, criterion: 2, note: note.into(), auto: false });
+        let errs = task_evidence_errors(&t, dir);
+        assert!(errs.iter().any(|e| e.contains("重复")), "{errs:?}");
+        // 各自独立有效证据：通过
+        let mut t2 = task_with_criteria(2, 2);
+        t2.evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(), auto: false });
+        t2.evidence.push(Evidence { ts: 2, criterion: 2, note: "实测 cargo test --release 输出 75 passed 0 failed".into(), auto: false });
+        assert!(task_evidence_errors(&t2, dir).is_empty(), "{:?}", task_evidence_errors(&t2, dir));
+        // 缺一条标准的有效证据：报错
+        let mut t3 = task_with_criteria(2, 2);
+        t3.evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(), auto: false });
+        let errs3 = task_evidence_errors(&t3, dir);
+        assert!(errs3.iter().any(|e| e.contains("c2")), "{errs3:?}");
+    }
+
+    #[test]
+    fn evidence_gate_requires_real_anchor_and_unique() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut t = task_with_criteria(2, 2);
+        // 无真实锚点的长句被拒
+        assert!(validate_evidence_entry(&t, 1, "全部仔细检查和验证过并且没有发现问题", dir).is_err());
+        // 真实锚点：引用存在的文件
+        assert!(validate_evidence_entry(&t, 1, "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0", dir).is_ok());
+        // 写入后同句重复被拒（同 criterion 与跨 criterion）
+        t.evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0".into(), auto: false });
+        assert!(validate_evidence_entry(&t, 1, "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0", dir).is_err());
+        assert!(validate_evidence_entry(&t, 2, "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0", dir).is_err());
+        // 标点/空白不同的近重复也拒
+        assert!(validate_evidence_entry(&t, 1, "src/goal.rs:276 evidence_quality 拒绝敷衍词 cargo test --release 通过 exit 0", dir).is_err());
+        // 新内容且命令锚点被接受
+        assert!(validate_evidence_entry(&t, 2, "实测 cargo test --release 输出 74 passed 0 failed", dir).is_ok());
+        // 命令/输出类锚点（无路径）也可接受
+        let mut t2 = task_with_criteria(1, 2);
+        assert!(validate_evidence_entry(&t2, 1, "实测 cargo test --release 输出 74 passed 0 failed exit 0", dir).is_ok());
     }
 
     #[test]
@@ -5894,11 +6174,13 @@ mod tests {
             ts: 1,
             criterion: 1,
             note: "src/goal.rs:740 已写 handoff，cargo test 40 passed".into(),
+            auto: false,
         });
         st.tasks[0].evidence.push(Evidence {
             ts: 2,
             criterion: 2,
             note: "实测 rotate 后新会话无 --continue".into(),
+            auto: false,
         });
         // 渲染：必须包含目标/当前任务/验收标准/证据/下一步/交接标记
         let h = render_handoff(&st, 1000);
@@ -6071,14 +6353,14 @@ mod tests {
         assert!(p.contains("goal phase next"));
         // 证据齐了但阶段没走完 → task_achieved 仍 true（阶段检查在 cmd_achieve 门控），
         // 但 phases_done=false 表示门控会拒绝
-        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 实际改动".into() });
-        st.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/x.rs:2 实测输出".into() });
+        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 实际改动".into(), auto: false });
+        st.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/x.rs:2 实测输出".into(), auto: false });
         assert!(!phases_done(&st.tasks[0]));
         assert!(task_achieved(&mut st, 0));
         // 阶段全部通过后才放行
         let mut st2 = state_with(task_with_phases(&["research", "plan"]));
-        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 实际改动".into() });
-        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/x.rs:2 实测输出".into() });
+        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 实际改动".into(), auto: false });
+        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/x.rs:2 实测输出".into(), auto: false });
         let t = &mut st2.tasks[0];
         phase_advance(t, "r", 1);
         phase_advance(t, "p", 2);
@@ -6136,7 +6418,7 @@ mod tests {
             ],
             ..Default::default()
         });
-        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 修复并加回归测试".into() });
+        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 修复并加回归测试".into(), auto: false });
         assert!(!task_achieved(&mut st, 0), "strict 下 skipped 阶段不能 achieve");
         st.tasks[0].phases[1].status = "passed".into();
         assert!(task_achieved(&mut st, 0));
@@ -6155,7 +6437,7 @@ mod tests {
             ],
             ..Default::default()
         });
-        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 实现并加测试".into() });
+        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 实现并加测试".into(), auto: false });
         assert!(task_achieved(&mut st2, 0));
         // continuation prompt 按 gate 变化
         let p_light = continuation_prompt(&state_with(mk("docs", "low")), 1000);
@@ -6194,7 +6476,7 @@ mod tests {
             ..Default::default()
         });
         st.mission = "把门控做对".into();
-        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:1 red 测试先失败".into() });
+        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:1 red 测试先失败".into(), auto: false });
         st.history.push(HistoryEntry { ts: 1, event: "validate-failed".into(), note: "T1".into() });
         st.history.push(HistoryEntry { ts: 2, event: "rotate".into(), note: "rotate session va-x".into() });
         // review 渲染：含 git 摘要、审查清单、方法论/分级、验收标准与证据
@@ -6452,8 +6734,8 @@ mod tests {
             Phase { name: "review".into(), status: "passed".into(), ..Default::default() },
             Phase { name: "verify".into(), status: "passed".into(), ..Default::default() },
         ];
-        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:1 实现并 cargo test 通过".into() });
-        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/goal.rs:2 实测 exit 0".into() });
+        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:1 实现并 cargo test 通过".into(), auto: false });
+        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/goal.rs:2 实测 exit 0".into(), auto: false });
         st2.tasks[0].validate_passes = 2;
         // 此时没有 review 产物 → verify 该项 FAIL（dir 有 git 且无 review-T1.md）
         let _ = std::fs::write(goal_dir(&dir).join("review-T1.md"), format!("- 改动指纹：{fp2}\n"));
@@ -6464,7 +6746,7 @@ mod tests {
         let items2 = verify_checks(&st2, 0, &dir);
         assert!(items2.iter().any(|i| i.name == "验收证据" && !i.pass));
         // validate 轮数不足 → FAIL
-        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/goal.rs:2 实测 exit 0".into() });
+        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/goal.rs:2 实测 exit 0".into(), auto: false });
         st2.tasks[0].validate_passes = 1;
         assert!(verify_checks(&st2, 0, &dir).iter().any(|i| i.name == "validate" && !i.pass));
         // static_verify_checks（report 用）不含磁盘 review，全绿
@@ -6487,6 +6769,40 @@ mod tests {
     }
 
     #[test]
+    fn report_contains_quality_summary() {
+        let mut st = state_with(task_with_criteria(2, 0));
+        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(), auto: false });
+        st.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "cargo test --release 输出 77 passed 0 failed".into(), auto: true });
+        let r = render_report(&st, 1000);
+        assert!(r.contains("## 质量摘要（真实产出）"), "{r}");
+        assert!(r.contains("证据合格率 100%"), "{r}");
+        assert!(r.contains("auto 1 / human 1"), "{r}");
+        assert!(r.contains("有效验收覆盖 2/2"), "{r}");
+    }
+
+    #[test]
+    fn status_and_audit_show_quality_summary() {
+        let mut st = state_with(task_with_criteria(2, 0));
+        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(), auto: false });
+        st.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "cargo test --release 输出 76 passed 0 failed".into(), auto: true });
+        st.tasks[0].evidence.push(Evidence { ts: 3, criterion: 1, note: "done".into(), auto: false });
+        st.budget.turns_used = 3;
+        let stxt = render_status(&st, 1000);
+        assert!(stxt.contains("质量：证据合格率"), "{stxt}");
+        let a = build_audit(&st, 1000);
+        assert_eq!(a.evidence_total, 3);
+        assert_eq!(a.evidence_quality_pct, 66, "2/3 合格");
+        assert_eq!(a.duplicate_evidence_total, 0);
+        assert_eq!(a.auto_evidence, 1);
+        assert_eq!(a.human_evidence, 2);
+        assert_eq!(a.valid_criteria_covered, 2);
+        assert_eq!(a.criteria_total, 2);
+        let txt = render_audit(&a);
+        assert!(txt.contains("质量摘要"), "{txt}");
+        assert!(txt.contains("证据合格率 66%"), "{txt}");
+    }
+
+    #[test]
     fn audit_and_report_budget_section() {
         let mut st = state_with(Task {
             id: "T1".into(),
@@ -6502,8 +6818,8 @@ mod tests {
                 Phase { name: "review".into(), status: "passed".into(), ..Default::default() },
             ],
             evidence: vec![
-                Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 实现并 cargo test passed".into() },
-                Evidence { ts: 2, criterion: 2, note: "src/a.rs:2 实测 exit 0".into() },
+                Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 实现并 cargo test passed".into(), auto: false },
+                Evidence { ts: 2, criterion: 2, note: "src/a.rs:2 实测 exit 0".into(), auto: false },
             ],
             validate_passes: 3,
             auto_achieved: false,
@@ -6714,7 +7030,7 @@ mod tests {
         let d1 = dir.clone();
         let h1 = std::thread::spawn(move || {
             update_state(&d1, |st| {
-                st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "thread A evidence".into() });
+                st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "thread A evidence".into(), auto: false });
             }).unwrap();
         });
         let d2 = dir.clone();
@@ -6809,21 +7125,27 @@ mod tests {
         // 子目录执行：A/sub 只写 A，B/sub 只写 B
         let ev_a: Vec<String> = vec![
             "evidence".into(), "--criterion".into(), "1".into(),
-            "PROJA concurrent evidence written from subdir with concrete output".into(),
+            "PROJA concurrent evidence written from subdir; cargo test passed exit 0".into(),
         ];
         let ev_b: Vec<String> = vec![
             "evidence".into(), "--criterion".into(), "1".into(),
-            "PROJB concurrent evidence written from subdir with concrete output".into(),
+            "PROJB concurrent evidence written from subdir; cargo test passed exit 0".into(),
         ];
         let da = a.join("sub");
         let db = b.join("sub");
-        let cl_a = ev_a.clone();
-        let cl_b = ev_b.clone();
         let h1 = std::thread::spawn(move || {
-            for _ in 0..5 { crate::goal::run(&da, &cl_a).unwrap(); }
+            for i in 0..5 {
+                let mut v = ev_a.clone();
+                v.last_mut().unwrap().push_str(&format!(" iter {i}"));
+                crate::goal::run(&da, &v).unwrap();
+            }
         });
         let h2 = std::thread::spawn(move || {
-            for _ in 0..5 { crate::goal::run(&db, &cl_b).unwrap(); }
+            for i in 0..5 {
+                let mut v = ev_b.clone();
+                v.last_mut().unwrap().push_str(&format!(" iter {i}"));
+                crate::goal::run(&db, &v).unwrap();
+            }
         });
         h1.join().unwrap(); h2.join().unwrap();
         let sa = load_state(&a).unwrap();
@@ -6837,6 +7159,62 @@ mod tests {
         assert!(sa.tasks[0].evidence.iter().all(|e| e.note.contains("PROJA")));
         assert!(sb.tasks[0].evidence.iter().all(|e| e.note.contains("PROJB")));
         for d in [&a, &b] { let _ = std::fs::remove_dir_all(d); }
+    }
+
+    #[test]
+    fn e2e_quality_gate_reject_accept_audit() {
+        // 端到端质量门禁：临时项目 plan/task/start → 敷衍/重复/无锚点证据被拒 → 真实锚点证据接受 →
+        // achieve 门禁按 validate 轮数 → audit 质量摘要可算。
+        let d = std::env::temp_dir().join(format!("va-quality-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        // 准备一个存在的源文件路径锚点
+        std::fs::write(d.join("anchor.txt"), "anchor file").unwrap();
+        assert_eq!(crate::goal::run(&d, &["plan".into(), "quality gate e2e mission".into()]).unwrap(), 0);
+        let args: Vec<String> = vec![
+            "task-add".into(), "--title".into(), "quality task".into(),
+            "--criteria".into(), "c1;;c2".into(),
+            "--validate".into(), "true".into(),
+            "--methodology".into(), "light".into(),
+            "--kind".into(), "docs".into(),
+            "--risk".into(), "low".into(),
+            "--min-validate-rounds".into(), "1".into(),
+        ];
+        assert_eq!(crate::goal::run(&d, &args).unwrap(), 0);
+        assert_eq!(crate::goal::run(&d, &["start".into(), "--turns".into(), "10".into()]).unwrap(), 0);
+        // 敷衍证据被拒
+        let bad: Vec<String> = vec!["evidence".into(), "--criterion".into(), "1".into(), "done".into()];
+        assert!(crate::goal::run(&d, &bad).is_err(), "敷衍证据应被拒");
+        // 无真实锚点长句被拒
+        let no_anchor: Vec<String> = vec!["evidence".into(), "--criterion".into(), "1".into(), "全部仔细检查和验证过并且没有发现问题".into()];
+        assert!(crate::goal::run(&d, &no_anchor).is_err(), "无锚点应被拒");
+        // 真实锚点证据接受
+        let ok1: Vec<String> = vec![
+            "evidence".into(), "--criterion".into(), "1".into(),
+            "anchor.txt 存在且实测 exit 0；cargo test --release 通过".into(),
+        ];
+        assert_eq!(crate::goal::run(&d, &ok1).unwrap(), 0);
+        // 重复证据（同 criterion / 跨 criterion）被拒
+        assert!(crate::goal::run(&d, &ok1).is_err(), "同 criterion 重复应被拒");
+        let dup2: Vec<String> = vec![
+            "evidence".into(), "--criterion".into(), "2".into(),
+            "anchor.txt 存在且实测 exit 0；cargo test --release 通过".into(),
+        ];
+        assert!(crate::goal::run(&d, &dup2).is_err(), "跨 criterion 复贴应被拒");
+        // c2 用独立有效证据接受
+        let ok2: Vec<String> = vec![
+            "evidence".into(), "--criterion".into(), "2".into(),
+            "实测 cargo test --release 输出 78 passed 0 failed exit 0".into(),
+        ];
+        assert_eq!(crate::goal::run(&d, &ok2).unwrap(), 0);
+        // audit 质量摘要
+        let st = load_state(&d).unwrap();
+        let a = build_audit(&st, 1000);
+        assert_eq!(a.evidence_total, 2);
+        assert_eq!(a.evidence_quality_pct, 100);
+        assert_eq!(a.duplicate_evidence_total, 0);
+        assert!(render_audit(&a).contains("质量摘要"));
+        let _ = std::fs::remove_dir_all(&d);
     }
 
 }
