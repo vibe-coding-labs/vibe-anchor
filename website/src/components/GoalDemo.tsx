@@ -53,8 +53,8 @@ const TASKS: Task[] = [
 ];
 
 const STAGES = [
-  { t: 'goal start --turns 100 --tokens 5m', ms: 1500 },
-  { t: 'phase 1/5: research → plan → implement', ms: 1600 },
+  { t: 'goal start --turns 100 --tokens 5m --minutes 240', ms: 1600 },
+  { t: 'phase 1/5 research：读代码/文档/测试，写清现状与影响面', ms: 1700 },
   { t: 'validate 第 1 轮通过（1/2）', ms: 1500 },
   { t: 'validate 第 2 轮通过（2/2）→ 自动记 #1', ms: 1700 },
   { t: 'phase 5/5 verify：证据 #2 → goal achieve', ms: 1700 },
@@ -143,7 +143,9 @@ export default function GoalDemo() {
         <div className="term-line t-dim">── goal 运行日志 ──</div>
         {feedLines.map((l, i) => (
           <div className="feed-line anim-fade-up" key={i}>
-            <span className="t-cyan">$</span> <span className={i === feedLines.length - 1 ? 't-green' : ''}>{l}</span>
+            <span className="t-dim">{String(i + 1).padStart(2, '0')}</span>{' '}
+            <span className="t-cyan">›</span>{' '}
+            <span className={i === feedLines.length - 1 ? 't-green' : ''}>{l}</span>
           </div>
         ))}
       </div>

@@ -3,6 +3,7 @@ import { LazyHero3D } from '../components/LazyScene';
 import TerminalDemo from '../components/TerminalDemo';
 
 const INSTALL = './install.sh   # 或: cargo build --release && cp target/release/vibe-anchor ~/.local/bin/';
+const INSTALL_SHORT = './install.sh';
 
 export default function Hero() {
   const copy = async () => {
@@ -42,7 +43,8 @@ export default function Hero() {
           </div>
           <div className="cmd-box">
             <span className="t-dim">$</span>
-            <span className="cmd-text">{INSTALL}</span>
+            <span className="cmd-text" title={INSTALL}>{INSTALL_SHORT}</span>
+            <span className="cmd-note">Rust 单文件 · 依赖系统 tmux</span>
           </div>
           <div className="hero-meta">
             <span><i className="dot" /> 独立 tmux socket（va）</span>

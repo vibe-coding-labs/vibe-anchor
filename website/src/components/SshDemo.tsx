@@ -51,7 +51,7 @@ export default function SshDemo() {
         </div>
         <div className="ssh-node tmux">
           <div className="n-title" style={{ color: 'var(--cyan-soft)' }}>
-            va-xxx-1 · running
+            va-api-server-1 · running
           </div>
           <div className="n-sub">{active >= 2 && active <= 3 ? 'SSH 断了也在跑' : '持续运行 7×24'}</div>
         </div>

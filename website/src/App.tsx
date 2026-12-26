@@ -1,8 +1,10 @@
 import { useEffect } from 'react';
-import { Anchor, Layout } from 'antd';
+import { Layout } from 'antd';
 import Hero from './sections/Hero';
 import StatsBanner from './sections/StatsBanner';
 import ScrollProgress from './components/ScrollProgress';
+import GitHubBadge from './components/GitHubBadge';
+import SiteNav from './components/SiteNav';
 import Problem from './sections/Problem';
 import Capabilities from './sections/Capabilities';
 import Architecture from './sections/Architecture';
@@ -41,24 +43,14 @@ export default function App() {
   return (
     <Layout className="site-layout">
       <ScrollProgress />
+      <GitHubBadge />
       <Header className="site-header">
         <div className="site-header-inner">
           <a className="brand" href="#top">
             <img src={`${import.meta.env.BASE_URL}logo.svg`} alt="vibe-anchor" width={30} height={30} />
             <span>vibe-anchor</span>
           </a>
-          <nav className="site-nav">
-            <a href="#problem">解决什么</a>
-            <a href="#capabilities">核心能力</a>
-            <a href="#architecture">架构</a>
-            <a href="#usecases">场景</a>
-            <a href="#goal">Goal 闭环</a>
-            <a href="#methodology">方法论</a>
-            <a href="#tools">支持的工具</a>
-            <a href="#compare">价值对比</a>
-            <a href="#quickstart">快速开始</a>
-            <a href="#faq">FAQ</a>
-          </nav>
+          <SiteNav />
         </div>
       </Header>
       <Content>
@@ -79,25 +71,6 @@ export default function App() {
         <Faq />
       </Content>
       <Footer />
-      <Anchor
-        className="side-anchor"
-        affix
-        offsetTop={96}
-        items={[
-          { key: 'problem', href: '#problem', title: '解决什么' },
-          { key: 'capabilities', href: '#capabilities', title: '核心能力' },
-          { key: 'architecture', href: '#architecture', title: '架构' },
-          { key: 'usecases', href: '#usecases', title: '使用场景' },
-          { key: 'goal', href: '#goal', title: 'Goal 闭环' },
-          { key: 'methodology', href: '#methodology', title: '方法论' },
-          { key: 'tools', href: '#tools', title: '支持工具' },
-          { key: 'compare', href: '#compare', title: '价值对比' },
-          { key: 'matrix', href: '#matrix', title: '功能矩阵' },
-          { key: 'quickstart', href: '#quickstart', title: '快速开始' },
-          { key: 'cheatsheet', href: '#cheatsheet', title: '命令速查' },
-          { key: 'faq', href: '#faq', title: 'FAQ' },
-        ]}
-      />
     </Layout>
   );
 }

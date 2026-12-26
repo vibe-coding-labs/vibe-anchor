@@ -10,7 +10,22 @@ npm install
 npm run dev        # http://127.0.0.1:41733/vibe-anchor/
 npm run build      # 类型检查 + 打包到 dist/
 npm run preview    # http://127.0.0.1:41734/vibe-anchor/ 预览构建产物
+npm test           # node --test 运行纯逻辑单测（Star 缓存/导航数据源/终端宽度表格）
 ```
+
+## 右上角 GitHub 徽标与 Star 数
+
+- `src/components/GitHubBadge.tsx`：`position: fixed; top: 12px; right: 12px` 紧贴视口右上角，点击新标签打开
+  <https://github.com/vibe-coding-labs/vibe-anchor>。
+- `src/lib/githubStars.ts`：Star 数走 GitHub API（`/repos/vibe-coding-labs/vibe-anchor`）实时获取，
+  `localStorage` 缓存 1 小时（key `va:github-stars:vibe-coding-labs/vibe-anchor`），1 小时内刷新不重复请求；
+  请求失败（网络/限流/坏 JSON）回退上次缓存结果且不覆盖缓存，无缓存显示 `—`。
+- 这是官网唯一的外部请求；其余资源全部本地打包。
+
+## 导航
+
+- `src/lib/nav.ts` 是单一数据源：6 个分组覆盖 12 个区块，顶部主导航（`SiteNav`）、右侧细目录（≥1400px）、
+  移动端汉堡菜单（≤960px，展开后点击跳转自动收起、Esc/遮罩关闭）全部从它派生。
 
 ## 部署
 
@@ -22,7 +37,7 @@ GitHub Actions workflow：`.github/workflows/deploy-website.yml`（push main 且
 
 | 区块 | 组件 | 内容 |
 |---|---|---|
-| 首屏 | `sections/Hero.tsx` + `components/Hero3D.tsx` + `components/TerminalDemo.tsx` | 一句话价值 + 安装命令复制 + **3D 终端锚定世界**（Three.js：锚点装置 + 6 块悬浮终端屏 + 数据流粒子 + 鼠标视差）+ 终端动画 |
+| 首屏 | `sections/Hero.tsx` + `components/Hero3D.tsx` + `components/TerminalDemo.tsx` | 一句话价值 + 安装命令复制 + **3D 终端锚定世界**（Three.js：锚点装置 + 6 块悬浮终端屏 + 数据流粒子 + 鼠标视差）+ 对齐真实 `vc list` 的终端动画（box 表格按显示宽度对齐、状态配色同 TUI） |
 | 数字横幅 | `sections/StatsBanner.tsx` | 4 状态 / 6 方法论 / 3 个 3D 场景 / 13 内置 AI CLI / 0 外部请求 |
 | 解决什么 | `sections/Problem.tsx` | 6 个痛点卡（断线/不敢关/多会话/卡死空转/上下文爆/假验收） |
 | 使用场景 | `sections/UseCases.tsx` | 4 个场景（过夜长任务/多项目并行/SSH 偶断/多工具混用） |
@@ -51,6 +66,7 @@ GitHub Actions workflow：`.github/workflows/deploy-website.yml`（push main 且
 ```bash
 npm run build
 # preview 起在 127.0.0.1:41734 后，Playwright 冒烟（WebGL/swiftshader）：
-# 无 console error、无溢出、零外部请求、12+ section、3 个 3D canvas 均已 ready、3 个 2D 动画根
+# 无 console error、无溢出、零外部请求（GitHub Star API 除外）、12+ section、3 个 3D canvas 均已 ready、3 个 2D 动画根
+# 另校验：[badge] 徽标位置/跳转/1h 缓存/失败回退/移动端不遮挡；[nav] 主导航与侧边目录同源、移动端菜单展开与跳转
 python3 scripts/smoke.py
 ```
