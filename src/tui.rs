@@ -707,7 +707,7 @@ fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
             "ATT",
             "IDLE",
             "UPTIME",
-            "ACTIVE",
+            "BUSY",
             "LAST",
             "SESSION",
             sess_w = sess_w
@@ -767,7 +767,7 @@ fn draw(ui: &UiState, items: &[Item]) -> Result<(), String> {
                 } else {
                     let indent = "  ".repeat(*depth);
                     format!(
-                        " {indent}· {}  [{}]  {}  mode={}  {}  idle={}  uptime={}  active={}  last={}",
+                        " {indent}· {}  [{}]  {}  mode={}  {}  idle={}  uptime={}  busy={}  last={}",
                         r.session,
                         r.state.label(),
                         r.launcher,
