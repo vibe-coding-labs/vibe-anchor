@@ -193,7 +193,7 @@ _va_complete() {
       return 0
     fi
     if [[ "$cur" == -* ]]; then
-      COMPREPLY=($(compgen -W "--all --no-hold --release-on-exit --dry-run --lines -n --no-enter --delay --compact --wait --interrupt --yes -y --dry-run --prune-dead --stall-secs --json -t --tui" -- "$cur"))
+      COMPREPLY=($(compgen -W "--all --no-hold --release-on-exit --dry-run --lines -n --no-enter --delay --compact --wait --interrupt --force -f --yes -y --dry-run --prune-dead --stall-secs --json -t --tui" -- "$cur"))
     else
       local _t
       local -a _cands=()
@@ -317,7 +317,7 @@ _va_complete() {
           return 0
         fi
         if [[ "$cur" == -* ]]; then
-          COMPREPLY=($(compgen -W "--all --no-hold --release-on-exit --dry-run --lines -n --no-enter --delay --compact --wait --interrupt --yes -y --dry-run --prune-dead --stall-secs --json -t --tui" -- "$cur"))
+          COMPREPLY=($(compgen -W "--all --no-hold --release-on-exit --dry-run --lines -n --no-enter --delay --compact --wait --interrupt --force -f --yes -y --dry-run --prune-dead --stall-secs --json -t --tui" -- "$cur"))
         else
           local _t
           local -a _cands=()

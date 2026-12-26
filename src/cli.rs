@@ -398,7 +398,10 @@ pub struct KillArgs {
     /// 会话名 / 短序号 / session_id 前缀 / 目录 / 子串，可连续传多个；省略 = 当前目录绑定的会话
     #[arg(num_args = 0..)]
     pub targets: Vec<String>,
-    /// 兼容旧参数（现在默认直接关闭，不再询问）
+    /// 强制关闭：跳过「会话有人连接/人工接管/正在运行」时的选择性确认
+    #[arg(long, short)]
+    pub force: bool,
+    /// 旧参数，等价 -f（兼容旧脚本）
     #[arg(long, short, hide = true)]
     pub yes: bool,
 }
@@ -560,13 +563,28 @@ mod tests {
             Some(Command::Kill(k)) => assert!(k.targets.is_empty()),
             other => panic!("expected kill, got {other:?}"),
         }
-        // 旧 -y 兼容
+        // -y 旧兼容
         let cli1 = Cli::try_parse_from(["vibe-anchor", "k", "va-a-1", "-y"]).unwrap();
         match cli1.command {
             Some(Command::Kill(k)) => {
                 assert_eq!(k.targets, vec!["va-a-1"]);
                 assert!(k.yes);
+                assert!(!k.force);
             }
+            other => panic!("expected kill, got {other:?}"),
+        }
+        // -f/--force 跳过选择性确认
+        let cli2 = Cli::try_parse_from(["vibe-anchor", "k", "va-a-1", "va-b-2", "-f"]).unwrap();
+        match cli2.command {
+            Some(Command::Kill(k)) => {
+                assert_eq!(k.targets, vec!["va-a-1", "va-b-2"]);
+                assert!(k.force);
+            }
+            other => panic!("expected kill, got {other:?}"),
+        }
+        let cli3 = Cli::try_parse_from(["vibe-anchor", "k", "--force", "va-a-1"]).unwrap();
+        match cli3.command {
+            Some(Command::Kill(k)) => assert!(k.force),
             other => panic!("expected kill, got {other:?}"),
         }
     }

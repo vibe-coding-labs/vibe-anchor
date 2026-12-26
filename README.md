@@ -120,11 +120,12 @@ vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话
 ### 怎么杀掉某个会话？
 
 ```bash
-vc k <会话名>             # 直接关闭，不再询问确认
+vc k <会话名>             # 直接关闭（无人连接/非 hold 时不再询问；有客户端连接或 hold 时会选择性确认）
+vc k -f <会话名>          # -f/--force：跳过选择性确认（也会跳过 AI 子 shell 护栏），强制关闭
 vc k <会话1> <会话2> ...  # 一次关闭多个会话（支持连续输入多个 ID；先全量校验，非法/被拒则整体不执行）
 vc k                      # 当前目录只绑定 1 个会话时可省略目标
 vc k <子串>               # 子串匹配（唯一时）
-vc kill <会话名> -y       # 旧写法仍兼容（-y/--yes 现在是空操作）
+vc kill <会话名> -f       # 旧写法 -y/--yes 仍兼容，等价 -f
 ```
 
 - 关闭 = `tmux kill-session` + 删启动脚本 + 从 registry 移除；`list` 里不再显示，`ensure` 也不会再把它拉起来。
@@ -267,7 +268,7 @@ vibe-anchor anchor  <目标>                     # PNG 截图 -> ~/.local/state/
 vibe-anchor release <目标>      # 交还 auto（working 时拒绝，VIBE_ANCHOR_FORCE=1 强制）
 vibe-anchor detach  <目标>      # 从外面分离所有客户端（安全退出 attach 的远程版）
 vibe-anchor restart <目标>      # 重新拉起（同目录 key 不变，保留原启动参数）
-vibe-anchor kill <目标> [<目标2> ...]  # 关闭并移除（默认不询问；可一次关多个；目标可省略=当前目录；-y 兼容保留）
+vibe-anchor kill <目标> [<目标2> ...] [-f]  # 关闭并移除（可一次关多个；有人连接/hold 时会选择性确认，-f 强制跳过；目标可省略=当前目录）
 vibe-anchor recover             # registry 记录 vs tmux 实际存活
 vibe-anchor ensure              # 按 registry 拉起所有消失/死掉的会话（timer 每分钟跑）
 vibe-anchor ensure --dry-run

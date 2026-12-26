@@ -2325,6 +2325,11 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
     Ok(0)
 }
 
+/// 纯函数：关闭这个会话是否需要选择性确认（有人连接或人工接管 hold）。
+pub(crate) fn kill_needs_confirm(attached_count: u32, va_mode: &str, force: bool) -> bool {
+    !force && (attached_count > 0 || va_mode == "hold")
+}
+
 fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
     // 支持一次传多个目标（vc k va-a-1 va-b-2 cc-agent-003 ...）；省略目标 = 当前目录绑定的会话。
     let targets: Vec<String> = if args.targets.is_empty() {
@@ -2348,12 +2353,16 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
     };
 
     // 先解析并校验全部目标，再统一执行：不会有「关了一半才发现目标非法」。
+    let force = args.force || args.yes;
     let mut resolved: Vec<Resolved> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
     for t in &targets {
         match resolve_target(ctx, t) {
             Ok(r) => {
-                if let Err(e) = agent_guard(&r.pane, "kill") {
+                if force {
+                    // -f/--force：跳过护栏与选择性确认，强制关闭
+                    resolved.push(r);
+                } else if let Err(e) = agent_guard(&r.pane, "kill") {
                     errors.push(e);
                 } else {
                     resolved.push(r);
@@ -2370,8 +2379,41 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     resolved.retain(|r| seen.insert(r.pane.session.clone()));
 
-    // 不再交互确认（vc k 直接关闭；保留 --yes/-y 只为兼容旧脚本）。
-    let _ = args.yes;
+    // 选择性确认：只有存在「有人连接 / 人工接管 hold」的会话且未加 -f 时才询问；
+    // 无人连接的普通会话直接关闭（不烦人）；非 tty（脚本/管道）拒绝并提示加 -f。
+    if !force {
+        let risky: Vec<&Resolved> = resolved
+            .iter()
+            .filter(|r| kill_needs_confirm(r.pane.attached_count, &r.pane.va_mode, force))
+            .collect();
+        if !risky.is_empty() {
+            let desc: Vec<String> = risky
+                .iter()
+                .map(|r| format!("{}（attached={} mode={}）", r.pane.session, r.pane.attached_count, r.pane.va_mode))
+                .collect();
+            if std::io::stdin().is_terminal() {
+                // 交互终端：问 y/N（只问一次，列出所有风险会话）
+                eprintln!(
+                    "以下会话有客户端连接或处于人工接管，关闭会踢出正在看的终端：{}",
+                    desc.join("；")
+                );
+                eprint!("确认关闭？[y/N] ");
+                let _ = std::io::Write::flush(&mut std::io::stderr());
+                let mut line = String::new();
+                let _ = std::io::stdin().read_line(&mut line);
+                let ans = line.trim().to_ascii_lowercase();
+                if ans != "y" && ans != "yes" {
+                    println!("已取消关闭");
+                    return Ok(1);
+                }
+            } else {
+                return Err(format!(
+                    "拒绝关闭：{} 有客户端连接或处于人工接管；如确认强制关闭请加 -f/--force",
+                    desc.join("；")
+                ));
+            }
+        }
+    }
     let mut killed: Vec<String> = Vec::new();
     for r in &resolved {
         let name = r.pane.session.clone();
@@ -4093,5 +4135,23 @@ mod agent_guard_tests {
         assert!(agent_guard_pure("claude", true, 1, "hold", "va-x-1", "detach").is_ok());
         // 无人连接且 auto：AI 允许（脚本正常清理场景）
         assert!(agent_guard_pure("claude", false, 0, "auto", "va-x-1", "detach").is_ok());
+    }
+}
+
+#[cfg(test)]
+mod kill_confirm_tests {
+    use super::*;
+
+    #[test]
+    fn selective_confirm_only_for_attached_or_hold() {
+        // 普通无人会话：直接关，不询问
+        assert!(!kill_needs_confirm(0, "auto", false));
+        // 有人连接 / 人工接管：需要确认
+        assert!(kill_needs_confirm(1, "auto", false));
+        assert!(kill_needs_confirm(0, "hold", false));
+        assert!(kill_needs_confirm(2, "hold", false));
+        // -f 强制：跳过确认
+        assert!(!kill_needs_confirm(1, "hold", true));
+        assert!(!kill_needs_confirm(0, "hold", true));
     }
 }
