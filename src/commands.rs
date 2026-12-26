@@ -728,7 +728,7 @@ pub(crate) fn format_list_table(rows: &[ListRow], term_w: usize) -> String {
     // 终端太窄时切到紧凑列集（STATE/SESSION/LAUNCHER/MODE/AGE/DIR），
     // 保证每列仍有可读宽度、每个会话独占一行，而不是把 11 列压成 1 个字符宽。
     let full_headers = [
-        "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "IDLE", "UPTIME", "BUSY", "LAST",
+        "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "IDLE", "UPTIME", "BUSY", "最后活跃",
         "SESSION", "DIR",
     ];
     let compact = term_w < 140;
@@ -798,7 +798,7 @@ pub(crate) fn format_list_table(rows: &[ListRow], term_w: usize) -> String {
     out.push_str(&border("└", "┴", "┘"));
     out.push('\n');
     if !compact {
-        let legend = "说明：IDLE=当前状态持续多久 · UPTIME=会话已存活多久 · BUSY=累计工作（working）时长 · LAST=最后活跃（距现在）";
+        let legend = "说明：IDLE=当前状态持续多久 · UPTIME=会话已存活多久 · BUSY=累计工作（working）时长 · 最后活跃=距现在多久";
         out.push_str(&util::truncate_width(legend, term_w));
         out.push('\n');
     }
@@ -3909,7 +3909,7 @@ mod list_table_tests {
     #[test]
     fn column_widths_degrade_gracefully() {
         let headers = [
-            "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "IDLE", "UPTIME", "BUSY", "LAST",
+            "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "IDLE", "UPTIME", "BUSY", "最后活跃",
             "SESSION", "DIR",
         ];
         let body: Vec<Vec<String>> = vec![
