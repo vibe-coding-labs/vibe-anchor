@@ -84,6 +84,17 @@ if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" || -n "${CLAUDECODE:-}" ]]; then
   vc() { _vibe_anchor_wrap "$HOME/.local/bin/vc" "$@"; }
   vibe-anchor() { _vibe_anchor_wrap "$HOME/.local/bin/vibe-anchor" "$@"; }
   vibe-claude() { _vibe_anchor_wrap "$HOME/.local/bin/vibe-claude" "$@"; }
+  vcl() { _vibe_anchor_wrap "$HOME/.local/bin/vcl" "$@"; }
+  vck() { _vibe_anchor_wrap "$HOME/.local/bin/vck" "$@"; }
+  vca() { _vibe_anchor_wrap "$HOME/.local/bin/vca" "$@"; }
+  vcn() { _vibe_anchor_wrap "$HOME/.local/bin/vcn" "$@"; }
+  vcr() { _vibe_anchor_wrap "$HOME/.local/bin/vcr" "$@"; }
+  vcd() { _vibe_anchor_wrap "$HOME/.local/bin/vcd" "$@"; }
+  vcs() { _vibe_anchor_wrap "$HOME/.local/bin/vcs" "$@"; }
+  vcg() { _vibe_anchor_wrap "$HOME/.local/bin/vcg" "$@"; }
+  vcp() { _vibe_anchor_wrap "$HOME/.local/bin/vcp" "$@"; }
+  vcc() { _vibe_anchor_wrap "$HOME/.local/bin/vcc" "$@"; }
+  vce() { _vibe_anchor_wrap "$HOME/.local/bin/vce" "$@"; }
 fi
 
 # bash tab 补全（交互 shell；普通终端与 Claude 子 shell 都生效）
@@ -111,7 +122,9 @@ pub fn install(
         .map_err(|e| format!("创建目录失败 {}：{e}", bin_dir.display()))?;
 
     if link_aliases {
-        for alias in ["va", "vc", "vibe-anchor", "vibe-claude"] {
+        let mut names: Vec<&str> = vec!["va", "vc", "vibe-anchor", "vibe-claude"];
+        names.extend(crate::cli::SHORTCUT_NAMES.iter().copied());
+        for alias in names {
             let dst = bin_dir.join(alias);
             if dst.exists() || std::fs::symlink_metadata(&dst).is_ok() {
                 let meta = std::fs::symlink_metadata(&dst);
@@ -168,7 +181,9 @@ pub fn install(
             .unwrap_or_else(|_| PathBuf::from(home_dir()).join(".local/share"));
         let lazy_dir = xdg.join("bash-completion").join("completions");
         if std::fs::create_dir_all(&lazy_dir).is_ok() {
-            for name in ["vc", "va", "vibe-claude", "vibe-anchor"] {
+            let mut comp_names: Vec<&str> = vec!["vc", "va", "vibe-claude", "vibe-anchor"];
+            comp_names.extend(crate::cli::SHORTCUT_NAMES.iter().copied());
+            for name in comp_names {
                 let p = lazy_dir.join(name);
                 if write_file(&p, include_str!("completion.bash")).is_ok() {
                     let _ = std::fs::set_permissions(

@@ -20,6 +20,7 @@ use clap::Parser;
 fn main() {
     // 裸目标重写必须在 clap 解析之前：`vc <目标>` 等价于 `vc a <目标>`。
     let raw: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let raw = cli::apply_shortcut(raw);
     let cli = cli::Cli::parse_from(cli::normalize_argv(raw));
     let code = commands::dispatch(cli);
     std::process::exit(code);

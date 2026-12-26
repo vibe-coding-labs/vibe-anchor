@@ -158,6 +158,52 @@ _va_complete() {
   COMPREPLY=()
   cur="${COMP_WORDS[COMP_CWORD]}"
   prev="${COMP_WORDS[COMP_CWORD-1]:-}"
+  # 快捷命令名（vck/vcl/...）自带隐式子命令：按 argv0 basename 决定 sub，并把起始扫描位置挪到 0 之后
+  local prog="${COMP_WORDS[0]##*/}"
+  prog="${prog%.exe}"
+  local shortcut_sub=""
+  case "$prog" in
+    vcl) shortcut_sub="l" ;;
+    vck) shortcut_sub="k" ;;
+    vca) shortcut_sub="a" ;;
+    vcn) shortcut_sub="n" ;;
+    vcr) shortcut_sub="r" ;;
+    vcd) shortcut_sub="d" ;;
+    vcs) shortcut_sub="s" ;;
+    vcg) shortcut_sub="g" ;;
+    vcp) shortcut_sub="p" ;;
+    vcc) shortcut_sub="c" ;;
+    vce) shortcut_sub="events" ;;
+  esac
+  if [[ -n "$shortcut_sub" ]]; then
+    local sub="$shortcut_sub" i=0 w
+    # 选项/目标均按该子命令走后续分支
+    case "$prev" in
+      --dir|-d)
+        COMPREPLY=($(compgen -d -- "$cur"))
+        return 0
+        ;;
+    esac
+    if [[ "$sub" == "l" ]]; then
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "--dir -d --all --all-tmux --plain --json -t --tui" -- "$cur"))
+      elif [[ -n "$prev" && "$prev" != -* ]]; then
+        COMPREPLY=($(compgen -d -- "$cur"))
+      fi
+      return 0
+    fi
+    if [[ "$cur" == -* ]]; then
+      COMPREPLY=($(compgen -W "--all --no-hold --release-on-exit --dry-run --lines -n --no-enter --delay --compact --wait --interrupt --yes -y --dry-run --prune-dead --stall-secs --json -t --tui" -- "$cur"))
+    else
+      local _t
+      local -a _cands=()
+      while IFS= read -r _t; do
+        [[ -n "$_t" ]] && _cands+=("$_t")
+      done < <(_va_attach_targets "$cur")
+      COMPREPLY=("${_cands[@]}")
+    fi
+    return 0
+  fi
 
   # 找子命令（第一个非选项词）
   local sub="" i w
@@ -330,4 +376,4 @@ _va_complete() {
 }
 
 # 注册四个命令名（va/vc 可能是 shell function，complete 仍按名字生效）
-complete -F _va_complete va vc vibe-anchor vibe-claude 2>/dev/null || true
+complete -F _va_complete va vc vibe-anchor vibe-claude vcl vck vca vcn vcr vcd vcs vcg vcp vcc vce 2>/dev/null || true

@@ -25,7 +25,7 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 ```bash
 ./install.sh
 # = cargo build --release
-#   + 软链 ~/.local/bin/{va,vibe-anchor,vibe-claude} -> target/release/vibe-anchor
+#   + 软链 ~/.local/bin/{va,vc,vibe-anchor,vibe-claude,vcl,vck,vca,vcn,vcr,vcd,vcs,vcg,vcp,vcc,vce} -> target/release/vibe-anchor
 #   + 写 ~/.local/bin/vibe-anchor-shell.sh 并在 ~/.bashrc source 一行
 #   + 安装并启用 ~/.config/systemd/user/vibe-anchor-ensure.timer
 #   + 运行 va doctor 体检
@@ -85,6 +85,11 @@ cd ~/github/foo
 vibe-claude            # 当前目录只绑定了 1 个会话 → 直接接管；否则进 TUI
 vc vibe-anchor-2       # 直接接管：裸目标等价 attach（也支持 vc 2 / vc <session-id前缀> / vc <目录>）
 vibe-claude a / ls     # 子命令简写：a=attach ls=list n=new r=release d=detach p=prompt c=capture
+vcl                    # = vibe-claude list（快捷命令，install 自动软链）
+vck va-a-1 va-b-2      # = vibe-claude kill（支持一次多个目标）
+vca / vcn / vcr / vcd  # = attach / new / release / detach
+vcs / vcp / vcc / vcg  # = send / prompt / capture / global
+vce                    # = events（可观测性事件日志）
 vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话（list/ensure 每次也会自动静默对账）
 ```
 

@@ -2,6 +2,50 @@
 
 use clap::{Args, CommandFactory, Parser, Subcommand};
 
+/// 快捷命令名（argv0）到子命令的映射：`vck` → `k`、`vcl` → `l` 等。
+/// 安装脚本会把这些名字软链到同一个可执行文件；运行期按自身 basename 自动补上子命令。
+pub fn shortcut_subcommand(prog: &str) -> Option<&'static str> {
+    let base = prog.rsplit('/').next().unwrap_or(prog);
+    let base = base.strip_suffix(".exe").unwrap_or(base);
+    match base {
+        "vcl" => Some("l"),
+        "vck" => Some("k"),
+        "vca" => Some("a"),
+        "vcn" => Some("n"),
+        "vcr" => Some("r"),
+        "vcd" => Some("d"),
+        "vcs" => Some("s"),
+        "vcg" => Some("g"),
+        "vcp" => Some("p"),
+        "vcc" => Some("c"),
+        "vce" => Some("events"),
+        _ => None,
+    }
+}
+
+/// 所有快捷命令名（安装软链 / 补全注册共用）。
+pub const SHORTCUT_NAMES: &[&str] = &[
+    "vcl", "vck", "vca", "vcn", "vcr", "vcd", "vcs", "vcg", "vcp", "vcc", "vce",
+];
+
+/// 若 argv0 是快捷命令名，在 argv 开头（prog 之后）插入对应子命令。
+/// 例如 `vck va-a-1 va-b-2` → `[vck, k, va-a-1, va-b-2]`。
+pub fn apply_shortcut(args: Vec<std::ffi::OsString>) -> Vec<std::ffi::OsString> {
+    if args.is_empty() {
+        return args;
+    }
+    let prog = args[0].to_string_lossy();
+    let Some(sub) = shortcut_subcommand(&prog) else {
+        return args;
+    };
+    let mut out = Vec::with_capacity(args.len() + 1);
+    out.push(args[0].clone());
+    // 用户可能显式写了子命令（vck -- k ... 极少见）——快捷名语义始终先补子命令。
+    out.push(std::ffi::OsString::from(sub));
+    out.extend(args.into_iter().skip(1));
+    out
+}
+
 /// 把「裸目标」重写为隐式 `attach <目标>`：
 ///   只需第一个位置参数不是已知子命令/别名/选项时才重写，
 ///   所以 `vc va-foo-2`、`vc vibe-anchor-2`、`vc 2`、`vc <session-id前缀>` 都等价于 `vc a <...>`。
@@ -525,6 +569,29 @@ mod tests {
             }
             other => panic!("expected kill, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn shortcut_argv0_maps_to_subcommand() {
+        assert_eq!(shortcut_subcommand("/home/u/.local/bin/vcl"), Some("l"));
+        assert_eq!(shortcut_subcommand("vck"), Some("k"));
+        assert_eq!(shortcut_subcommand("vck.exe"), Some("k"));
+        assert_eq!(shortcut_subcommand("/usr/bin/vc"), None);
+        let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+        let a = apply_shortcut(os(&["vck", "va-a-1", "va-b-2"]));
+        assert_eq!(a, os(&["vck", "k", "va-a-1", "va-b-2"]));
+        let b = apply_shortcut(os(&["/home/u/bin/vcl", "--all"]));
+        assert_eq!(b, os(&["/home/u/bin/vcl", "l", "--all"]));
+        // 非快捷名原样返回
+        let c = apply_shortcut(os(&["vc", "va-a-1"]));
+        assert_eq!(c, os(&["vc", "va-a-1"]));
+        // 补完快捷名后，normalize_argv 不应再把它当裸目标改成 attach
+        let d = normalize_argv(apply_shortcut(os(&["vck", "va-a-1"])));
+        assert_eq!(d, os(&["vck", "k", "va-a-1"]));
+        let e = normalize_argv(apply_shortcut(os(&["vcl", "va-a-1"])));
+        assert_eq!(e, os(&["vcl", "l", "va-a-1"]));
     }
 
 }
