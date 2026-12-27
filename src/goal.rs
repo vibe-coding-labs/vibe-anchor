@@ -2204,7 +2204,7 @@ pub(crate) fn compact_prompt(st: &GoalState, now: i64) -> String {
         }
     }
     p.push_str(
-        "规则：一次把当前任务做到可交付并跑通 validate；证据写具体锚点（文件:行号/命令输出）；每完成一条标准 `vibe-anchor goal evidence --criterion N \"说明\"`；全部有证据且 validate 达标后 `vibe-anchor goal achieve`；无法推进则 `vibe-anchor goal block \"原因\"`；详见 `vibe-anchor goal help`（完整指南含自审清单/省 token 规则，本会话首轮已给出）。",
+        "规则：一次把当前任务做到可交付并跑通 validate；证据写具体锚点（文件:行号/命令输出），尽量在回复里用 `<evidence criterion=\"N\" note=\"...\"/>` 标签直接记（0 次 CLI 调用）或一条 `vibe-anchor goal evidence --criterion 1 \"…\" --criterion 2 \"…\"` 批量记；全部标准有证据后**一条 `vibe-anchor goal finish`** 收尾（或 `vibe-anchor goal achieve`；finish 自动补阶段/自动生成 review/跑满 validate 轮数）；无法推进则 `vibe-anchor goal block \"原因\"`；详见 `vibe-anchor goal help`。",
     );
     p
 }
@@ -2409,8 +2409,8 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
     }
     p.push_str(
         "\n【全自动模式 · 完整推进】不要复述计划/询问/等确认；像完整团队一样把当前任务做到可交付：\n\
-调研（读代码/测试/文档，不凭猜）→ 方案（改动点/边界）→ 实现（含错误处理与测试）→ 跑构建/测试看真实输出 → 自审 → 交付（改了什么、验证了什么）。\n\
-质量要求：不能只改一半就 achieve、不能把「应该可以」当验证；有 validate 的任务 achieve 前必须真正通过（goal achieve 会同步再跑，失败被拒）；证据必须具体可复核（文件/行号/命令/真实输出，禁止 done/ok/完成 这类敷衍词）；验收标准不合理时用 `goal block \"原因\"` 说明。\n\
+调研（读代码/测试，不凭猜）→ 方案（改动点/边界）→ 实现（含错误处理与测试）→ 跑构建/测试 → 自审 → 交付。\n\
+质量要求：不能只改一半就 achieve、不能把「应该可以」当验证；有 validate 的任务 achieve 前必须真正通过（goal achieve 会同步再跑）；证据必须具体可复核（文件/行号/命令/真实输出，禁止 done/ok/完成）；验收标准不合理时用 `goal block \"原因\"` 说明。\n\
 【自审清单】（achieve 前逐项打勾，不要跳过）：\n\
 - [ ] 逐条对照上面的验收标准：每条都能指出对应的代码/文件/行号或命令输出，不能拿「测试绿了」代替第 2 条起的具体标准；\n\
 - [ ] 回归检查：改动涉及的调用方/相邻功能/旧行为有没有被破坏（跑全量测试，而不只是新测试）；\n\
@@ -2423,9 +2423,9 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
 - 同一文件不反复整篇读写；改完一次性跑全量测试；\n\
 - 上下文 tokens 超阈值（见下方上下文行）先落证据/achieve 再 `vibe-anchor goal rotate`；证据写「文件:行号 + 命令 + 关键输出摘要」，不贴大段原文。\n\
 结束时（Stop hook 会自动把你带回下一轮，直到达成或预算耗尽）：\n\
-1. 每完成一条验收标准就立即记证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`（validate 通过只自动记 #1 且需连续通过若干轮；#2 起必须逐条给证据）；\n\
-2. 阶段全部通过后才允许 achieve：`vibe-anchor goal phase next \"说明\"` 推进阶段（阶段未走完 achieve 会被拒）；\n\
-3. 每条标准都有证据后：`vibe-anchor goal achieve`；确实无法推进：`vibe-anchor goal block \"阻塞原因\"`；不要输出完成承诺，除非 status 已显示完成。\n",
+1. 记证据尽量用 `<evidence criterion=\"N\" note=\"文件:行号/命令输出\"/>` 标签（Stop hook 自动写入，0 次 CLI 调用）或一条 `goal evidence --criterion 1 \"…\" --criterion 2 \"…\"` 批量记；\n\
+2. 收尾用**一条 `vibe-anchor goal finish`**（自动跑满 validate 轮数/自动补剩余阶段含 review 产物/achieve 推进下一任务）；也可分开 `goal phase next --all` → `goal achieve`；\n\
+3. 无法推进：`vibe-anchor goal block \"阻塞原因\"`；不要输出完成承诺，除非 status 已显示完成。\n",
     );
     p
 }
@@ -3077,56 +3077,85 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
             st.lifecycle
         ));
     }
-    let mut criterion = 0usize;
-    let mut note_parts: Vec<String> = Vec::new();
+    // 解析证据组：每次出现 --criterion N 就开始新的一组；组内的位置参数拼成说明。
+    // 兼容旧写法：`evidence --criterion 1 "说明"` 是只有一组的特例；`evidence "说明"`（无 criterion）也照旧。
+    let mut groups: Vec<(usize, Vec<String>)> = Vec::new();
+    let mut cur_crit: Option<usize> = None;
+    let mut cur_notes: Vec<String> = Vec::new();
     let mut i = 0;
     while i < rest.len() {
         match rest[i].as_str() {
             "--criterion" | "--c" => {
+                if cur_crit.is_some() || !cur_notes.is_empty() {
+                    groups.push((cur_crit.unwrap_or(0), std::mem::take(&mut cur_notes)));
+                    cur_crit = None;
+                }
                 i += 1;
-                criterion = rest
-                    .get(i)
-                    .and_then(|s| s.trim_start_matches('#').parse().ok())
-                    .unwrap_or(0);
+                cur_crit = Some(
+                    rest.get(i)
+                        .and_then(|s| s.trim_start_matches('#').parse().ok())
+                        .unwrap_or(0),
+                );
             }
-            other => note_parts.push(other.to_string()),
+            other => cur_notes.push(other.to_string()),
         }
         i += 1;
     }
-    let note = note_parts.join(" ");
-    if note.trim().is_empty() {
-        return Err("用法：vibe-anchor goal evidence --criterion N \"证据说明\"".into());
+    if cur_crit.is_some() || !cur_notes.is_empty() {
+        groups.push((cur_crit.unwrap_or(0), cur_notes));
+    }
+    if groups.is_empty() {
+        return Err("用法：vibe-anchor goal evidence --criterion N \"证据说明\"（可一次传多组 --criterion N \"说明\"）".into());
     }
     let idx = active_task_index(&st).ok_or("没有正在执行的任务")?;
-    if criterion > st.tasks[idx].criteria.len() && !st.tasks[idx].criteria.is_empty() {
-        return Err(format!(
-            "criterion {} 超出范围（1..={}）",
-            criterion,
-            st.tasks[idx].criteria.len()
-        ));
+    // 先全量校验（原子语义：任何一组不合格则一条都不写入）
+    let mut prepared: Vec<(usize, String)> = Vec::new();
+    for (criterion, parts) in &groups {
+        let note = parts.join(" ").trim().to_string();
+        if note.is_empty() {
+            return Err("用法：vibe-anchor goal evidence --criterion N \"证据说明\"（每组必须带说明）".into());
+        }
+        if *criterion > st.tasks[idx].criteria.len() && !st.tasks[idx].criteria.is_empty() {
+            return Err(format!(
+                "criterion {} 超出范围（1..={}）",
+                criterion,
+                st.tasks[idx].criteria.len()
+            ));
+        }
+        // 同一次调用里前面已准备好的组也要参与查重（避免批量传入重复证据）
+        let mut probe_task = st.tasks[idx].clone();
+        for (pc, pn) in &prepared {
+            probe_task.evidence.push(Evidence {
+                ts: now_secs(),
+                criterion: *pc,
+                note: pn.clone(),
+                auto: false,
+            });
+        }
+        validate_evidence_entry(&probe_task, *criterion, &note, dir)?;
+        prepared.push((*criterion, note));
     }
-    validate_evidence_entry(&st.tasks[idx], criterion, &note, dir)?;
-    st.tasks[idx].evidence.push(Evidence {
-        ts: now_secs(),
-        criterion,
-        note: note.clone(),
-        auto: false,
-    });
     let tid = st.tasks[idx].id.clone();
-    mark_progress(&mut st);
-    push_history(&mut st, "evidence", &format!("{tid} c{criterion}: {note}"));
-    save_state(dir, &st)?;
-    println!(
-        "已记录证据（{}，criterion {}）：{}",
-        st.tasks[idx].id, criterion, note
-    );
-    let miss = missing_anchors(&note, dir);
-    if !miss.is_empty() {
-        println!(
-            "⚠ 证据里提到的文件路径不存在（{}）；如果写错了请用正确路径重新记一条，或确认是规划/已删除路径。",
-            miss.join(", ")
-        );
+    let now = now_secs();
+    for (criterion, note) in &prepared {
+        st.tasks[idx].evidence.push(Evidence {
+            ts: now,
+            criterion: *criterion,
+            note: note.clone(),
+            auto: false,
+        });
+        push_history(&mut st, "evidence", &format!("{tid} c{criterion}: {note}"));
+        println!("已记录证据（{}，criterion {}）：{}", tid, criterion, note);
+        let miss = missing_anchors(note, dir);
+        if !miss.is_empty() {
+            println!(
+                "⚠ 证据里提到的文件路径不存在（{}）；如果写错了请用正确路径重新记一条，或确认是规划/已删除路径。",
+                miss.join(", ")
+            );
+        }
     }
+    mark_progress(&mut st);
+    save_state(dir, &st)?;
     Ok(0)
 }
 
@@ -3337,6 +3366,177 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
     println!(
         "任务 {} 已完成 ✓；下一个任务：{} — {}",
         done_id,
+        st.cursor,
+        st.tasks[active_task_index(&st).unwrap_or(0)].title
+    );
+    Ok(0)
+}
+
+/// 一站式收尾：`goal finish [--note 说明]`。
+/// 一次调用完成：① validate 连续轮数不足时循环跑到达标（任一失败立即返回 Err）；
+/// ② 剩余阶段自动通过（review 缺产物时自动生成 review-<task>.md；verify 仍要求 validate 达标；strict 不放松）；
+/// ③ 证据校验通过后 achieve 并推进下一任务。目标：把每任务 5~8 次管理命令压成 1 次（少几轮大上下文计费）。
+fn cmd_finish(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let note = {
+        let mut parts: Vec<String> = Vec::new();
+        let mut i = 0;
+        let mut after_note = false;
+        while i < rest.len() {
+            if rest[i] == "--note" || rest[i] == "-n" {
+                after_note = true;
+                i += 1;
+                continue;
+            }
+            if after_note || !rest[i].starts_with('-') {
+                parts.push(rest[i].clone());
+            }
+            i += 1;
+        }
+        parts.join(" ")
+    };
+    let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    if st.lifecycle != L_PURSUING {
+        return Err(format!(
+            "goal 当前 lifecycle={}（不是 pursuing），不能 finish；先 `vibe-anchor goal resume`。",
+            st.lifecycle
+        ));
+    }
+    sync_transcript_tokens(&mut st);
+    let idx = active_task_index(&st).ok_or("没有正在执行的任务")?;
+    let tid = st.tasks[idx].id.clone();
+    let now = now_secs();
+
+    // ① validate：循环跑到连续通过 min_validate_rounds_eff 轮；任何一次失败立刻停止并返回错误（不 achieve）
+    let validate = st.tasks[idx].validate.clone();
+    let need = st.tasks[idx].min_validate_rounds_eff();
+    if !validate.is_empty() && !st.tasks[idx].criteria.is_empty() {
+        let mut guard = 0u32;
+        while st.tasks[idx].validate_passes < need {
+            guard += 1;
+            if guard > 16 {
+                return Err(format!("finish：validate 连续通过轮数异常（>{guard}），已中止"));
+            }
+            let (outcome, summary) = apply_validate_run(&mut st.tasks[idx], dir, &validate, now_secs());
+            let passes_now = st.tasks[idx].validate_passes;
+            match outcome {
+                "recorded-c1" => push_history(
+                    &mut st,
+                    "validate-passed",
+                    &format!("{tid}（连续 {passes_now} 轮）自动记 c1：{summary}"),
+                ),
+                "failed" => {
+                    push_history(&mut st, "validate-failed", &format!("{tid}: {summary}"));
+                    let fc = st.tasks[idx].validate_fail_count;
+                    save_state(dir, &st)?;
+                    return Err(format!(
+                        "finish：validate（`{validate}`）未通过（连续失败 {fc} 次），未 achieve。先修好再 finish。输出：{summary}"
+                    ));
+                }
+                _ => {}
+            }
+            // 每跑一轮都落盘，避免中途崩溃丢计数
+            save_state(dir, &st)?;
+        }
+        println!("validate 连续通过 {}/{} 轮 ✓", st.tasks[idx].validate_passes.min(need * 10), need);
+    }
+
+    // ② 剩余阶段自动通过（保持每阶段门控；review 缺产物时自动生成）
+    let mut phase_done: Vec<String> = Vec::new();
+    let mut auto_review = false;
+    let mut guard = 0usize;
+    while let Some(cur) = current_phase_index(&st.tasks[idx]) {
+        guard += 1;
+        if guard > 32 {
+            return Err("finish：阶段推进次数异常（>32），已中止".into());
+        }
+        let cur_name = st.tasks[idx].phases[cur].name.clone();
+        if cur_name == "review" {
+            let rp = goal_dir(dir).join(format!("review-{tid}.md"));
+            if review_state_for(dir, &st.tasks[idx], &tid) == ReviewState::Missing {
+                let _ = std::fs::create_dir_all(goal_dir(dir));
+                let cur_clone = st.tasks[idx].clone();
+                let content = render_review(&st, &cur_clone, dir, &note, now);
+                write_atomic(&rp, &content)?;
+                auto_review = true;
+                push_history(&mut st, "review", &format!("{tid}: （auto）goal finish 自动生成审查产物"));
+            }
+        }
+        if let Some(msg) = phase_gate_check(&st.tasks[idx], &cur_name, &tid, dir, &note) {
+            save_state(dir, &st)?;
+            return Err(format!("finish：阶段 {cur_name} 门控未通过：{msg}"));
+        }
+        let note_final = if note.is_empty() {
+            format!("passed（{}）", phase_requirement(&cur_name))
+        } else {
+            note.clone()
+        };
+        let next = phase_advance(&mut st.tasks[idx], &note_final, now);
+        mark_progress(&mut st);
+        push_history(
+            &mut st,
+            "phase-passed",
+            &format!("{tid} {cur_name} -> {}", next.clone().unwrap_or_else(|| "done".into())),
+        );
+        phase_done.push(cur_name);
+    }
+
+    // ③ 证据与质量门禁
+    let ev_errs = task_evidence_errors(&st.tasks[idx], dir);
+    if !ev_errs.is_empty() {
+        save_state(dir, &st)?;
+        return Err(format!(
+            "finish：阶段与 validate 已完成，但证据未通过质量/去重门禁：{}（用 `goal evidence --criterion N \"...\"` 补齐后再 finish）",
+            ev_errs.join("；")
+        ));
+    }
+    if !task_achieved(&mut st, idx) {
+        let t = &st.tasks[idx];
+        let missing: Vec<String> = t
+            .criteria
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !t.evidence.iter().any(|e| e.criterion == i + 1))
+            .map(|(i, c)| format!("#{} {}", i + 1, c))
+            .collect();
+        save_state(dir, &st)?;
+        return Err(format!(
+            "finish：任务 {} 还不能完成，缺少验收标准证据：{}",
+            t.id,
+            if missing.is_empty() { "需要至少一条证据".to_string() } else { missing.join("；") }
+        ));
+    }
+    let done_id = st.tasks[idx].id.clone();
+    mark_progress(&mut st);
+    push_history(&mut st, "task-achieved", &done_id);
+    println!(
+        "阶段全部通过（{}）{}；任务 {} 已完成 ✓",
+        phase_done.join(" → "),
+        if auto_review { "，review 产物已自动生成" } else { "" },
+        done_id
+    );
+    let next = advance_cursor(&mut st);
+    if !next {
+        st.lifecycle = L_ACHIEVED.into();
+        st.ended_at = Some(now_secs());
+        st.ended_reason = Some("all tasks achieved".into());
+        push_history(&mut st, "achieved", "");
+        save_state(dir, &st)?;
+        let now = now_secs();
+        let rp = write_report(dir, &st, now).ok();
+        let retro_path = goal_dir(dir).join("retro.md");
+        let _ = write_atomic(&retro_path, &render_retro(&st, now));
+        push_history(&mut st, "retro", &retro_path.display().to_string());
+        let _ = save_state(dir, &st);
+        println!("🎉 全部任务完成，goal 达成（achieved）：{}", st.goal_id);
+        if let Some(p) = rp {
+            println!("交付报告：{}", p.display());
+        }
+        println!("复盘记录：{}", retro_path.display());
+        return Ok(0);
+    }
+    save_state(dir, &st)?;
+    println!(
+        "下一个任务：{} — {}",
         st.cursor,
         st.tasks[active_task_index(&st).unwrap_or(0)].title
     );
@@ -4177,7 +4377,68 @@ fn cmd_phase(dir: &Path, rest: &[String]) -> Result<i32, String> {
             Ok(0)
         }
         "next" | "pass" => {
-            let note = rest.get(1..).map(|r| r.join(" ")).unwrap_or_default();
+            let all_flag = rest.iter().any(|a| a == "--all");
+            let note = rest
+                .get(1..)
+                .map(|r| {
+                    r.iter()
+                        .filter(|x| x.as_str() != "--all")
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
+                .unwrap_or_default();
+            if current_phase_index(&st.tasks[idx]).is_none() {
+                return Err(format!("任务 {tid} 所有阶段已完成，无需再 phase next"));
+            }
+            if all_flag {
+                let mut done: Vec<String> = Vec::new();
+                let mut auto_review = false;
+                let mut guard = 0usize;
+                while let Some(cur) = current_phase_index(&st.tasks[idx]) {
+                    guard += 1;
+                    if guard > 32 {
+                        return Err("phase next --all 推进次数异常（>32），已中止".into());
+                    }
+                    let cur_name = st.tasks[idx].phases[cur].name.clone();
+                    // review 阶段缺产物时自动生成（--all 一站式收尾，省掉额外一次 goal review 往返）
+                    if cur_name == "review" {
+                        let rp = goal_dir(dir).join(format!("review-{tid}.md"));
+                        if review_state_for(dir, &st.tasks[idx], &tid) == ReviewState::Missing {
+                            let _ = std::fs::create_dir_all(goal_dir(dir));
+                            let cur_clone = st.tasks[idx].clone();
+                            let content = render_review(&st, &cur_clone, dir, &note, now);
+                            write_atomic(&rp, &content)?;
+                            auto_review = true;
+                            push_history(&mut st, "review", &format!("{tid}: （auto）phase next --all 自动生成审查产物"));
+                        }
+                    }
+                    if let Some(msg) = phase_gate_check(&st.tasks[idx], &cur_name, &tid, dir, &note) {
+                        return Err(format!("阶段 {cur_name} 门控未通过：{msg}"));
+                    }
+                    let note_final = if note.is_empty() {
+                        format!("passed（{}）", phase_requirement(&cur_name))
+                    } else {
+                        note.clone()
+                    };
+                    let next = phase_advance(&mut st.tasks[idx], &note_final, now);
+                    mark_progress(&mut st);
+                    push_history(
+                        &mut st,
+                        "phase-passed",
+                        &format!("{tid} {cur_name} -> {}", next.clone().unwrap_or_else(|| "done".into())),
+                    );
+                    done.push(cur_name.clone());
+                }
+                save_state(dir, &st)?;
+                println!(
+                    "任务 {tid} 阶段全部通过 ✓（{}）；{}",
+                    done.join(" → "),
+                    if auto_review { "review 产物已自动生成；" } else { "" }
+                );
+                println!("全部阶段完成，可以 `vibe-anchor goal achieve`（或 `vibe-anchor goal finish` 一站式收尾）。");
+                return Ok(0);
+            }
             let cur = current_phase_index(&st.tasks[idx]).ok_or("所有阶段已完成")?;
             let cur_name = st.tasks[idx].phases[cur].name.clone();
             let cur_req = phase_requirement(&cur_name);
@@ -6587,7 +6848,9 @@ fn help_text() -> &'static str {
   /vibe-goal start [--turns N] [--tokens N] [--minutes N]
                                  开始执行（pursuing），Stop hook 自动续跑；无参数=不设上限
   /vibe-goal status | current   查看计划/预算/当前任务/验收标准覆盖（带上下文/rotate 体检）
-  /vibe-goal evidence --criterion N "说明"   为验收标准记录证据（需真实锚点：文件/命令/输出；拒绝敷衍与重复，auto 证据带标记）
+  /vibe-goal evidence --criterion N "说明" [--criterion M "说明2"]   为验收标准记录证据（可一次多组；需真实锚点；拒绝敷衍与重复）
+  /vibe-goal finish [--note 说明]   一站式收尾：自动跑满 validate 连续轮数 → 自动过剩余阶段（含自动生成 review 产物）→ achieve 推进下一任务
+  /vibe-goal phase next --all [说明]   一次通过所有剩余阶段（review 缺产物自动生成；verify 仍要求 validate 通过）
   /vibe-goal achieve            当前任务验收通过（每条标准都要有证据），切到下一任务
   /vibe-goal block "原因"       当前任务阻塞，切到下一任务或结束
   /vibe-goal pause | resume [--dir D]   暂停 / 恢复（--dir 在非当前目录上操作）
@@ -6611,7 +6874,7 @@ fn help_text() -> &'static str {
       [--methodology tdd|debug|refactor|review|standard|light] [--phases "a;;b;;c"] [--kind feat|fix|docs|...] [--risk low|medium|high]
   vibe-anchor goal approve
   vibe-anchor goal start --turns 100 --tokens 5000000 --minutes 240
-  vibe-anchor goal status | current | evidence ... | achieve | block ... | pause | resume | extend ... | abandon | clear
+  vibe-anchor goal status | current | evidence ... | finish | achieve | block ... | pause | resume | extend ... | abandon | clear
   vibe-anchor goal phase list|next|note|skip|reset | review | retro | verify | audit | insights [--json] [--top N]
   vibe-anchor goal hook          （Stop hook 入口，由 Claude Code 调用）
   vibe-anchor goal install       （安装 /vibe-goal 斜线命令 + Stop hook 到 ~/.claude）
@@ -6645,7 +6908,10 @@ Token 成本控制（三层）：
      auto_compact_window 可改，0 关闭，[env] 已显式设置不覆盖）——本机实测未配时上下文涨到 500k、349 轮平均 293k、
      cache_read 1.02 亿；提前压缩把每轮上下文控制在阈值内；
   3) goal start 上下文体检：当前 transcript 上下文超阈值时打印 ⚠ 告警建议先 rotate/新开会话；rotate 被拒
-     （有人连接/hold）时明确「不要重试，继续当前任务，分离后再 rotate」，避免重复白烧一轮。
+     （有人连接/hold）时明确「不要重试，继续当前任务，分离后再 rotate」，避免重复白烧一轮；
+  4) 管理命令批量收尾：实测上一轮 44 个模型轮次里 17 轮（38% 上下文）全是纯管理命令（phase next 21 次/
+     achieve 7 次/evidence 5 次/review 2 次）。现在用 `<evidence .../>` 标签或批量 evidence、`goal phase next --all`、
+     `goal finish` 把每任务收尾压成 1~2 次调用（少烧几轮大上下文）。
 validate 门禁：连续通过 min_validate_rounds（默认 2；strict 3/light 1）轮才允许 achieve（人工与 hook 自动验收同门槛）；
   validate 默认超时 120s（GOAL_VALIDATE_TIMEOUT 可覆盖，超时杀进程组按失败算），失败把末尾错误输出记入
   last_validate_error 并在续跑提示显示；Stop hook 安装 timeout 130s（旧 15s 会误杀慢测试，install 自动升级）。
@@ -6698,7 +6964,7 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
     let mutating = matches!(
         sub,
         "plan" | "task-add" | "task" | "task-rm" | "task-remove" | "approve" | "start"
-            | "evidence" | "ev" | "achieve" | "block" | "pause" | "resume" | "phase" | "ph"
+            | "evidence" | "ev" | "achieve" | "finish" | "block" | "pause" | "resume" | "phase" | "ph"
             | "review" | "rv" | "retro" | "ret" | "extend" | "abandon" | "clear" | "rotate"
     );
     if mutating {
@@ -6736,6 +7002,7 @@ fn run_locked(dir: &Path, sub: &str, rest: &[String]) -> Result<i32, String> {
         }
         "evidence" | "ev" => cmd_evidence(dir, rest),
         "achieve" => cmd_achieve(dir, rest),
+        "finish" => cmd_finish(dir, rest),
         "block" => cmd_block(dir, rest),
         "pause" => {
             let d = take_dir_arg(rest)?;
@@ -7853,6 +8120,131 @@ mod tests {
         let compact = compact_prompt(&st, 1000);
         assert!(compact.contains("被拒=有人连接/hold，不要重试"), "{compact}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finish_and_batch_evidence_end_to_end() {
+        // 在临时 git 目录里走完整 goal 生命周期：plan → task-add → start →
+        // 批量 evidence（多条 --criterion）→ finish（自动补阶段/自动生成 review/跑满 validate 轮数/achieve）
+        let dir = std::env::temp_dir().join(format!("va-goal-finish-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let git = |args: &[&str]| {
+            let _ = std::process::Command::new("git").args(args).current_dir(&dir).output();
+        };
+        git(&["init", "-q", "."]);
+        git(&["config", "user.email", "t@t"]);
+        git(&["config", "user.name", "t"]);
+        std::fs::write(dir.join("a.txt"), "one\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        let pre = std::env::temp_dir().join(format!("va-goal-finish-proj-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&pre);
+        // 用独立子目录承接 state，避免修改上面 git 目录的文件指纹（a.txt 保持干净）
+        std::fs::create_dir_all(pre.join(".vibe-anchor")).unwrap();
+        let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(run(&dir, &v(&["plan", "finish e2e", "--force"])).unwrap(), 0);
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "task-add", "--title", "实现 X", "--criteria", "标准一;;标准二",
+                    "--validate", "true", "--methodology", "standard", "--kind", "feat", "--risk", "low",
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(run(&dir, &v(&["start", "--turns", "10"])).unwrap(), 0);
+        // 批量 evidence：一次调用两条 --criterion
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "evidence", "--criterion", "1", "src/a.rs:1 实现并 cargo test 通过",
+                    "--criterion", "2", "src/a.txt:1 实测 exit 0",
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        let st = load_state(&dir).unwrap();
+        assert_eq!(st.tasks[0].evidence.len(), 2, "两条证据一次写入");
+        assert_eq!(st.tasks[0].evidence[0].criterion, 1);
+        assert_eq!(st.tasks[0].evidence[1].criterion, 2);
+        // 批量里含重复证据：整批拒绝（原子语义，不写任何一条）
+        let dup = run(&dir, &v(&["evidence", "--criterion", "1", "src/a.rs:1 实现并 cargo test 通过"]));
+        assert!(dup.is_err(), "重复证据应被拒: {dup:?}");
+        assert_eq!(load_state(&dir).unwrap().tasks[0].evidence.len(), 2);
+        // finish：阶段未走完、validate 0/1 → 自动跑 validate、自动推进阶段（含 review 自动产物）、achieve
+        assert_eq!(run(&dir, &v(&["finish", "--note", "approve：验收通过"])).unwrap(), 0);
+        let st = load_state(&dir).unwrap();
+        assert_eq!(st.lifecycle, L_ACHIEVED, "finish 后 goal 应达成");
+        assert!(st.tasks[0].phases.iter().all(|p| p.status_eff() == "passed"), "阶段应全部通过: {}", render_phases_line(&st.tasks[0]));
+        assert!(st.tasks[0].validate_passes >= 1, "validate 应自动跑满轮数");
+        assert!(goal_dir(&dir).join("review-T1.md").exists(), "review 产物应自动生成");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&pre);
+    }
+
+    #[test]
+    fn phase_next_all_advances_and_respects_gates() {
+        // 纯状态验证：phase next --all 走完所有阶段；verify 门控在 validate 未通过时拒绝
+        let dir = std::env::temp_dir().join(format!("va-goal-phaseall-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
+        assert_eq!(run(&dir, &v(&["plan", "phase all", "--force"])).unwrap(), 0);
+        assert_eq!(
+            run(
+                &dir,
+                &v(&[
+                    "task-add", "--title", "t", "--criteria", "c1", "--validate", "true",
+                    "--methodology", "light", "--kind", "feat", "--risk", "low",
+                ])
+            )
+            .unwrap(),
+            0
+        );
+        assert_eq!(run(&dir, &v(&["start"])).unwrap(), 0);
+        // light 模板：implement → verify；validate 未通过前 verify 应该被门控拦住
+        let blocked = run(&dir, &v(&["phase", "next", "--all"]));
+        assert!(blocked.is_err(), "verify 门控应拦住（validate 尚未通过）: {blocked:?}");
+        // 跑一次 validate（apply_validate_run 通过 true）后再 --all 应成功
+        let mut st = load_state(&dir).unwrap();
+        let idx = active_task_index(&st).unwrap();
+        apply_validate_run(&mut st.tasks[idx], &dir, "true", 1);
+        st.tasks[idx].validate_passes = 1;
+        save_state(&dir, &st).unwrap();
+        assert_eq!(run(&dir, &v(&["phase", "next", "--all"])).unwrap(), 0);
+        let st = load_state(&dir).unwrap();
+        assert!(phases_done(&st.tasks[0]), "全部阶段应通过: {}", render_phases_line(&st.tasks[0]));
+        // 全部完成后再 --all 报错
+        let again = run(&dir, &v(&["phase", "next", "--all"]));
+        assert!(again.is_err(), "无可推进阶段应报错: {again:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+        // 空备注时使用阶段要求作为备注
+    #[test]
+    fn prompts_guide_batch_finish_and_tag_evidence() {
+        let st = state_with(task_with_criteria(2, 2));
+        let cp = compact_prompt(&st, 1000);
+        assert!(cp.contains("goal finish"), "{cp}");
+        assert!(cp.contains("<evidence criterion="), "紧凑提示应引导标签证据：{cp}");
+        assert!(cp.contains("--criterion 2"), "紧凑提示应提示批量 evidence：{cp}");
+        assert!(cp.contains("goal achieve"), "{cp}");
+        let full = continuation_prompt(&st, 1000);
+        assert!(full.contains("goal finish"), "{full}");
+        assert!(full.contains("phase next --all"), "{full}");
+        assert!(full.contains("<evidence criterion="), "{full}");
+        let h = help_text();
+        assert!(h.contains("goal finish"), "help 应含 finish");
+        assert!(h.contains("phase next --all"), "help 应含 phase next --all");
+        assert!(h.contains("管理命令批量收尾"), "help 应说明第四层节流");
+        let r = include_str!("../README.md");
+        assert!(r.contains("管理命令批量收尾"), "README 应含第四层说明");
+        assert!(r.contains("goal finish"), "README 应含 finish");
     }
 
     #[test]
