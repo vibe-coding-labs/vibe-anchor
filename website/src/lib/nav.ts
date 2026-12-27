@@ -1,4 +1,5 @@
 // 页面导航：单一数据源。顶部主导航（分组，≤7 项）、侧边目录、移动端菜单全部从这里派生。
+// 叙事线：为什么（问题）→ 怎么解决（原理 + 产品演示）→ Goal 闭环 → 能力 → 上手 → FAQ。
 
 export interface NavChild {
   id: string;
@@ -18,46 +19,33 @@ export const NAV_GROUPS: NavGroup[] = [
   {
     label: '为什么',
     href: '#problem',
-    children: [{ id: 'problem', label: '解决什么' }],
+    children: [{ id: 'problem', label: '解决什么问题' }],
   },
   {
-    label: '核心能力',
-    href: '#capabilities',
+    label: '怎么解决',
+    href: '#how',
     children: [
-      { id: 'capabilities', label: '核心能力' },
-      { id: 'architecture', label: '架构' },
-      { id: 'usecases', label: '使用场景' },
+      { id: 'how', label: '锚定原理' },
+      { id: 'demo', label: '产品演示' },
     ],
   },
   {
     label: 'Goal 闭环',
     href: '#goal',
-    children: [
-      { id: 'goal', label: 'Goal 闭环' },
-      { id: 'methodology', label: '方法论 & 分级' },
-    ],
+    children: [{ id: 'goal', label: 'Goal 自动闭环' }],
   },
   {
-    label: '生态',
-    href: '#tools',
-    children: [
-      { id: 'tools', label: '支持的工具' },
-      { id: 'compare', label: '价值对比' },
-      { id: 'matrix', label: '功能矩阵' },
-    ],
+    label: '能力',
+    href: '#capabilities',
+    children: [{ id: 'capabilities', label: '能力与命令' }],
   },
   {
     label: '上手',
     href: '#quickstart',
     children: [
       { id: 'quickstart', label: '快速开始' },
-      { id: 'cheatsheet', label: '命令速查' },
+      { id: 'faq', label: '常见问题' },
     ],
-  },
-  {
-    label: 'FAQ',
-    href: '#faq',
-    children: [{ id: 'faq', label: '常见问题' }],
   },
 ];
 

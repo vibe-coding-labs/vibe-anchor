@@ -3,10 +3,10 @@ export default function Footer() {
     <footer className="site-footer">
       <div className="site-footer-inner">
         <span>
-          <strong style={{ color: 'var(--ink)' }}>vibe-anchor</strong> — 把 AI 编程会话锚在 tmux 里，断线不丢、越夜越稳。
+          <strong>vibe-anchor</strong> — 把 AI 编程会话锚在 tmux 里，断线不丢、越夜越稳。
         </span>
         <span style={{ display: 'inline-flex', gap: 16, flexWrap: 'wrap' }}>
-          <a href="https://github.com/vibe-coding-labs/vibe-anchor" target="_blank" rel="noreferrer" style={{ color: 'var(--cyan-soft)' }}>
+          <a href="https://github.com/vibe-coding-labs/vibe-anchor" target="_blank" rel="noreferrer">
             GitHub 仓库
           </a>
           <span>v0.1.0</span>

@@ -8,10 +8,7 @@ import sys
 from playwright.async_api import async_playwright
 
 URL = sys.argv[1] if len(sys.argv) > 1 else "http://127.0.0.1:41734/vibe-anchor/"
-EXPECT_SECTIONS = [
-    "problem", "capabilities", "architecture", "usecases", "goal", "methodology",
-    "tools", "compare", "matrix", "quickstart", "cheatsheet", "faq",
-]
+EXPECT_SECTIONS = ["problem", "how", "demo", "goal", "capabilities", "quickstart", "faq"]
 GITHUB_API = "https://api.github.com/repos/vibe-coding-labs/vibe-anchor"
 REPO_URL = "https://github.com/vibe-coding-labs/vibe-anchor"
 CACHE_KEY = "va:github-stars:vibe-coding-labs/vibe-anchor"
@@ -205,7 +202,7 @@ async def check_nav(browser, origin) -> bool:
         print("  [nav] 桌面端应显示主导航并隐藏汉堡按钮:", d)
         ok = False
     expected_hrefs = set(d["sideChildren"])
-    if "#architecture" not in expected_hrefs or "#cheatsheet" not in expected_hrefs:
+    if "#how" not in expected_hrefs or "#demo" not in expected_hrefs or "#faq" not in expected_hrefs:
         print("  [nav] 侧边目录缺子区块:", sorted(expected_hrefs))
         ok = False
     # 点一个分组链接：滚动到对应区块并高亮
@@ -265,11 +262,11 @@ async def check_nav(browser, origin) -> bool:
             };
         }"""
     )
-    if not opened["panel"] or opened["expanded"] != "true" or opened["groups"] < 4 or opened["children"] < 8 or opened["overflow"] != 0:
+    if not opened["panel"] or opened["expanded"] != "true" or opened["groups"] < 4 or opened["children"] < 7 or opened["overflow"] != 0:
         print("  [nav mobile] 展开态异常:", opened)
         ok = False
     # 跳到架构区块
-    await mp.click('.mobile-nav-children a[href="#architecture"]')
+    await mp.click('.mobile-nav-children a[href="#demo"]')
     await mp.wait_for_timeout(900)
     after = await mp.evaluate(
         """() => ({
@@ -278,7 +275,7 @@ async def check_nav(browser, origin) -> bool:
             overflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
         })"""
     )
-    if after["hash"] != "#architecture" or after["panel"] or after["overflow"] != 0:
+    if after["hash"] != "#demo" or after["panel"] or after["overflow"] != 0:
         print("  [nav mobile] 点击跳转后未收起/溢出:", after)
         ok = False
     # 再展开后 Esc 收起
@@ -351,7 +348,7 @@ async def main() -> int:
                 or errs
                 or ext
                 or missing
-                or anims < 3
+                or anims < 2
                 or canvas_n < 3
                 or ready_n < 3
                 or fallback_n > 0

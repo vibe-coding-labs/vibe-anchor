@@ -8,7 +8,7 @@ export default function Goal3D({ className = '' }: { className?: string }) {
     <Scene3D
       build={build}
       className={`goal-3d ${className}`}
-      ariaLabel="3D 演示：Goal 闭环轨道上的 4 个任务节点（阶段门控 / validate 连续轮次 / 证据 / achieve）依次点亮，未通过的门显示红色屏障，全部通过时粒子上升"
+      ariaLabel="3D 产品演示：Goal 闭环水平门控流水线——阶段门控 → validate 连续 2/2 轮 → 证据 → achieve 四张任务卡依次点亮，未通过的门是红色屏障，全部通过后状态变为 achieved ✓ 并出现上升粒子"
       fallback="当前浏览器未启用 WebGL，Goal 闭环演示已降级。"
     />
   );

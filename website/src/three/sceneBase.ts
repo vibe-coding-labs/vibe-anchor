@@ -34,6 +34,8 @@ export interface SceneDef {
   fov?: number;
   /** 背景色（null = 透明，露出 CSS 背景） */
   background?: number | null;
+  /** 场景需要完整可见的世界尺寸（宽, 高）；窄容器（手机竖屏）下自动拉远相机避免裁切 */
+  fit?: { width: number; height: number } | ((w: number) => { width: number; height: number });
 }
 
 export interface SceneHandle {
@@ -95,12 +97,26 @@ export function createScene(host: HTMLElement, def: SceneDef): SceneHandle {
   let last = performance.now();
   let disposed = false;
 
+  // 相机基准位置：fit 场景在窄容器下自动拉远，保证整幅内容始终完整可见
+  const basePos = camera.position.clone();
+  const baseDir = basePos.clone().sub(new THREE.Vector3(...look)).normalize();
+  const baseDist = basePos.clone().sub(new THREE.Vector3(...look)).length();
   const resize = () => {
     const w = host.clientWidth || width;
     const h = host.clientHeight || height;
     if (w === 0 || h === 0) return;
     renderer.setSize(w, h, false);
     camera.aspect = w / h;
+    let dist = baseDist;
+    if (def.fit) {
+      const fit = typeof def.fit === 'function' ? def.fit(w) : def.fit;
+      const vHalf = (camera.fov * Math.PI) / 360;
+      const hHalf = Math.atan(Math.tan(vHalf) * camera.aspect);
+      const needW = fit.width / 2 / Math.tan(hHalf);
+      const needH = fit.height / 2 / Math.tan(vHalf);
+      dist = Math.max(baseDist, needW, needH);
+    }
+    camera.position.copy(new THREE.Vector3(...look)).addScaledVector(baseDir, dist);
     camera.updateProjectionMatrix();
     ctx.width = w;
     ctx.height = h;

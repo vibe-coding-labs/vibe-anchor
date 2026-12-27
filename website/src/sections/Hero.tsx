@@ -19,26 +19,28 @@ export default function Hero() {
       <div className="hero-inner">
         <div>
           <span className="hero-badge">
-            <span className="dot" style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--green)', display: 'inline-block' }} />
-            极客自用 · Rust 单文件 CLI · 零运行时依赖
+            <span className="dot" />
+            Rust 单文件 CLI · 零运行时依赖 · 本地运行
           </span>
           <h1>
+            SSH 断了，
+            <br />
             AI 编程会话
             <br />
-            挂在 tmux 里，
-            <br />
-            <em>断线不丢，越夜越稳</em>
+            <em>还在跑</em>
           </h1>
           <p className="hero-sub">
-            SSH 断了、电脑合盖、终端关了——Claude Code / Codex / OpenCode 的会话照常 7×24 在独立 tmux server
-            里跑。随时接管、随时交还；内置 goal 模式让 AI 按预算自动推进、按证据验收、按方法论门控交付。
+            在终端里跑 Claude Code / Codex / OpenCode，SSH 一断、终端一关，正在干的回合就没了；
+            十几个目录的会话也管不过来。
+            vibe-anchor 把会话<b>锚定在独立 tmux server</b> 里——终端只是可随时进出的客户端，
+            断线照常跑；一张表看清全部会话，随时接管、离开自动交还，长任务有 goal 闭环按证据验收。
           </p>
           <div className="hero-cta">
             <Button type="primary" size="large" onClick={copy}>
               复制安装命令
             </Button>
-            <Button size="large" href="#goal">
-              看 Goal 怎么自动闭环
+            <Button size="large" href="#how">
+              看怎么解决
             </Button>
           </div>
           <div className="cmd-box">
@@ -47,10 +49,10 @@ export default function Hero() {
             <span className="cmd-note">Rust 单文件 · 依赖系统 tmux</span>
           </div>
           <div className="hero-meta">
-            <span><i className="dot" /> 独立 tmux socket（va）</span>
-            <span><i className="dot" /> 多会话 / TUI 列表</span>
-            <span><i className="dot" /> Goal 自动续跑 + 证据验收</span>
-            <span><i className="dot" /> 支持 Claude Code · Codex · OpenCode</span>
+            <span><i className="dot" /> 断线 / 合盖会话照常跑</span>
+            <span><i className="dot" /> 多会话一表总览（vc list）</span>
+            <span><i className="dot" /> 接管即 hold，离开自动交还</span>
+            <span><i className="dot" /> Goal 闭环按证据验收</span>
           </div>
         </div>
         <div className="hero-visual">

@@ -1,344 +1,359 @@
 /**
- * 首屏 3D 等距场景：锚点（anchor）装置 + 悬浮终端屏幕 + 数据流粒子。
+ * 首屏 3D：vibe-anchor 的结构图（不是装饰动画）。
  *
- * 叙事：vibe-anchor 把多个 AI 会话"锚"在中央的 tmux server 上——
- * 屏幕围绕锚点悬浮，状态在 working / idle / retrying 之间切换；
- * 数据粒子沿曲线从锚流向各屏幕，表示会话持续运行。
+ * 从左到右三层，全部带真实标签：
+ *   你的终端（SSH / mosh / 本地）  ──attach/detach──▶  独立 tmux server（tmux -L va）
+ *                                                    └──▶ 3 个锚定会话（真实会话名 + 状态）
  *
- * 全部用基础几何 + CanvasTexture 现场绘制，不加载任何外部模型/贴图。
+ * 循环动画：连接 → 运行 → SSH 断线（连接变红、终端变灰，但 tmux server 和会话卡原样继续转）
+ *          → 重连（恢复流动）。每一步直接对应产品「断线不丢」的机制。
  */
 import * as THREE from 'three';
-import { RoundedBoxGeometry } from 'three/examples/jsm/geometries/RoundedBoxGeometry.js';
-import type { SceneDef, SceneContext } from './sceneBase';
+import type { SceneContext, SceneDef } from './sceneBase';
+import { MONO, PALETTE, SANS, drawDot, makePanel, makePillTexture, makeTexture, roundRect } from './canvas';
 
-const SANS =
-  '-apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", "Helvetica Neue", sans-serif';
-const MONO = '"SF Mono", "JetBrains Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace';
+const SESSIONS = [
+  { name: 'va-vibe-anchor-2', state: 'working', color: PALETTE.working, label: '运行中' },
+  { name: 'va-api-server-1', state: 'idle', color: PALETTE.idle, label: '等待指令' },
+  { name: 'va-data-etl-3', state: 'retrying', color: PALETTE.retrying, label: 'API 重试' },
+] as const;
 
-const STATES = [
-  { name: 'working', color: '#f59e0b', label: '运行中', session: 'va-vibe-anchor-2', launcher: 'claude' },
-  { name: 'working', color: '#f59e0b', label: '运行中', session: 'va-kernel-1', launcher: 'cc-agent' },
-  { name: 'idle', color: '#34d399', label: '等待指令', session: 'va-api-gateway-1', launcher: 'codex' },
-  { name: 'retrying', color: '#a78bfa', label: 'API 重试中', session: 'va-etl-pipeline-3', launcher: 'opencode' },
-  { name: 'idle', color: '#34d399', label: '等待指令', session: 'va-docs-site-1', launcher: 'claude' },
-  { name: 'working', color: '#f59e0b', label: '运行中', session: 'va-agent-runner-4', launcher: 'gemini' },
-];
-
-function makeScreenCanvas(stateIdx: number): HTMLCanvasElement {
-  const w = 512;
-  const h = 320;
-  const c = document.createElement('canvas');
-  c.width = w;
-  c.height = h;
-  const ctx = c.getContext('2d')!;
-  const st = STATES[stateIdx % STATES.length];
-  // 背景
-  const g = ctx.createLinearGradient(0, 0, 0, h);
-  g.addColorStop(0, '#0b1219');
-  g.addColorStop(1, '#070b10');
-  ctx.fillStyle = g;
-  ctx.fillRect(0, 0, w, h);
-  // 顶部栏
-  ctx.fillStyle = '#121c27';
-  ctx.fillRect(0, 0, w, 44);
-  ctx.fillStyle = '#2a3b50';
-  ctx.beginPath();
-  ctx.arc(26, 22, 7, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#e6edf5';
-  ctx.font = `bold 18px ${SANS}`;
-  ctx.fillText('vibe-anchor', 44, 29);
-  ctx.fillStyle = '#7f93a8';
-  ctx.font = `12px ${MONO}`;
-  ctx.fillText('tmux -L va', w - 116, 28);
-
-  // 会话行
-  ctx.font = `13px ${MONO}`;
-  for (let i = 0; i < 5; i++) {
-    const y = 74 + i * 44;
-    const s = STATES[(stateIdx + i) % STATES.length];
-    ctx.fillStyle = i === 0 ? '#0f1b27' : 'transparent';
-    if (i === 0) {
-      ctx.beginPath();
-      ctx.roundRect(14, y - 22, w - 28, 38, 8);
-      ctx.fill();
-    }
-    ctx.fillStyle = s.color;
-    ctx.beginPath();
-    ctx.arc(30, y - 3, 5, 0, Math.PI * 2);
+function drawTerminalCanvas(connected: boolean): THREE.CanvasTexture {
+  return makeTexture(560, 520, (ctx, w, h) => {
+    ctx.clearRect(0, 0, w, h);
+    // 卡片底
+    roundRect(ctx, 8, 8, w - 16, h - 16, 28);
+    ctx.fillStyle = PALETTE.card;
     ctx.fill();
-    ctx.fillStyle = '#c9d6e4';
-    ctx.fillText(s.session.padEnd(22).slice(0, 22), 46, y + 2);
-    ctx.fillStyle = '#6f8399';
-    ctx.fillText(s.launcher, 310, y + 2);
-    ctx.fillStyle = s.color;
-    ctx.fillText(s.label, 386, y + 2);
-  }
-  // 底部状态栏
-  ctx.fillStyle = '#121c27';
-  ctx.fillRect(0, h - 34, w, 34);
-  ctx.fillStyle = st.color;
-  ctx.beginPath();
-  ctx.arc(24, h - 17, 5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#93a4b8';
-  ctx.font = `12px ${MONO}`;
-  ctx.fillText(`${st.name} · ${st.label} · ${st.session}`, 38, h - 12);
-  ctx.fillStyle = '#38bdf8';
-  ctx.fillText('▸ auto', w - 76, h - 12);
-  return c;
+    ctx.lineWidth = connected ? 4 : 5;
+    ctx.strokeStyle = connected ? PALETTE.ink : PALETTE.red;
+    ctx.stroke();
+    // 顶栏
+    ctx.fillStyle = connected ? PALETTE.ink : PALETTE.red;
+    ctx.fillRect(8, 8, w - 16, 74);
+    ctx.fillStyle = '#ffffff';
+    ctx.font = `800 32px ${SANS}`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText('你的终端', 34, 47);
+    ctx.font = `700 22px ${MONO}`;
+    ctx.textAlign = 'right';
+    ctx.fillText('SSH / mosh / 本地', w - 34, 47);
+    ctx.textAlign = 'left';
+    // 终端内容
+    ctx.font = `26px ${MONO}`;
+    const lines = connected
+      ? [
+          { t: '$ ssh dev@host', c: PALETTE.muted },
+          { t: '$ vc new claude', c: PALETTE.ink },
+          { t: '$ vc list', c: PALETTE.ink },
+        ]
+      : [
+          { t: '$ ssh dev@host', c: PALETTE.muted },
+          { t: 'Connection to host closed.', c: PALETTE.red },
+          { t: 'by remote host (network down)', c: PALETTE.red },
+        ];
+    lines.forEach((ln, i) => {
+      ctx.fillStyle = ln.c;
+      ctx.fillText(ln.t, 36, 156 + i * 58);
+    });
+    // 光标
+    if (connected) {
+      ctx.fillStyle = PALETTE.brand;
+      ctx.fillRect(36, 300, 14, 30);
+    }
+    // 底部状态
+    ctx.font = `700 26px ${SANS}`;
+    ctx.fillStyle = connected ? PALETTE.green : PALETTE.red;
+    drawDot(ctx, 46, h - 74, 12, connected ? PALETTE.green : PALETTE.red);
+    ctx.fillText(connected ? 'SSH 已连接' : 'SSH 已断开 — 会话在机器上照常跑', 74, h - 70);
+  });
 }
 
-function makeLabelCanvas(text: string, sub: string, color: string): HTMLCanvasElement {
-  const c = document.createElement('canvas');
-  c.width = 512;
-  c.height = 96;
-  const ctx = c.getContext('2d')!;
-  ctx.clearRect(0, 0, 512, 96);
-  ctx.fillStyle = 'rgba(10,16,22,0.82)';
-  ctx.beginPath();
-  ctx.roundRect(6, 12, 500, 72, 16);
-  ctx.fill();
-  ctx.strokeStyle = color;
-  ctx.lineWidth = 2;
-  ctx.stroke();
-  ctx.fillStyle = color;
-  ctx.beginPath();
-  ctx.arc(38, 48, 8, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = '#e6edf5';
-  ctx.font = `bold 24px ${SANS}`;
-  ctx.fillText(text, 60, 46);
-  ctx.fillStyle = '#8696aa';
-  ctx.font = `15px ${MONO}`;
-  ctx.fillText(sub, 60, 70);
-  return c;
+function drawServerCanvas(connected: boolean): THREE.CanvasTexture {
+  return makeTexture(600, 620, (ctx, w, h) => {
+    ctx.clearRect(0, 0, w, h);
+    roundRect(ctx, 8, 8, w - 16, h - 16, 28);
+    ctx.fillStyle = PALETTE.brandSoft;
+    ctx.fill();
+    ctx.lineWidth = 5;
+    ctx.strokeStyle = PALETTE.brand;
+    ctx.stroke();
+    // 标题
+    ctx.fillStyle = PALETTE.brandDark;
+    ctx.font = `800 34px ${SANS}`;
+    ctx.textBaseline = 'middle';
+    ctx.fillText('独立 tmux server', 34, 56);
+    ctx.font = `700 24px ${MONO}`;
+    ctx.fillStyle = PALETTE.brandDark;
+    ctx.fillText('tmux -L va · socket va', 34, 102);
+    // 分隔线
+    ctx.strokeStyle = 'rgba(225,29,46,0.28)';
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.moveTo(28, 132);
+    ctx.lineTo(w - 28, 132);
+    ctx.stroke();
+    // 会话行
+    SESSIONS.forEach((s, i) => {
+      const y = 172 + i * 104;
+      roundRect(ctx, 28, y, w - 56, 84, 16);
+      ctx.fillStyle = PALETTE.card;
+      ctx.fill();
+      ctx.lineWidth = 2;
+      ctx.strokeStyle = PALETTE.line;
+      ctx.stroke();
+      drawDot(ctx, 62, y + 42, 12, s.color);
+      ctx.fillStyle = PALETTE.ink;
+      ctx.font = `700 24px ${MONO}`;
+      ctx.textAlign = 'left';
+      ctx.fillText(s.name, 92, y + 42);
+      ctx.fillStyle = s.color;
+      ctx.font = `700 20px ${SANS}`;
+      ctx.textAlign = 'right';
+      ctx.fillText(s.label, w - 48, y + 42);
+      ctx.textAlign = 'left';
+    });
+    // 底部说明
+    ctx.font = `700 24px ${SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillStyle = connected ? PALETTE.muted : PALETTE.brandDark;
+    ctx.fillText(
+      connected ? '终端只是客户端，断了不影响这里' : 'SSH 断了：进程照常运行，状态不变',
+      w / 2,
+      h - 44,
+    );
+  });
 }
 
 export const hero3dDef: SceneDef = {
-  cameraPos: [0, 2.6, 9.2],
-  cameraLookAt: [0, 0.2, 0],
-  fov: 42,
-  background: 0x070c12,
+  cameraPos: [0, 0.35, 6.6],
+  cameraLookAt: [0, 0.05, 0],
+  fov: 36,
+  background: 0xf4f6f8,
+  fit: () => (typeof window !== 'undefined' && window.innerWidth <= 680 ? { width: 5.0, height: 2.25 } : { width: 7.4, height: 3.0 }),
   build(ctx: SceneContext) {
     const { scene, camera } = ctx;
-
-    // 灯光
-    scene.add(new THREE.AmbientLight(0x8aa4c0, 0.55));
-    const key = new THREE.DirectionalLight(0xffffff, 1.5);
-    key.position.set(4, 8, 6);
+    scene.add(new THREE.AmbientLight(0xffffff, 1.2));
+    const key = new THREE.DirectionalLight(0xffffff, 1.1);
+    key.position.set(3, 6, 7);
     scene.add(key);
-    const rim = new THREE.PointLight(0x38bdf8, 40, 20, 2);
-    rim.position.set(-4, 2, -3);
-    scene.add(rim);
-    const warm = new THREE.PointLight(0xf59e0b, 26, 18, 2);
-    warm.position.set(4, -1, 3);
-    scene.add(warm);
 
-    // 中心锚点装置：发光核心球 + 圆环 + 底座
-    const anchor = new THREE.Group();
-    const core = new THREE.Mesh(
-      new THREE.IcosahedronGeometry(0.62, 1),
-      new THREE.MeshStandardMaterial({
-        color: 0x38bdf8,
-        emissive: 0x1e8fc7,
-        emissiveIntensity: 1.4,
-        roughness: 0.25,
-        metalness: 0.4,
-      }),
-    );
-    anchor.add(core);
-    const ringMat = new THREE.MeshStandardMaterial({
-      color: 0x7dd3fc,
-      emissive: 0x38bdf8,
-      emissiveIntensity: 0.9,
-      roughness: 0.3,
-      metalness: 0.6,
-    });
-    const ring1 = new THREE.Mesh(new THREE.TorusGeometry(1.05, 0.055, 16, 64), ringMat);
-    ring1.rotation.x = Math.PI / 2;
-    anchor.add(ring1);
-    const ring2 = new THREE.Mesh(new THREE.TorusGeometry(1.45, 0.035, 12, 64), ringMat.clone());
-    ring2.rotation.x = Math.PI / 2.6;
-    ring2.rotation.z = 0.5;
-    anchor.add(ring2);
-    const base = new THREE.Mesh(
-      new THREE.CylinderGeometry(0.5, 0.85, 0.5, 32),
-      new THREE.MeshStandardMaterial({ color: 0x1a2635, roughness: 0.6, metalness: 0.5 }),
-    );
-    base.position.y = -1.1;
-    anchor.add(base);
-    anchor.position.y = 0.15;
-    scene.add(anchor);
+    // 三列布局
+    const X = { terminal: -2.62, server: 0, sessions: 2.62 };
 
-    // 地面网格 + 反射圆盘
-    const grid = new THREE.GridHelper(24, 24, 0x1f3348, 0x14212f);
-    grid.position.y = -1.5;
-    scene.add(grid);
-    const disc = new THREE.Mesh(
-      new THREE.CircleGeometry(3.2, 48),
-      new THREE.MeshBasicMaterial({ color: 0x0c1a28, transparent: true, opacity: 0.7 }),
-    );
-    disc.rotation.x = -Math.PI / 2;
-    disc.position.y = -1.48;
-    scene.add(disc);
+    // 左：终端卡片
+    const termTexConnected = drawTerminalCanvas(true);
+    const termTexDown = drawTerminalCanvas(false);
+    const terminal = makePanel(termTexConnected, 1.95, 1.81);
+    terminal.position.set(X.terminal, 0.05, 0);
+    scene.add(terminal);
 
-    // 终端屏幕：围绕锚点的 6 块悬浮屏
-    const screens: {
-      group: THREE.Group;
-      mat: THREE.MeshStandardMaterial;
-      tex: THREE.CanvasTexture;
-      stateIdx: number;
-      baseAngle: number;
-      radius: number;
-      y: number;
-    }[] = [];
-    const R = 3.5;
-    for (let i = 0; i < 6; i++) {
-      const angle = (i / 6) * Math.PI * 2;
-      const y = i % 2 === 0 ? 1.5 : -0.35;
-      const g = new THREE.Group();
-      const canvas = makeScreenCanvas(i);
-      const tex = new THREE.CanvasTexture(canvas);
-      tex.colorSpace = THREE.SRGBColorSpace;
-      const mat = new THREE.MeshStandardMaterial({
-        map: tex,
-        emissive: 0x1b2a3a,
-        emissiveIntensity: 0.55,
-        roughness: 0.45,
-        metalness: 0.2,
+    // 中：tmux server 面板（连接/断线两张贴图，底部说明随状态切换）
+    const serverTexConnected = drawServerCanvas(true);
+    const serverTexDown = drawServerCanvas(false);
+    const server = makePanel(serverTexConnected, 2.35, 2.43);
+    server.position.set(X.server, 0.05, 0);
+    scene.add(server);
+
+    // 右：会话列表面板（在 server 面板画了三个会话；右侧再画「会话数 + 说明」避免重复）
+    const rightTex = makeTexture(460, 620, (ctx, w, h) => {
+      ctx.clearRect(0, 0, w, h);
+      roundRect(ctx, 8, 8, w - 16, h - 16, 28);
+      ctx.fillStyle = PALETTE.card;
+      ctx.fill();
+      ctx.lineWidth = 3;
+      ctx.strokeStyle = PALETTE.line;
+      ctx.stroke();
+      ctx.fillStyle = PALETTE.ink;
+      ctx.font = `800 30px ${SANS}`;
+      ctx.textBaseline = 'middle';
+      ctx.fillText('3 个锚定会话', 32, 58);
+      ctx.fillStyle = PALETTE.muted;
+      ctx.font = `700 21px ${SANS}`;
+      ctx.fillText('按目录隔离 · 可多会话', 32, 100);
+      const rows: [string, string, string][] = [
+        ['claude', 'auto', '2 分钟'],
+        ['codex', 'hold', '18 分钟'],
+        ['opencode', 'auto', '1 分钟'],
+      ];
+      rows.forEach((r, i) => {
+        const y = 150 + i * 110;
+        roundRect(ctx, 26, y, w - 52, 88, 16);
+        ctx.fillStyle = PALETTE.bg;
+        ctx.fill();
+        ctx.strokeStyle = PALETTE.lineSoft;
+        ctx.lineWidth = 2;
+        ctx.stroke();
+        ctx.fillStyle = PALETTE.ink;
+        ctx.font = `700 23px ${MONO}`;
+        ctx.fillText(r[0], 44, y + 30);
+        ctx.fillStyle = PALETTE.muted;
+        ctx.font = `700 19px ${SANS}`;
+        ctx.fillText(`mode ${r[1]} · idle ${r[2]}`, 44, y + 64);
       });
-      const screen = new THREE.Mesh(new RoundedBoxGeometry(2.0, 1.25, 0.08, 4, 0.06), mat);
-      g.add(screen);
-      // 边框发光
-      const frame = new THREE.LineSegments(
-        new THREE.EdgesGeometry(new THREE.BoxGeometry(2.04, 1.29, 0.09)),
-        new THREE.LineBasicMaterial({ color: 0x2c4a66, transparent: true, opacity: 0.9 }),
-      );
-      g.add(frame);
-      g.position.set(Math.cos(angle) * R, y, Math.sin(angle) * R);
-      g.lookAt(0, y * 0.5, 0);
-      scene.add(g);
-      screens.push({ group: g, mat, tex, stateIdx: i, baseAngle: angle, radius: R, y });
-
-      // 连接线（锚 → 屏幕）
-      const pts = [
-        new THREE.Vector3(0, 0.25, 0),
-        new THREE.Vector3(Math.cos(angle) * R * 0.5, y * 0.5 + 0.2, Math.sin(angle) * R * 0.5),
-        new THREE.Vector3(Math.cos(angle) * R, y, Math.sin(angle) * R),
-      ];
-      const curve = new THREE.CatmullRomCurve3(pts);
-      const line = new THREE.Line(
-        new THREE.BufferGeometry().setFromPoints(curve.getPoints(24)),
-        new THREE.LineBasicMaterial({ color: 0x21425c, transparent: true, opacity: 0.6 }),
-      );
-      scene.add(line);
-    }
-
-    // 数据流粒子：沿 6 条曲线从锚点飞向各屏幕
-    const P_COUNT = 18;
-    const particleGeo = new THREE.BufferGeometry();
-    const positions = new Float32Array(P_COUNT * 3);
-    const colors = new Float32Array(P_COUNT * 3);
-    particleGeo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
-    particleGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
-    const particles = new THREE.Points(
-      particleGeo,
-      new THREE.PointsMaterial({
-        size: 0.16,
-        vertexColors: true,
-        transparent: true,
-        opacity: 0.95,
-        sizeAttenuation: true,
-      }),
-    );
-    scene.add(particles);
-    const curves = screens.map((s) => {
-      const pts = [
-        new THREE.Vector3(0, 0.25, 0),
-        new THREE.Vector3(Math.cos(s.baseAngle) * R * 0.5, s.y * 0.5 + 0.2, Math.sin(s.baseAngle) * R * 0.5),
-        new THREE.Vector3(Math.cos(s.baseAngle) * R, s.y, Math.sin(s.baseAngle) * R),
-      ];
-      return new THREE.CatmullRomCurve3(pts);
+      ctx.fillStyle = PALETTE.brandDark;
+      ctx.font = `800 24px ${SANS}`;
+      ctx.fillText('vc list 一表看全 · vc <目标> 接管', 28, h - 54);
     });
-    const pColor = new THREE.Color();
+    const sessionsPanel = makePanel(rightTex, 1.75, 2.43);
+    sessionsPanel.position.set(X.sessions, 0.05, 0);
+    scene.add(sessionsPanel);
 
-    // 标题标签（浮动在锚点上方）
-    const labelTex = new THREE.CanvasTexture(makeLabelCanvas('tmux -L va', 'vibe-anchor · 会话锚定', '#38bdf8'));
-    labelTex.colorSpace = THREE.SRGBColorSpace;
-    const labelMat = new THREE.SpriteMaterial({ map: labelTex, transparent: true, depthWrite: false });
-    const label = new THREE.Sprite(labelMat);
-    label.scale.set(3.4, 0.64, 1);
-    label.position.set(0, 2.9, 0);
-    scene.add(label);
+    // 连接线（终端 ↔ server ↔ 会话列）
+    const wireMat = new THREE.LineBasicMaterial({ color: 0xe11d2e });
+    const wireLeft = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(X.terminal + 0.98, 0.05, 0),
+        new THREE.Vector3(X.server - 1.18, 0.05, 0),
+      ]),
+      wireMat,
+    );
+    scene.add(wireLeft);
+    const wireRight = new THREE.Line(
+      new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(X.server + 1.18, 0.05, 0),
+        new THREE.Vector3(X.sessions - 0.88, 0.05, 0),
+      ]),
+      wireMat,
+    );
+    scene.add(wireRight);
 
-    // 状态漂移：每块屏幕的 stateIdx 随时间变化，重绘 CanvasTexture
-    const redraw = (idx: number) => {
-      const s = screens[idx % screens.length];
-      if (!s) return;
-      s.stateIdx = (s.stateIdx + 1) % STATES.length;
-      const c = makeScreenCanvas(s.stateIdx);
-      const nc = new THREE.CanvasTexture(c);
-      nc.colorSpace = THREE.SRGBColorSpace;
-      s.tex.dispose();
-      s.tex = nc;
-      s.mat.map = nc;
-      s.mat.needsUpdate = true;
+    // 流动粒子（只在 SSH 连接时流动）
+    const PK = 10;
+    const pGeo = new THREE.BufferGeometry();
+    const pPos = new Float32Array(PK * 3);
+    pGeo.setAttribute('position', new THREE.BufferAttribute(pPos, 3));
+    const packets = new THREE.Points(
+      pGeo,
+      new THREE.PointsMaterial({ color: 0xe11d2e, size: 0.11, sizeAttenuation: true }),
+    );
+    scene.add(packets);
+
+    // 标签：连接方式
+    const attachTex = makePillTexture('attach / detach', PALETTE.brandDark, { width: 420 });
+    const attachLabel = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: attachTex, transparent: true, depthWrite: false }),
+    );
+    attachLabel.scale.set(1.2, 0.27, 1);
+    attachLabel.position.set((X.terminal + X.server) / 2, 1.28, 0);
+    scene.add(attachLabel);
+
+    const toSessionsTex = makePillTexture('会话进程持续运行', PALETTE.muted, { width: 500 });
+    const toSessionsLabel = new THREE.Sprite(
+      new THREE.SpriteMaterial({ map: toSessionsTex, transparent: true, depthWrite: false }),
+    );
+    toSessionsLabel.scale.set(1.2, 0.27, 1);
+    toSessionsLabel.position.set((X.server + X.sessions) / 2, 1.28, 0);
+    scene.add(toSessionsLabel);
+
+    // 顶部状态胶囊（循环：连接 → 运行 → 断线 → 重连）
+    const statusMat = new THREE.SpriteMaterial({
+      map: makePillTexture('SSH 连接 · 会话运行中', PALETTE.green, { width: 700 }),
+      transparent: true,
+      depthWrite: false,
+    });
+    const status = new THREE.Sprite(statusMat);
+    status.scale.set(2.8, 0.42, 1);
+    status.position.set(0, 1.72, 0);
+    scene.add(status);
+
+    const setStatus = (text: string, color: string) => {
+      const tex = makePillTexture(text, color, { width: 700 });
+      statusMat.map?.dispose();
+      statusMat.map = tex;
+      statusMat.needsUpdate = true;
+    };
+
+    // 循环：0-2.4 连接 2.4-4.8 运行 4.8-8.4 断线 8.4-10.4 重连
+    const CYCLE = 10.4;
+    let lastPhase = -1;
+    let lastTermConnected = true;
+
+    // 窄屏（手机）：只保留「终端 → tmux server」两列并放大，保证文字可读
+    let compact = false;
+    const applyLayout = () => {
+      const want = typeof window !== 'undefined' && window.innerWidth <= 680;
+      if (want === compact) return;
+      compact = want;
+      sessionsPanel.visible = !compact;
+      toSessionsLabel.visible = !compact;
+      wireRight.visible = !compact;
+      if (compact) {
+        terminal.position.x = -1.32;
+        server.position.x = 0.98;
+        terminal.scale.setScalar(0.92);
+        server.scale.setScalar(0.9);
+        attachLabel.position.set(-0.17, 1.38, 0);
+        status.position.y = 1.72;
+      } else {
+        terminal.position.x = X.terminal;
+        server.position.x = X.server;
+        terminal.scale.setScalar(1);
+        server.scale.setScalar(1);
+        attachLabel.position.set((X.terminal + X.server) / 2, 1.28, 0);
+        status.position.y = 1.72;
+      }
     };
 
     return (elapsed: number, dt: number) => {
-      // 鼠标视差
-      const tx = ctx.pointer.x * 0.6;
-      const ty = 2.6 + ctx.pointer.y * 0.35;
-      camera.position.x += (tx - camera.position.x) * Math.min(dt * 3, 1);
-      camera.position.y += (ty - camera.position.y) * Math.min(dt * 3, 1);
-      camera.lookAt(0, 0.2, 0);
-
-      // 锚点自转与呼吸
-      anchor.rotation.y = elapsed * 0.5;
-      core.scale.setScalar(1 + Math.sin(elapsed * 2.2) * 0.06);
-      ring1.rotation.z = elapsed * 0.6;
-      ring2.rotation.x = Math.PI / 2.6 + Math.sin(elapsed * 0.7) * 0.25;
-      ring2.rotation.y = elapsed * 0.4;
-
-      // 屏幕轻微浮动
-      screens.forEach((s, i) => {
-        s.group.position.y = s.y + Math.sin(elapsed * 0.9 + i * 1.1) * 0.08;
-        s.group.rotation.z = Math.sin(elapsed * 0.6 + i) * 0.02;
-      });
-
-      // 每 ~2.4s 有一块屏幕切换状态
-      const tick = Math.floor(elapsed / 2.4);
-      const holder = ctx as unknown as { lastTick?: number };
-      if (holder.lastTick === undefined) holder.lastTick = -1;
-      if (tick !== holder.lastTick) {
-        holder.lastTick = tick;
-        redraw(tick % screens.length);
+      applyLayout();
+      const t = elapsed % CYCLE;
+      const phase = t < 2.4 ? 0 : t < 4.8 ? 1 : t < 8.4 ? 2 : 3;
+      const connected = phase !== 2;
+      if (phase !== lastPhase) {
+        lastPhase = phase;
+        if (phase === 0) setStatus('SSH 连接 · 会话运行中', PALETTE.green);
+        if (phase === 1) setStatus('SSH 连接 · 会话运行中', PALETTE.green);
+        if (phase === 2) setStatus('SSH 断开 · 会话照常运行', PALETTE.red);
+        if (phase === 3) setStatus('SSH 重连 · vc 一把接回', PALETTE.brandDark);
+      }
+      if (connected !== lastTermConnected) {
+        lastTermConnected = connected;
+        const mat = terminal.material as THREE.MeshBasicMaterial;
+        mat.map = connected ? termTexConnected : termTexDown;
+        mat.needsUpdate = true;
+        const smat = server.material as THREE.MeshBasicMaterial;
+        smat.map = connected ? serverTexConnected : serverTexDown;
+        smat.needsUpdate = true;
       }
 
-      // 粒子流动：沿曲线循环
-      const posArr = particleGeo.attributes.position.array as Float32Array;
-      const colArr = particleGeo.attributes.color.array as Float32Array;
-      for (let i = 0; i < P_COUNT; i++) {
-        const c = curves[i % curves.length];
-        const speed = 0.16 + (i % 3) * 0.05;
-        const t = ((elapsed * speed + i * 0.17) % 1 + 1) % 1;
-        const p = c.getPoint(t);
-        posArr[i * 3] = p.x;
-        posArr[i * 3 + 1] = p.y;
-        posArr[i * 3 + 2] = p.z;
-        // 颜色从青到琥珀
-        const st = STATES[i % STATES.length];
-        pColor.set(st.color);
-        colArr[i * 3] = pColor.r;
-        colArr[i * 3 + 1] = pColor.g;
-        colArr[i * 3 + 2] = pColor.b;
-      }
-      particleGeo.attributes.position.needsUpdate = true;
-      particleGeo.attributes.color.needsUpdate = true;
+      // 相机轻微视差
+      camera.position.x += (ctx.pointer.x * 0.3 - camera.position.x) * Math.min(dt * 2.4, 1);
+      camera.position.y += (0.35 + ctx.pointer.y * 0.18 - camera.position.y) * Math.min(dt * 2.4, 1);
+      camera.lookAt(0, 0.05, 0);
 
-      // 地面网格淡出
-      (grid.material as THREE.Material).opacity = 0.35;
+      // 断线时左侧连线变红闪烁，右侧连线保持（会话仍在跑）
+      wireMat.color.setHex(connected ? 0xe11d2e : 0xdc2626);
+      (wireLeft.material as THREE.LineBasicMaterial).opacity = connected
+        ? 1
+        : 0.35 + 0.35 * Math.abs(Math.sin(elapsed * 6));
+
+      // 粒子：沿 terminal→server→sessions 流动；断线时从终端这一跳消失，但 server→会话 照常流动
+      const arr = pGeo.attributes.position.array as Float32Array;
+      const x0 = X.terminal + 0.98;
+      const x1 = X.sessions - 0.88;
+      for (let i = 0; i < PK; i++) {
+        const seg = i < 5 ? 0 : 1; // 0=终端→server, 1=server→sessions
+        const xa = seg === 0 ? x0 : X.server + 1.18;
+        const xb = seg === 0 ? X.server - 1.18 : x1;
+        if (seg === 0 && !connected) {
+          arr[i * 3 + 1] = -99;
+          continue;
+        }
+        if (compact && seg === 1) {
+          arr[i * 3 + 1] = -99;
+          continue;
+        }
+        const u = (((elapsed * 0.55 + i * 0.19) % 1) + 1) % 1;
+        arr[i * 3] = xa + (xb - xa) * u;
+        arr[i * 3 + 1] = 0.05 + Math.sin(u * Math.PI) * 0.08;
+        arr[i * 3 + 2] = 0.06;
+      }
+      pGeo.attributes.position.needsUpdate = true;
+      const pm = packets.material as THREE.PointsMaterial;
+      pm.opacity = 1;
+      // 断线时粒子仍沿 server→sessions 流动（会话照常跑）
+      wireRight.visible = true;
     };
   },
 };

@@ -1,22 +1,16 @@
 import { useEffect } from 'react';
 import { Layout } from 'antd';
 import Hero from './sections/Hero';
-import StatsBanner from './sections/StatsBanner';
 import ScrollProgress from './components/ScrollProgress';
 import GitHubBadge from './components/GitHubBadge';
 import SiteNav from './components/SiteNav';
 import Problem from './sections/Problem';
-import Capabilities from './sections/Capabilities';
-import Architecture from './sections/Architecture';
+import How from './sections/How';
+import Demo from './sections/Demo';
 import GoalSection from './sections/GoalSection';
-import MethodologySection from './sections/MethodologySection';
-import UseCases from './sections/UseCases';
-import Faq from './sections/Faq';
-import CommandCheatsheet from './sections/CommandCheatsheet';
-import ToolsSection from './sections/ToolsSection';
-import ValueCompare from './sections/ValueCompare';
-import FeatureMatrix from './sections/FeatureMatrix';
+import Capabilities from './sections/Capabilities';
 import QuickStart from './sections/QuickStart';
+import Faq from './sections/Faq';
 import Footer from './sections/Footer';
 
 const { Header, Content } = Layout;
@@ -56,18 +50,12 @@ export default function App() {
       <Content>
         <div id="top" />
         <Hero />
-        <StatsBanner />
         <Problem />
-        <Capabilities />
-        <Architecture />
-        <UseCases />
+        <How />
+        <Demo />
         <GoalSection />
-        <MethodologySection />
-        <ToolsSection />
-        <ValueCompare />
-        <FeatureMatrix />
+        <Capabilities />
         <QuickStart />
-        <CommandCheatsheet />
         <Faq />
       </Content>
       <Footer />

@@ -1,80 +1,82 @@
 import { Card, Tag } from 'antd';
-import SshDemo from '../components/SshDemo';
-import { LazyPipeline3D } from '../components/LazyScene';
 
 const CAPS = [
   {
-    title: '独立 tmux server 锚定',
     tag: '锚定',
-    desc: '每个会话跑在独立 socket（va）的 tmux server 里，不和你 default server 上几十个 session 打架。SSH、终端都只是可随时进出的客户端。',
-    icon: <path d="M12 3v18M5 8l7-5 7 5M5 16l7 5 7-5" strokeLinecap="round" strokeLinejoin="round" />,
+    title: '独立 tmux server，多会话',
+    desc: '会话跑在 socket va 的 tmux server 里；隔离键是目录绝对路径，同目录可绑多个会话，名字形如 va-vibe-anchor-2。',
+    cmd: 'vc new claude · vc list',
   },
   {
-    title: '接管即 hold，离开自动交还',
-    tag: '人机协同',
-    desc: 'vc 进入会话自动切「人工接管」（hold），该目录的 goal 暂停，不再和人抢输入；最后一个客户端脱离后自动恢复 auto，继续自动跑。',
-    icon: <path d="M7 11V8a5 5 0 0 1 10 0v3M5 11h14v9H5z" strokeLinecap="round" strokeLinejoin="round" />,
-  },
-  {
-    title: '裸目标简写 vc <目标>',
-    tag: '效率',
-    desc: 'vc 2 / vc vibe-anchor-2 / vc <session-id前缀> / vc 目录 / vc cc-agent-001 都能直达；没匹配到会话时自动识别为启动器脚本新建。tab 补全会话+脚本一起补。',
-    icon: <path d="M5 7l5 5-5 5M13 17h6" strokeLinecap="round" strokeLinejoin="round" />,
-  },
-  {
-    title: 'TUI 列表 + 树形视图',
     tag: '总览',
-    desc: '行视图/树形视图切换（单链目录合并）、折叠展开、过滤、翻页；几百个会话也能一眼看清谁在 working / idle / waiting / retrying。',
-    icon: <path d="M4 6h16M4 12h16M4 18h10" strokeLinecap="round" />,
+    title: '状态识别 + TUI 树形列表',
+    desc: '从屏幕内容识别 working / idle / waiting / retrying / dead；行视图 / 树形视图切换、折叠、过滤，几百个会话一眼看清谁卡住。',
+    cmd: 'vc list --all · va',
   },
   {
-    title: '状态识别 + 不打扰',
-    tag: '稳定',
-    desc: '识别 working / idle / waiting / retrying（API 503 重试中不打断、不灌消息）/ dead；权限确认弹窗不代答，只提醒。',
-    icon: <circle cx="12" cy="12" r="8" />,
+    tag: '人机协同',
+    title: '接管即 hold，离开交还 auto',
+    desc: 'vc 进入即 hold 并暂停该目录 goal，不抢输入；最后一个客户端离开自动恢复 auto。Ctrl-z 安全脱离，会话留在后台。',
+    cmd: 'vc <目标> · Ctrl-z',
   },
   {
-    title: '断线重连 / 目录改名自愈',
+    tag: '效率',
+    title: '裸目标简写 + tab 补全',
+    desc: '会话名 / 短号 2 / vibe-anchor-2 / session-id 前缀 / 目录 / 启动器脚本都能直达；vc <TAB> 会话与启动器一起补全。',
+    cmd: 'vc 2 · vc vibe-anchor-2',
+  },
+  {
     tag: '自愈',
-    desc: 'ensure 定时器自动拉起死会话；目录改名后认领会话（按旧路径 key 保持会话名）；reconcile 报告孤儿/游离会话。',
-    icon: <path d="M4 12a8 8 0 0 1 14-5M20 12a8 8 0 0 1-14 5M18 3v4h-4M6 21v-4h4" strokeLinecap="round" strokeLinejoin="round" />,
+    title: 'ensure / reconcile 兜底',
+    desc: 'systemd timer 每分钟 ensure：死会话自动重建；目录改名后认领会话；reconcile 报告孤儿会话。',
+    cmd: 'va ensure · va reconcile',
+  },
+  {
+    tag: '不打扰',
+    title: 'retrying 不打断，waiting 只提醒',
+    desc: '模型 503 自动重试期间不投递、不 rotate；权限确认弹窗不代答。watchdog 只在真停滞时催跑，去重退避。',
+    cmd: 'va keep --all · goal watchdog',
+  },
+  {
+    tag: '多工具',
+    title: 'Claude Code / Codex / OpenCode / 任意脚本',
+    desc: '内置 13 个 AI CLI 白名单与 cc-* 包装器，续跑参数按工具自动适配（claude --continue、codex resume --last、opencode --continue、gemini --resume）。',
+    cmd: 'vc new codex · vc new ./agent.sh',
+  },
+  {
+    tag: '上下文自愈',
+    title: 'rotate：归档 + handoff + 干净重建',
+    desc: 'transcript 超过阈值先落证据，再归档旧对话、写 handoff.md，用干净上下文重建会话；新会话首段先读交接记录。',
+    cmd: 'goal rotate',
   },
 ];
 
+/** 能力与命令：前文没展开的独有能力，一屏讲完，每条都落到可敲命令。 */
 export default function Capabilities() {
   return (
     <section className="section" id="capabilities">
       <div className="section-inner">
         <div className="section-head reveal">
-          <span className="section-kicker">核心能力</span>
-          <h2 className="section-title">把「终端里跑 AI」变成一件稳的事</h2>
-          <p className="section-lead">底层是 tmux + 一个单文件 Rust CLI；上层是状态机、Watchdog、Goal 闭环。</p>
+          <span className="section-kicker">能力与命令</span>
+          <h2 className="section-title">每个能力，都落到一条能敲的命令</h2>
+          <p className="section-lead">
+            完整的命令、配置、状态判据都在仓库 README；这里只列高频且和前面叙事互补的能力。
+          </p>
         </div>
-        <div className="grid-2" style={{ marginBottom: 22 }}>
-          <div className="demo-card reveal">
-            <LazyPipeline3D className="scene3d-tall" />
-            <h3>3D · SSH 断线 → 会话仍在跑 → 重连接管</h3>
-            <p>连线上数据包流动；断线时连线变红闪烁、数据包消失，但锚点里的会话立方体继续自转；重连后恢复。</p>
-          </div>
-          <div className="demo-card reveal">
-            <SshDemo />
-            <h3>时序版</h3>
-            <p>同一过程的 6 步时间轴版本。</p>
-          </div>
-        </div>
-        <div className="grid-3">
+        <div className="grid-2">
           {CAPS.map((c, i) => (
-            <Card key={c.title} className="reveal" style={{ '--delay': `${i * 0.04}s` } as React.CSSProperties} variant="outlined">
-              <span className="card-icon">
-                <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-                  {c.icon}
-                </svg>
-              </span>
-              <div style={{ marginBottom: 8 }}>
-                <Tag color="cyan">{c.tag}</Tag>
+            <Card
+              key={c.title}
+              className="cap-card reveal"
+              styles={{ body: { padding: 22 } }}
+              style={{ '--delay': `${i * 0.04}s` } as React.CSSProperties}
+            >
+              <div className="cap-card-top">
+                <Tag color="red">{c.tag}</Tag>
+                <code>{c.cmd}</code>
               </div>
-              <h3 style={{ fontSize: 17, fontWeight: 700, marginBottom: 8 }}>{c.title}</h3>
-              <p style={{ color: 'var(--muted)', fontSize: 14 }}>{c.desc}</p>
+              <h3>{c.title}</h3>
+              <p>{c.desc}</p>
             </Card>
           ))}
         </div>

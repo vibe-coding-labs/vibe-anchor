@@ -1,6 +1,7 @@
 # vibe-anchor 官网
 
-TypeScript + React 18 + Ant Design 5 + Vite 的产品演示官网：讲清 vibe-anchor 解决什么问题、怎么解决、和裸跑相比的价值；带可循环播放的演示动画。
+TypeScript + React 18 + Ant Design 5 + Vite 的产品官网：亮色主题（白底 / 墨黑字 / 可乐红强调），
+用一条清晰叙事线讲清 vibe-anchor 解决什么问题、怎么解决、证据是什么、怎么上手。
 
 ## 本地开发
 
@@ -10,7 +11,7 @@ npm install
 npm run dev        # http://127.0.0.1:41733/vibe-anchor/
 npm run build      # 类型检查 + 打包到 dist/
 npm run preview    # http://127.0.0.1:41734/vibe-anchor/ 预览构建产物
-npm test           # node --test 运行纯逻辑单测（Star 缓存/导航数据源/终端宽度表格）
+npm test           # node --test 纯逻辑单测（Star 缓存 / 导航数据源 / 终端宽度表格）
 ```
 
 ## 右上角 GitHub 徽标与 Star 数
@@ -24,8 +25,34 @@ npm test           # node --test 运行纯逻辑单测（Star 缓存/导航数�
 
 ## 导航
 
-- `src/lib/nav.ts` 是单一数据源：6 个分组覆盖 12 个区块，顶部主导航（`SiteNav`）、右侧细目录（≥1400px）、
-  移动端汉堡菜单（≤960px，展开后点击跳转自动收起、Esc/遮罩关闭）全部从它派生。
+- `src/lib/nav.ts` 是单一数据源：5 个分组覆盖 7 个区块
+  （`problem` / `how` / `demo` / `goal` / `capabilities` / `quickstart` / `faq`），
+  顶部主导航（`SiteNav`）、右侧细目录（≥1400px）、移动端汉堡菜单（≤960px，展开后点击跳转自动收起、Esc/遮罩关闭）全部从它派生。
+
+## 页面结构（叙事线：问题 → 怎么解决 → 证据 → 上手）
+
+| 区块 | 组件 | 内容 |
+|---|---|---|
+| 首屏 | `sections/Hero.tsx` + `components/Hero3D.tsx` + `components/TerminalDemo.tsx` | 一句话价值「SSH 断了，AI 编程会话还在跑」+ 问题与解法摘要 + 安装命令 + **3D 产品结构图**（你的终端 → 独立 tmux server `tmux -L va` → 3 个锚定会话，循环演示 SSH 断线时终端变灰、会话照常跑、重连恢复）+ 对齐真实 `vc list` 的终端动画 |
+| 解决什么问题 | `sections/Problem.tsx` | 6 个痛点卡（断线 / 不敢关 / 多会话 / 卡死空转 / 上下文爆 / 假验收） |
+| 怎么解决 | `sections/How.tsx` | 结构示意（你的入口 → 独立 tmux server → 自动化层）+ 4 步原理：锚定会话 / 一条命令 / 接管即 hold / 无人值守与证据 |
+| 产品演示 | `sections/Demo.tsx` + `components/Pipeline3D.tsx` + `components/Goal3D.tsx` | **3D SSH 断线 → 会话照常跑 → 重连接管**（终端/连线变红闪烁、数据包停摆，但 tmux server 与会话卡继续运行）+ **3D Goal 门控流水线**（阶段门控 → validate 2/2 → 证据 → achieve，未过门为红色屏障）+ 图例与对应命令 |
+| Goal 闭环 | `sections/GoalSection.tsx` + `components/GoalDemo.tsx` | 任务列表视角（阶段 / validate 轮数 / 证据条数 / 运行日志）+ 6 个支柱（预算三维 / 证据验收 / 阶段门控 / 方法论模板 / 上下文自愈 / 兜底与交付） |
+| 能力与命令 | `sections/Capabilities.tsx` | 8 张能力卡（独立 tmux server / 状态识别 + TUI / 接管即 hold / 裸目标简写 + tab 补全 / ensure+reconcile 自愈 / retrying 不打扰 / 多工具 / rotate），每条落到可敲命令 |
+| 快速开始 | `sections/QuickStart.tsx` | 可复制命令片段（安装 / 起会话 / 接管 / goal）+ 12 条常用命令速查 |
+| 常见问题 | `sections/Faq.tsx` | 6 个 FAQ 折叠面板（tmux 区别 / 抢占 / 上下文 / retrying / 工具 / 安全） |
+
+## 主题与 3D
+
+- **亮色主题**：`src/styles/global.css` 定义亮色变量（`--bg #ffffff` / `--bg-alt #f5f6f8` / `--ink #101418` / `--brand #e11d2e`）；
+  正文 / 次要文字 / 品牌色对比度均 ≥ WCAG AA（4.5:1）。AntD 在 `src/main.tsx` 用 `theme.defaultAlgorithm` + `colorPrimary #e11d2e`。
+- **3 个 3D 场景（Three.js 0.170）**：`src/three/hero3d.ts` / `pipeline3d.ts` / `goal3d.ts`，共用 `src/three/sceneBase.ts` 底座与
+  `src/three/canvas.ts` 亮色 2D 绘制工具；纹理全部用 CanvasTexture 现场绘制，不加载任何外部模型/贴图；
+  `three` 拆为独立 chunk 并经 `LazyScene` 按需加载。`sceneBase` 支持 `fit` 世界尺寸：窄容器（手机竖屏）自动拉远相机，保证整幅结构图完整可见。
+- **2D 动画**：`TerminalDemo`（`vc list` 表格 / 接管 / 离开 / goal status 循环）、`GoalDemo`（任务列表闭环）。
+- **降级与性能**：WebGL 失败显示 `.scene3d-fallback` 文案；IntersectionObserver 不可见时暂停 rAF；
+  `prefers-reduced-motion` 只渲染静态一帧；终端表格列宽用显示宽度（CJK=2）严格对齐。
+- **约束**：零外部请求（GitHub Star API 除外）；响应式 1280/390 无横向溢出。
 
 ## 部署
 
@@ -33,40 +60,13 @@ npm test           # node --test 运行纯逻辑单测（Star 缓存/导航数�
 
 GitHub Actions workflow：`.github/workflows/deploy-website.yml`（push main 且改动 `website/**` 时 `npm ci && npm run build` 并部署到 GitHub Pages，也可 `gh workflow run deploy-website.yml` 手动触发）。仓库 Pages 基路径 `/vibe-anchor/` 已在 `vite.config.ts` 的 `base` 配置；Pages 以 `build_type=workflow` 启用。
 
-## 页面结构
-
-| 区块 | 组件 | 内容 |
-|---|---|---|
-| 首屏 | `sections/Hero.tsx` + `components/Hero3D.tsx` + `components/TerminalDemo.tsx` | 一句话价值 + 安装命令复制 + **3D 终端锚定世界**（Three.js：锚点装置 + 6 块悬浮终端屏 + 数据流粒子 + 鼠标视差）+ 对齐真实 `vc list` 的终端动画（box 表格按显示宽度对齐、状态配色同 TUI） |
-| 数字横幅 | `sections/StatsBanner.tsx` | 4 状态 / 6 方法论 / 3 个 3D 场景 / 13 内置 AI CLI / 0 外部请求 |
-| 解决什么 | `sections/Problem.tsx` | 6 个痛点卡（断线/不敢关/多会话/卡死空转/上下文爆/假验收） |
-| 使用场景 | `sections/UseCases.tsx` | 4 个场景（过夜长任务/多项目并行/SSH 偶断/多工具混用） |
-| 核心能力 | `sections/Capabilities.tsx` + `components/Pipeline3D.tsx` + `components/SshDemo.tsx` | **3D SSH 断线→tmux 续跑→重连接管**（连线断红闪烁 / 数据包消失 / 会话继续自转）+ 时序动画 + 6 张能力卡 |
-| 架构 | `sections/Architecture.tsx` | 纯 SVG 四层架构图（客户端 / tmux / 状态 / 引擎） |
-| Goal 闭环 | `sections/GoalSection.tsx` + `components/Goal3D.tsx` + `components/GoalDemo.tsx` | **3D 门控轨道**（阶段门控→validate→证据→achieve 依次点亮，红门屏障）+ 任务列表动画 + 6 个支柱 |
-| 方法论与分级 | `sections/MethodologySection.tsx` | 6 套方法论模板 Tabs + strict/standard/light 三档门控规则 |
-| 支持的工具 | `sections/ToolsSection.tsx` | Claude Code / Codex / OpenCode / Gemini / 其他 CLI / 自定义脚本 |
-| 价值对比 | `sections/ValueCompare.tsx` | 9 行「裸跑 vs vibe-anchor」对比表 + 4 张「还能展现的价值」卡 |
-| 功能矩阵 | `sections/FeatureMatrix.tsx` | 14 行能力×命令×说明表 |
-| 快速开始 | `sections/QuickStart.tsx` | 安装/新会话/裸目标/goal 命令片段（可复制） |
-| 命令速查 | `sections/CommandCheatsheet.tsx` | 16 条常用命令分组（开工/协同/Goal/排障） |
-| 常见问题 | `sections/Faq.tsx` | 6 个 FAQ 折叠面板（tmux 区别/抢占/上下文/retrying/工具/安全） |
-
-## 动画与 3D
-
-- **3 个 3D 场景（Three.js 0.170）**：`src/three/hero3d.ts` / `pipeline3d.ts` / `goal3d.ts`，共用 `src/three/sceneBase.ts` 底座；
-  纹理全部用 CanvasTexture 现场绘制，不加载任何外部模型/贴图；`three` 拆为独立 chunk 并经 `LazyScene` 按需加载。
-- **2D 动画**：`TerminalDemo`（列表/接管循环）、`SshDemo`（6 步时序）、`GoalDemo`（任务列表闭环）。
-- **质感**：滚动进度条、标题渐变动画、卡片 hover 3D tilt + 光晕、滚动入场 stagger。
-- **降级与性能**：WebGL 失败显示 `.scene3d-fallback` 文案；不会卸载页面其他内容；IntersectionObserver 不可见时暂停 rAF；`prefers-reduced-motion` 只渲染静态一帧。
-- **约束**：零外部请求；响应式 1280/390 无横向溢出；窄屏隐藏顶部导航与侧边 Anchor。
-
 ## 验证
 
 ```bash
 npm run build
+npm test
 # preview 起在 127.0.0.1:41734 后，Playwright 冒烟（WebGL/swiftshader）：
-# 无 console error、无溢出、零外部请求（GitHub Star API 除外）、12+ section、3 个 3D canvas 均已 ready、3 个 2D 动画根
+# 无 console error、无溢出、零外部请求（GitHub Star API 除外）、7 个叙事区块齐全、3 个 3D canvas 均已 ready、2 个 2D 动画
 # 另校验：[badge] 徽标位置/跳转/1h 缓存/失败回退/移动端不遮挡；[nav] 主导航与侧边目录同源、移动端菜单展开与跳转
 python3 scripts/smoke.py
 ```

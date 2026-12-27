@@ -51,7 +51,7 @@ const ITEMS = [
     label: '安全吗？会联网上传数据吗？',
     children: (
       <p>
-        纯本地运行：单文件 Rust CLI，无遥测、无外部请求（本官网也是零外部资源）。状态存在项目 <code>.vibe-anchor/goal/</code> 目录并默认被 gitignore；启动脚本权限 0600，会清掉外层 Claude 注入的 <code>CLAUDE*</code> / <code>TMUX*</code> 环境变量，只保留你的 <code>ANTHROPIC_*</code> 等模型配置。
+        纯本地运行：单文件 Rust CLI，无遥测、无外部请求（本官网除右上角 Star 数向 GitHub API 发一次请求外，其余资源全部本地打包）。状态存在项目 <code>.vibe-anchor/goal/</code> 目录并默认被 gitignore；启动脚本权限 0600，会清掉外层 Claude 注入的 <code>CLAUDE*</code> / <code>TMUX*</code> 环境变量，只保留你的 <code>ANTHROPIC_*</code> 等模型配置。
       </p>
     ),
   },
