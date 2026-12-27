@@ -398,9 +398,12 @@ pub struct RestartArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct KillArgs {
-    /// 会话名 / 短序号 / session_id 前缀 / 目录 / 子串，可连续传多个；省略 = 当前目录绑定的会话
+    /// 会话名 / 短序号 / session_id 前缀 / 目录 / 子串，可连续传多个，也支持通配符（* ? [...]，如 '*' 关闭当前目录全部）；省略 = 当前目录绑定的会话
     #[arg(num_args = 0..)]
     pub targets: Vec<String>,
+    /// 通配符默认只匹配当前目录绑定的会话；加 --all 改为匹配全部托管会话
+    #[arg(long)]
+    pub all: bool,
     /// 强制关闭：跳过「会话有人连接/人工接管/正在运行」时的选择性确认
     #[arg(long, short)]
     pub force: bool,
@@ -603,6 +606,23 @@ mod tests {
         let cli3 = Cli::try_parse_from(["vibe-anchor", "k", "--force", "va-a-1"]).unwrap();
         match cli3.command {
             Some(Command::Kill(k)) => assert!(k.force),
+            other => panic!("expected kill, got {other:?}"),
+        }
+        // 通配符与 --all：`k * --all` / `k --all '*'` 都能解析
+        let cli4 = Cli::try_parse_from(["vibe-anchor", "k", "*", "--all"]).unwrap();
+        match cli4.command {
+            Some(Command::Kill(k)) => {
+                assert_eq!(k.targets, vec!["*"]);
+                assert!(k.all);
+            }
+            other => panic!("expected kill, got {other:?}"),
+        }
+        let cli5 = Cli::try_parse_from(["vibe-anchor", "k", "--all", "va-*", "-f"]).unwrap();
+        match cli5.command {
+            Some(Command::Kill(k)) => {
+                assert_eq!(k.targets, vec!["va-*"]);
+                assert!(k.all && k.force);
+            }
             other => panic!("expected kill, got {other:?}"),
         }
     }

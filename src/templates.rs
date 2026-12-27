@@ -48,44 +48,76 @@ Restart=no
 
 const SHELL_HOOK: &str = r#"#!/bin/bash
 # vibe-anchor shell hook（由 `va install --shell-hook` 追加到 ~/.bashrc）。
-# 只影响 Claude Code 的 Bash 工具子 shell（环境里有 CLAUDE_CODE_SESSION_ID / CLAUDECODE）：
-#   - 这类子 shell 会继承父会话的 TMUX=/tmp/tmux-1000/default,...，但它指向的不是 tmux 客户端；
-#   - 直接调 vibe-anchor 可能误判「在 tmux 里」或连错 server；
-#   - 且非交互子 shell 无法跑 TUI，所以要区分 tty / 非 tty。
-# 用户自己的普通终端完全不受影响。
-if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" || -n "${CLAUDECODE:-}" ]]; then
-  _vibe_anchor_wrap() {
-    local bin="$1"; shift
-    local is_tty=0
-    [[ -t 0 && -t 1 ]] && is_tty=1
-    if [[ $# -eq 0 ]]; then
-      if [[ $is_tty -eq 1 ]]; then
-        # 不带 -t：让程序自己决定（当前目录只有 1 个会话就直接接管，否则进 TUI）
-        env -u TMUX -u TMUX_PANE "$bin"
-      else
-        env -u TMUX -u TMUX_PANE "$bin" --help
-      fi
-      return
+# 两件事：
+# 1) 交互 shell 里的 vck / vc / vibe-anchor / vibe-claude 加 no-glob 包装：
+#    `vck *`、`vc k va-*` 的通配符必须原样传给程序，由程序自己匹配会话名——
+#    不然 bash 会先把 `*` 展开成当前目录的文件名（Cargo.toml、src、target…），vck
+#    根本收不到通配符，还会报「找不到会话 Cargo.toml」。程序执行完（含 Ctrl-C / 报错）
+#    立刻恢复 shell 原来的 glob 状态，只影响 vibe-anchor 命令本身，不动别的命令。
+# 2) Claude Code 的 Bash 工具子 shell（CLAUDE_CODE_SESSION_ID / CLAUDECODE）里的 `va` 包装：
+#    - 这类子 shell 会继承父会话的 TMUX=/tmp/tmux-1000/default,...，但指向的不是 tmux 客户端；
+#    - 直接调 vibe-anchor 可能误判「在 tmux 里」或连错 server；
+#    - 且非交互子 shell 无法跑 TUI，所以要区分 tty / 非 tty。
+_vibe_anchor_noglob_on() {
+  case $- in
+    *f*) _VIBE_ANCHOR_WAS_NOGLOB=0 ;;
+    *) _VIBE_ANCHOR_WAS_NOGLOB=1; set -f ;;
+  esac
+}
+_vibe_anchor_noglob_off() {
+  if [[ "${_VIBE_ANCHOR_WAS_NOGLOB:-0}" == "1" ]]; then
+    _VIBE_ANCHOR_WAS_NOGLOB=0
+    set +f
+  fi
+  return 0
+}
+_vibe_anchor_wrap() {
+  local bin="$1"; shift
+  local is_tty=0
+  [[ -t 0 && -t 1 ]] && is_tty=1
+  if [[ $# -eq 0 ]]; then
+    if [[ $is_tty -eq 1 ]]; then
+      # 不带 -t：让程序自己决定（当前目录只有 1 个会话就直接接管，否则进 TUI）
+      env -u TMUX -u TMUX_PANE "$bin"
+    else
+      env -u TMUX -u TMUX_PANE "$bin" --help
     fi
-    case "$1" in
-      list|ls|help|--help|-h|install|config|doctor|detach)
+    return
+  fi
+  case "$1" in
+    list|ls|help|--help|-h|install|config|doctor|detach)
+      env -u TMUX -u TMUX_PANE "$bin" "$@"
+      ;;
+    *)
+      if [[ $is_tty -eq 1 ]]; then
+        env -u TMUX -u TMUX_PANE "$bin" -t "$@"
+      else
         env -u TMUX -u TMUX_PANE "$bin" "$@"
-        ;;
-      *)
-        if [[ $is_tty -eq 1 ]]; then
-          env -u TMUX -u TMUX_PANE "$bin" -t "$@"
-        else
-          env -u TMUX -u TMUX_PANE "$bin" "$@"
-        fi
-        ;;
-    esac
-  }
+      fi
+      ;;
+  esac
+}
+_vibe_anchor_run() {
+  local name="$1"; shift
+  local bin="$HOME/.local/bin/$name"
+  local rc=0
+  # Ctrl-C 打断时也要把 glob 状态还原：先暂存原有 INT trap，临时接管后还原。
+  local prev_int
+  prev_int="$(trap -p INT)"
+  trap '_vibe_anchor_noglob_off' INT
+  if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" || -n "${CLAUDECODE:-}" ]]; then
+    _vibe_anchor_wrap "$bin" "$@"
+  else
+    command "$bin" "$@"
+  fi
+  rc=$?
+  _vibe_anchor_noglob_off
+  if [[ -n "$prev_int" ]]; then eval "$prev_int"; else trap - INT; fi
+  return $rc
+}
+if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" || -n "${CLAUDECODE:-}" ]]; then
   va() { _vibe_anchor_wrap "$HOME/.local/bin/va" "$@"; }
-  vc() { _vibe_anchor_wrap "$HOME/.local/bin/vc" "$@"; }
-  vibe-anchor() { _vibe_anchor_wrap "$HOME/.local/bin/vibe-anchor" "$@"; }
-  vibe-claude() { _vibe_anchor_wrap "$HOME/.local/bin/vibe-claude" "$@"; }
   vcl() { _vibe_anchor_wrap "$HOME/.local/bin/vcl" "$@"; }
-  vck() { _vibe_anchor_wrap "$HOME/.local/bin/vck" "$@"; }
   vca() { _vibe_anchor_wrap "$HOME/.local/bin/vca" "$@"; }
   vcn() { _vibe_anchor_wrap "$HOME/.local/bin/vcn" "$@"; }
   vcr() { _vibe_anchor_wrap "$HOME/.local/bin/vcr" "$@"; }
@@ -95,6 +127,19 @@ if [[ -n "${CLAUDE_CODE_SESSION_ID:-}" || -n "${CLAUDECODE:-}" ]]; then
   vcp() { _vibe_anchor_wrap "$HOME/.local/bin/vcp" "$@"; }
   vcc() { _vibe_anchor_wrap "$HOME/.local/bin/vcc" "$@"; }
   vce() { _vibe_anchor_wrap "$HOME/.local/bin/vce" "$@"; }
+  # 这 4 个还要给交互 alias 复用，走 _vibe_anchor_run（claude 环境内部仍走 _vibe_anchor_wrap）
+  vc() { _vibe_anchor_run vc "$@"; }
+  vck() { _vibe_anchor_run vck "$@"; }
+  vibe-anchor() { _vibe_anchor_run vibe-anchor "$@"; }
+  vibe-claude() { _vibe_anchor_run vibe-claude "$@"; }
+fi
+if [[ $- == *i* ]]; then
+  # 交互终端（普通终端与 Claude 子会话交互 shell 都生效）：bash alias 在命令行解析期
+  # 阻止 `*` 展开，让通配符原样到达程序；执行完立刻恢复。
+  alias vck='_vibe_anchor_noglob_on; _vibe_anchor_run vck'
+  alias vc='_vibe_anchor_noglob_on; _vibe_anchor_run vc'
+  alias vibe-anchor='_vibe_anchor_noglob_on; _vibe_anchor_run vibe-anchor'
+  alias vibe-claude='_vibe_anchor_noglob_on; _vibe_anchor_run vibe-claude'
 fi
 
 # bash tab 补全（交互 shell；普通终端与 Claude 子 shell 都生效）

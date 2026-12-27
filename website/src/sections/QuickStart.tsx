@@ -24,7 +24,7 @@ const SHORTCUTS: [string, string][] = [
   ['vc <目标>', '接管：会话名 / 短号 2 / 目录 / session-id 前缀'],
   ['Ctrl-z', '安全离开 attach，会话继续后台跑'],
   ['vc new <launcher>', '当前目录起新会话（同目录可多会话）'],
-  ['vc k <目标>', '关闭会话（有客户端连接或 hold 时确认）'],
+  ['vc k <目标> / vck *', '关闭会话（支持通配符；有客户端连接或 hold 时确认）'],
   ['vc release <目标>', '交还 auto 自动模式'],
   ['va doctor', '体检 tmux / AI CLI / launcher / systemd'],
   ['va keep --all', '保活巡检（retrying 不打扰）'],

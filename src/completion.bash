@@ -200,6 +200,10 @@ _va_complete() {
       while IFS= read -r _t; do
         [[ -n "$_t" ]] && _cands+=("$_t")
       done < <(_va_attach_targets "$cur")
+      # kill / vck 支持通配符：无输入或输入像模式时提示几个常用写法（不会干扰已有会话名补全）
+      if [[ -z "$cur" || "$cur" == *[*?\[]* ]]; then
+        _cands+=("*" "va-*" "va-vibe-anchor-*")
+      fi
       COMPREPLY=("${_cands[@]}")
     fi
     return 0

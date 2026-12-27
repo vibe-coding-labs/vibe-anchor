@@ -87,6 +87,7 @@ vc vibe-anchor-2       # 直接接管：裸目标等价 attach（也支持 vc 2 
 vibe-claude a / ls     # 子命令简写：a=attach ls=list n=new r=release d=detach p=prompt c=capture
 vcl                    # = vibe-claude list（快捷命令，install 自动软链）
 vck va-a-1 va-b-2      # = vibe-claude kill（支持一次多个目标）
+vck '*'                # 通配符：关闭当前目录全部会话（va-*、va-vibe-anchor-*、[12] 等；全局加 --all）
 vca / vcn / vcr / vcd  # = attach / new / release / detach
 vcs / vcp / vcc / vcg  # = send / prompt / capture / global
 vce                    # = events（可观测性事件日志）
@@ -125,9 +126,15 @@ vc k -f <会话名>          # -f/--force：跳过选择性确认（也会跳过
 vc k <会话1> <会话2> ...  # 一次关闭多个会话（支持连续输入多个 ID；先全量校验，非法/被拒则整体不执行）
 vc k                      # 当前目录只绑定 1 个会话时可省略目标
 vc k <子串>               # 子串匹配（唯一时）
+vck '*'                   # 通配符：关闭当前目录绑定的全部会话（* ? [...]，如 va-vibe-anchor-* / va-*-[12]）
+vck '*' --all             # 通配符跨目录：匹配全部托管会话（模式含 / 时按目录路径匹配）
+vc k 'va-*' -f            # -f 跳过选择性确认；通配符一次匹配多个时只确认一次
 vc kill <会话名> -f       # 旧写法 -y/--yes 仍兼容，等价 -f
 ```
 
+- **通配符**：`*` 任意长度、`?` 单字符、`[...]` 字符类（`[12]`、`[a-z]`、`[!0-9]`）。不加 `--all` 时只匹配**当前目录绑定**的会话（`vck '*'` 不会误关别的项目）；模式里含 `/`（如 `'/home/ci/proj-*'`）按目录绝对路径匹配、自动跨目录；`--all` 匹配全部托管会话。通配符只匹配 vibe-anchor 托管会话（`va-*`），不碰 `va-view-*` 等临时会话；一个都没匹配到会报错，而不是静默当作「已关闭 0 个」。
+- **为什么 `vck *` 不会先被 shell 展开成文件名**：`install` 写进 `~/.local/bin/vibe-anchor-shell.sh` 的 shell hook 会给交互 shell 的 `vck` / `vc` / `vibe-anchor` / `vibe-claude` 套一层 no-glob 包装（bash `alias` + `set -f`，执行完/被 Ctrl-C 打断后立即恢复原来的 glob 状态），`*` 原样传给程序自己匹配。不用记引号；已经手动 `set -f` 时也照常工作。
+- 未装 shell hook 时（比如裸跑二进制或别的 shell），通配符需要自己加引号：`vck '*'`，避免被 shell 先展开为当前目录文件名。
 - 关闭 = `tmux kill-session` + 删启动脚本 + 从 registry 移除；`list` 里不再显示，`ensure` 也不会再把它拉起来。
 - 在 TUI（`va`）里选中会话按 `x` → 按 `y` 确认关闭；`d` 只是分离客户端（不杀会话）。
 - 只想暂时离开、让会话继续跑：`Ctrl-z` / `Ctrl-b d`（见上）；`vc detach <会话>` 从外面踢掉所有客户端。
@@ -274,7 +281,7 @@ vibe-anchor anchor  <目标>                     # PNG 截图 -> ~/.local/state/
 vibe-anchor release <目标>      # 交还 auto（working 时拒绝，VIBE_ANCHOR_FORCE=1 强制）
 vibe-anchor detach  <目标>      # 从外面分离所有客户端（安全退出 attach 的远程版）
 vibe-anchor restart <目标>      # 重新拉起（同目录 key 不变，保留原启动参数）
-vibe-anchor kill <目标> [<目标2> ...] [-f]  # 关闭并移除（可一次关多个；有人连接/hold 时会选择性确认，-f 强制跳过；目标可省略=当前目录）
+vibe-anchor kill <目标> [<目标2> ...] [-f]  # 关闭并移除（可一次关多个；目标支持通配符 * ? [...]，默认只匹配当前目录，--all 全局；有人连接/hold 时会选择性确认，-f 强制跳过；目标可省略=当前目录）
 vibe-anchor recover             # registry 记录 vs tmux 实际存活
 vibe-anchor ensure              # 按 registry 拉起所有消失/死掉的会话（timer 每分钟跑）
 vibe-anchor ensure --dry-run

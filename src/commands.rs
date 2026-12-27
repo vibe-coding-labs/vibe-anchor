@@ -306,6 +306,168 @@ pub(crate) fn match_candidates(
     pick(by_sub)
 }
 
+/// 目标是否含通配符元字符（`*` / `?` / `[`）。
+pub(crate) fn is_glob_pattern(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || s.contains('[')
+}
+
+/// 字符类 `[...]` 匹配：`pat[start]` 必须是 `[`；返回 (结束后的下标, 是否匹配)。
+/// 支持 `[abc]`、`[a-z]`、`[!abc]` / `[^abc]` 取反；没有闭合 `]` 时返回 None（按字面 `[` 处理）。
+fn match_char_class(pat: &[char], start: usize, ch: char) -> Option<(usize, bool)> {
+    let mut i = start + 1;
+    if i >= pat.len() {
+        return None;
+    }
+    let negate = pat[i] == '!' || pat[i] == '^';
+    if negate {
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < pat.len() {
+        let c = pat[i];
+        if c == ']' && !first {
+            return Some((i + 1, if negate { !matched } else { matched }));
+        }
+        first = false;
+        if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+            if c <= ch && ch <= pat[i + 2] {
+                matched = true;
+            }
+            i += 3;
+        } else {
+            if c == ch {
+                matched = true;
+            }
+            i += 1;
+        }
+    }
+    None
+}
+
+/// 通配符匹配：`*` 任意长度、`?` 任意单字符、`[...]` 字符类；其余按字面。
+/// 迭代 + 星号回溯，避免递归回溯在 `*****` 上指数爆炸。
+pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < t.len() {
+        if pi < p.len() {
+            match p[pi] {
+                '*' => {
+                    star = Some(pi);
+                    star_ti = ti;
+                    pi += 1;
+                    continue;
+                }
+                '?' => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                '[' => {
+                    if let Some((next, ok)) = match_char_class(&p, pi, t[ti]) {
+                        if ok {
+                            pi = next;
+                            ti += 1;
+                            continue;
+                        }
+                    } else if p[pi] == t[ti] {
+                        pi += 1;
+                        ti += 1;
+                        continue;
+                    }
+                }
+                c if c == t[ti] => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // 失配：回溯到最近一个 `*`，让它多吞一个字符
+        if let Some(s) = star {
+            pi = s + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+/// 通配符目标匹配候选会话，返回命中的下标。
+/// - `scope_dir = Some(dir)`：只在该目录绑定的会话里匹配（`vck *` 默认范围，避免误杀别的项目）；
+///   `None`：全部会话（`--all`）。
+/// - 模式含 `/`：按会话的目录绝对路径匹配；否则按会话名匹配（完整 `va-xxx` 或去掉 `va-` 的短名都认）。
+pub(crate) fn match_glob_candidates(
+    cands: &[Candidate],
+    pattern: &str,
+    scope_dir: Option<&str>,
+) -> Vec<usize> {
+    cands
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| {
+            if let Some(d) = scope_dir {
+                if c.dir != d {
+                    return None;
+                }
+            }
+            let hit = if pattern.contains('/') {
+                !c.dir.is_empty() && glob_match(pattern, &c.dir)
+            } else {
+                let short = c
+                    .session
+                    .strip_prefix(tmux::SESSION_PREFIX)
+                    .unwrap_or(&c.session);
+                glob_match(pattern, &c.session) || glob_match(pattern, short)
+            };
+            if hit { Some(i) } else { None }
+        })
+        .collect()
+}
+
+/// 通配符目标 → 展开为多个会话（只匹配 vibe-anchor 托管会话 `va-*`）。
+/// `scope_dir = Some(dir)` 只匹配绑定在该目录的会话；`None` = 全部托管会话。
+/// 顺序沿用 tmux list-panes 的顺序，方便输出稳定。
+fn expand_glob_target(
+    ctx: &Ctx,
+    pattern: &str,
+    scope_dir: Option<&str>,
+) -> Result<Vec<Resolved>, String> {
+    let panes: Vec<PaneInfo> = ctx
+        .tmux
+        .list_panes()
+        .into_iter()
+        .filter(|p| p.is_managed())
+        .collect();
+    let cands: Vec<Candidate> = panes
+        .iter()
+        .map(|p| Candidate {
+            session: p.session.clone(),
+            dir: dir_of(p),
+            sid: String::new(),
+        })
+        .collect();
+    let idx = match_glob_candidates(&cands, pattern, scope_dir);
+    let mut out = Vec::with_capacity(idx.len());
+    for i in idx {
+        let pane = panes[i].clone();
+        let screen = ctx.tmux.capture(&pane.session).unwrap_or_default();
+        let st = status::classify(&pane, &screen);
+        out.push(Resolved { pane, status: st, screen });
+    }
+    Ok(out)
+}
+
 /// 把一个 target（会话名 / 短序号 / session_id 前缀 / 目录 / 唯一子串）解析到具体 pane。
 /// 找不到时返回带提示的错误（保持原有文案）。
 fn resolve_target(ctx: &Ctx, target: &str) -> Result<Resolved, String> {
@@ -2351,7 +2513,7 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
         if mine.len() > 1 {
             let names: Vec<String> = mine.iter().map(|p| p.session.clone()).collect();
             return Err(format!(
-                "当前目录有 {} 个会话：{}；请指定要关闭的会话名（vc k <会话> [<会话> ...]）",
+                "当前目录有 {} 个会话：{}；请指定要关闭的会话名（vc k <会话> [<会话> ...]），或用通配符一次关闭全部（vck '*' / vc k '*'；全局加 --all）",
                 mine.len(),
                 names.join(", ")
             ));
@@ -2365,7 +2527,43 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
     let force = args.force || args.yes;
     let mut resolved: Vec<Resolved> = Vec::new();
     let mut errors: Vec<String> = Vec::new();
+    // 通配符默认范围：当前目录绑定的会话（只关本项目的 `*`）；--all 才放开到全部托管会话。
+    // 模式里带 `/`（目录绝对/相对路径的 glob）时自然跨目录，不受当前目录范围限制。
+    let cwd_abs = util::normalize_abs(".")?.to_string_lossy().to_string();
     for t in &targets {
+        if is_glob_pattern(t) {
+            let scope = if args.all || t.contains('/') {
+                None
+            } else {
+                Some(cwd_abs.as_str())
+            };
+            match expand_glob_target(ctx, t, scope) {
+                Ok(rs) => {
+                    if rs.is_empty() {
+                        errors.push(format!(
+                            "通配符 `{t}` 没有匹配到任何会话（{}）",
+                            if let Some(d) = scope {
+                                format!("范围：当前目录 {d}；要匹配全部托管会话请加 --all")
+                            } else {
+                                "范围：全部托管会话".to_string()
+                            }
+                        ));
+                        continue;
+                    }
+                    for r in rs {
+                        if force {
+                            resolved.push(r);
+                        } else if let Err(e) = agent_guard(&r.pane, "kill") {
+                            errors.push(e);
+                        } else {
+                            resolved.push(r);
+                        }
+                    }
+                }
+                Err(e) => errors.push(e),
+            }
+            continue;
+        }
         match resolve_target(ctx, t) {
             Ok(r) => {
                 if force {
@@ -2384,12 +2582,16 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
         // 任何目标无效/被护栏拒绝：不执行任何 kill，整体报错（原子语义，便于脚本使用）。
         return Err(errors.join("；"));
     }
+    if resolved.is_empty() {
+        return Err("没有匹配到可关闭的会话".into());
+    }
     // 去重（同一会话被多个别名指向时只关一次）
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     resolved.retain(|r| seen.insert(r.pane.session.clone()));
 
     // 选择性确认：只有存在「有人连接 / 人工接管 hold」的会话且未加 -f 时才询问；
     // 无人连接的普通会话直接关闭（不烦人）；非 tty（脚本/管道）拒绝并提示加 -f。
+    // 通配符一次匹配多个会话时也只问一次，并列出所有风险会话。
     if !force {
         let risky: Vec<&Resolved> = resolved
             .iter()
@@ -4392,6 +4594,54 @@ mod target_tests {
         assert!(!looks_like_session_id("no-such-zzz"));
         // 真实场景：cc-agent-001 有字母 o/p/n 等非 hex → 不被误当 session id
         assert!(!looks_like_session_id("cc-agent-001"));
+    }
+
+    #[test]
+    fn glob_match_wildcards() {
+        assert!(glob_match("*", "anything"));
+        assert!(glob_match("*", ""));
+        assert!(glob_match("va-*", "va-foo-1"));
+        assert!(!glob_match("va-*", "cc-agent-001"));
+        assert!(glob_match("va-*-1", "va-foo-1"));
+        assert!(glob_match("va-???-1", "va-foo-1"));
+        assert!(!glob_match("va-?-1", "va-foo-1"));
+        assert!(!glob_match("va-???-1", "va-foo-11"));
+        assert!(glob_match("va-*-[12]", "va-vibe-anchor-2"));
+        assert!(!glob_match("va-*-[12]", "va-vibe-anchor-3"));
+        assert!(glob_match("va-[!0-9]*", "va-x"));
+        assert!(!glob_match("va-[!0-9]*", "va-1x"));
+        // 字面量 / 未闭合字符类不当通配
+        assert!(glob_match("va-foo-1", "va-foo-1"));
+        assert!(glob_match("va-[abc", "va-[abc"));
+        assert!(!glob_match("va-[abc", "va-a"));
+        // 连续 * 不回溯爆炸
+        assert!(glob_match("********************************", "x"));
+        assert!(!glob_match("*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    }
+
+    #[test]
+    fn glob_matches_only_managed_sessions_and_obeys_dir_scope() {
+        let mut cs = cands();
+        cs.push(c("va-vibe-anchor-10", "/home/u/vibe-anchor", ""));
+        cs.push(c("va-zeta-1", "/home/u/zeta", ""));
+        // 只看当目录：vibe-anchor 的 3 个都命中
+        let hit = match_glob_candidates(&cs, "*", Some("/home/u/vibe-anchor"));
+        assert_eq!(hit, vec![0, 1, 5]);
+        // 全局：所有候选
+        let all = match_glob_candidates(&cs, "*", None);
+        assert_eq!(all, vec![0, 1, 2, 3, 4, 5, 6]);
+        // 会话名 glob（完整名 / 去掉 va- 的短名都认）
+        let hit = match_glob_candidates(&cs, "va-vibe-anchor-*", None);
+        assert_eq!(hit, vec![0, 1, 5]);
+        let hit = match_glob_candidates(&cs, "vibe-anchor-?", None);
+        assert_eq!(hit, vec![0, 1]);
+        // 含 / 的模式按目录路径匹配（可跨目录）
+        let hit = match_glob_candidates(&cs, "/home/u/*", None);
+        assert_eq!(hit, vec![0, 1, 2, 3, 4, 5, 6]);
+        let hit = match_glob_candidates(&cs, "/home/u/vibe-*", None);
+        assert_eq!(hit, vec![0, 1, 5]);
+        // 不匹配任何会话时返回空
+        assert!(match_glob_candidates(&cs, "nope-*", None).is_empty());
     }
 
     #[test]
