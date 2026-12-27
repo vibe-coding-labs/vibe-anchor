@@ -18,6 +18,7 @@
 //! dead_ttl_secs = 3600       # 已退出会话保留秒数（0=不按时间清理）
 //! idle_ttl_secs = 0          # 空闲且 detached 会话保留秒数（0=不清理）
 //! memory_mb = 0              # 托管 claude 进程 RSS 总和上限 MB（0=不限）
+//! auto_compact_window = 150000 # Claude 家族注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW（0=关闭）
 //!
 //! [launchers]
 //! # 名字 = PATH 上的命令，或绝对路径
@@ -55,6 +56,11 @@ pub struct Limits {
     pub idle_ttl_secs: i64,
     /// 所有托管 claude 进程 RSS 总和上限 MB（0 = 不限）；超过时 prune 清理最老的 idle 会话
     pub max_memory_mb: u64,
+    /// 为 Claude 家族启动器注入 `CLAUDE_CODE_AUTO_COMPACT_WINDOW`（默认 150000）：
+    /// 让 Claude Code 在上下文接近该 token 数时自动 compact，避免上下文一路涨到 300k~500k
+    /// 导致每轮 cache_read 成本失控（本机实测 349 轮平均上下文 293k、cache_read 1.02 亿 tokens）。
+    /// 0 = 关闭（不注入）；[env] 已显式设置该变量时不覆盖。
+    pub auto_compact_window: u64,
 }
 
 impl Default for Limits {
@@ -65,6 +71,7 @@ impl Default for Limits {
             dead_ttl_secs: 3600,
             idle_ttl_secs: 0,
             max_memory_mb: 0,
+            auto_compact_window: 150_000,
         }
     }
 }

@@ -4161,6 +4161,10 @@ socket = "{}"
 cols = {}
 rows = {}
 
+[limits]
+# Claude 家族启动器注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW（上下文接近该 token 数自动 compact；0=关闭）
+auto_compact_window = {}
+
 [launchers]
 # 名字 = PATH 上的命令或绝对路径，可写 @别名 使用
 # my-fast = "cc-opencode"
@@ -4175,7 +4179,8 @@ rows = {}
             .join(", "),
         cfg.tmux.socket,
         cfg.tmux.cols,
-        cfg.tmux.rows
+        cfg.tmux.rows,
+        cfg.limits.auto_compact_window
     )
 }
 

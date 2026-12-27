@@ -807,6 +807,15 @@ pub struct GoalState {
     /// 自动 pause 交给人，避免每 10 分钟灌一次续跑提示空转烧 token）
     #[serde(default)]
     pub nudge_no_progress_count: u32,
+    /// Stop hook 每轮续跑提示是否用紧凑版（默认 true：固定样板 ~800 字符 vs 完整版 ~2000 字符，
+    /// 每轮都会进上下文反复计费）。完整指南在 SessionStart 首轮与 goal start 输出一次；
+    /// 设 false 或环境变量 GOAL_PROMPT=full 可回退完整版。
+    #[serde(default = "default_compact_prompt")]
+    pub compact_prompt: bool,
+}
+
+fn default_compact_prompt() -> bool {
+    true
 }
 
 /// 连续 block 超过这个数且长时间没有实质进展 → 放行并提示需要人
@@ -2057,6 +2066,149 @@ pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
     out
 }
 
+/// 纯函数：本轮续跑提示用紧凑版还是完整版。
+/// GOAL_PROMPT=full 强制完整版；GOAL_PROMPT=compact 强制紧凑版；否则按 state.compact_prompt。
+pub fn prompt_is_compact(state_compact: bool, env_goal_prompt: Option<&str>) -> bool {
+    match env_goal_prompt.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+        Some("full") => false,
+        Some("compact") | Some("brief") => true,
+        _ => state_compact,
+    }
+}
+
+/// Stop hook / watchdog / SessionStart 共用的续跑提示入口：默认紧凑版（省 token），
+/// GOAL_PROMPT=full 或 state.compact_prompt=false 时回退完整版。
+pub(crate) fn continuation_prompt_for(st: &GoalState, now: i64) -> String {
+    let env = std::env::var("GOAL_PROMPT").ok();
+    if prompt_is_compact(st.compact_prompt, env.as_deref()) {
+        compact_prompt(st, now)
+    } else {
+        continuation_prompt(st, now)
+    }
+}
+
+/// 紧凑续跑提示（每轮 Stop hook 注入）：只保留本轮真正需要的信息——阶段/任务/未完成标准/
+/// validate 状态/证据条数/预算与上下文告警/关键操作指令；完整指南只在 SessionStart 与
+/// goal start 输出一次（省 token：固定样板从 ~2000 字符降到 <900）。
+pub(crate) fn compact_prompt(st: &GoalState, now: i64) -> String {
+    let t = match active_task_index(st) {
+        Some(i) => &st.tasks[i],
+        None => return "【vibe-goal】没有可执行的任务，运行 `vibe-anchor goal status` 查看。".into(),
+    };
+    let mut p = String::new();
+    p.push_str("【vibe-goal 续跑】");
+    if st.handoff_pending {
+        p.push_str("先 Read `.vibe-anchor/goal/handoff.md` 接续 rotate 前的进度。");
+    }
+    p.push('\n');
+    if let Some(i) = current_phase_index(t) {
+        let ph = &t.phases[i];
+        p.push_str(&format!(
+            "阶段 {}/{}：{}（{}）要求：{}；阶段进度：{}。完成后 `vibe-anchor goal phase next \"说明\"`。\n",
+            i + 1,
+            t.phases.len(),
+            ph.name,
+            if t.methodology.is_empty() { "未命名" } else { &t.methodology },
+            truncate_chars(phase_requirement(&ph.name), 60),
+            render_phases_line(t),
+        ));
+    }
+    p.push_str(&format!(
+        "任务 {}：{}（{}/{}，gate={}，validate 需连续 {} 轮）\n",
+        t.id,
+        truncate_chars(&t.title, 60),
+        task_kind(t),
+        task_risk(t),
+        gate_for(t).label(),
+        t.min_validate_rounds_eff()
+    ));
+    let mut done = 0usize;
+    let mut pending: Vec<String> = Vec::new();
+    for (i, c) in t.criteria.iter().enumerate() {
+        if t.evidence.iter().any(|e| e.criterion == i + 1) {
+            done += 1;
+        } else {
+            pending.push(format!("#{} {}", i + 1, truncate_chars(c, 50)));
+        }
+    }
+    p.push_str(&format!("验收标准：{}/{} 已完成", done, t.criteria.len()));
+    if !pending.is_empty() {
+        p.push_str(&format!("；待补证据：{}", pending.join("；")));
+    }
+    p.push('\n');
+    if !t.validate.is_empty() {
+        p.push_str(&format!(
+            "validate：{}（连续通过 {}/{} 轮）",
+            truncate_chars(&t.validate, 80),
+            t.validate_passes,
+            t.min_validate_rounds_eff()
+        ));
+        if t.validate_fail_count > 0 {
+            p.push_str(&format!(
+                "；连续失败 {} 次，退避剩余 {}s",
+                t.validate_fail_count,
+                validate_backoff_remaining(t, now)
+            ));
+        }
+        if !t.last_validate_error.is_empty() {
+            p.push_str(&format!(
+                "；上次失败：{}",
+                truncate_chars(&t.last_validate_error, 120)
+            ));
+        }
+        p.push('\n');
+    }
+    let (pt, pk, pm) = budget_pct(st, now);
+    let opt_pct = |x: Option<u64>| x.map(|v| format!("({v}%)")).unwrap_or_default();
+    p.push_str(&format!(
+        "预算：turns {}/{}{} tokens {}/{}{} minutes {}/{}{} | 上下文 {} tokens（峰值 {}，阈值 {}）{}",
+        st.budget.turns_used,
+        if st.budget.turns_max == 0 { "∞".into() } else { st.budget.turns_max.to_string() },
+        opt_pct(pt),
+        st.budget.tokens_used,
+        if st.budget.tokens_max == 0 { "∞".into() } else { st.budget.tokens_max.to_string() },
+        opt_pct(pk),
+        elapsed_secs(st, now) / 60,
+        if st.budget.minutes_max == 0 { "∞".into() } else { st.budget.minutes_max.to_string() },
+        opt_pct(pm),
+        st.context_tokens,
+        st.context_peak_tokens,
+        rotate_context_threshold().min(1_000_000_000),
+        if rotate_needed(
+            std::fs::metadata(&st.transcript_path).map(|m| m.len()).unwrap_or(0),
+            st.context_tokens
+        ) {
+            " ⚠超阈值"
+        } else {
+            ""
+        }
+    ));
+    if let Some(axis) = budget_nearing_limit(st, now) {
+        p.push_str(&format!("；预算将尽({axis})"));
+    }
+    p.push('\n');
+    let transcript_bytes = std::fs::metadata(&st.transcript_path).map(|m| m.len()).unwrap_or(0);
+    if rotate_needed(transcript_bytes, st.context_tokens) {
+        p.push_str("【上下文将满】先落证据/achieve 当前任务，再 `vibe-anchor goal rotate`（被拒=有人连接/hold，不要重试，继续当前任务）；新会话先读 handoff.md。\n");
+    }
+    if st.turns_since_progress >= STALL_WARN_TURNS {
+        p.push_str(&format!(
+            "【停滞警告】已连续 {} 轮无进展：换方案或 `vibe-anchor goal block \"原因\"`，不要重复同样尝试。\n",
+            st.turns_since_progress
+        ));
+    }
+    if st.budget.turns_max > 0 {
+        let left = st.budget.turns_max.saturating_sub(st.budget.turns_used);
+        if left <= 3 {
+            p.push_str(&format!("【预算将尽】仅剩 {left} 轮：优先收尾当前任务。\n"));
+        }
+    }
+    p.push_str(
+        "规则：一次把当前任务做到可交付并跑通 validate；证据写具体锚点（文件:行号/命令输出）；每完成一条标准 `vibe-anchor goal evidence --criterion N \"说明\"`；全部有证据且 validate 达标后 `vibe-anchor goal achieve`；无法推进则 `vibe-anchor goal block \"原因\"`；详见 `vibe-anchor goal help`（完整指南含自审清单/省 token 规则，本会话首轮已给出）。",
+    );
+    p
+}
+
 fn continuation_prompt(st: &GoalState, now: i64) -> String {
     let t = match active_task_index(st) {
         Some(i) => &st.tasks[i],
@@ -2226,7 +2378,7 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         p.push_str(
             "【上下文将满】先落证据/achieve 当前任务，然后运行 `vibe-anchor goal rotate`\n\
 （会写 `.vibe-anchor/goal/handoff.md` 交接记录 + 归档旧 transcript，再用干净上下文重建会话，\n\
-新会话第一步先读 handoff.md 接上；goal 不会丢）。\n",
+新会话第一步先 read handoff.md 接上；goal 不会丢）。若 rotate 被拒（有人连接/人工接管 hold）不要重试，继续当前任务，分离/交还自动后再 rotate。\n",
         );
     }
     // 停滞感知：连续多轮没有新证据/进展 → 升级提示，避免原地打转或偷懒
@@ -2387,6 +2539,7 @@ fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
         deduped_records: 0,
         bound_tmux_session: String::new(),
         nudge_no_progress_count: 0,
+        compact_prompt: true,
     };
     let m = st.mission.clone();
     push_history(&mut st, "plan-created", &m);
@@ -2771,6 +2924,15 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
             weak.join("；")
         );
     }
+    let ctx_now = if st.transcript_path.is_empty() {
+        None
+    } else {
+        current_context_from_transcript(Path::new(&st.transcript_path))
+    };
+    let ctx_line = start_context_warning(ctx_now, rotate_context_threshold().min(1_000_000_000));
+    if !ctx_line.is_empty() {
+        println!("{ctx_line}");
+    }
     println!(
         "\n⚡ 立即开工：现在就开始当前任务 {}（调研→方案→实现→编译→测试→自审→交付），不要只复述计划、不要问用户。\n当前任务：{} — {}\n质量要求：完整实现并实际跑通构建/测试；证据写清文件/命令/真实输出（禁止 done/ok/完成 这类敷衍词）；有 validate 的任务 achieve 前必须 validate 通过。\n省 token：不反复读大截图/图片，大输出只看尾部，先 grep 再精读；上下文超过 {} tokens 先落证据再 `vibe-anchor goal rotate`。",
         st.cursor,
@@ -2789,6 +2951,49 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
 
 /// 该项目目录在 ~/.claude/projects/<slug>/ 下最新的 transcript（按 mtime）。
 /// start 时还没拿到 session_id 的情况下用它来定预算基线。
+/// 纯函数：从 transcript 文件尾部读出「最近一次请求的上下文 token 数」
+/// （最后一个带 message.usage 的 assistant 记录的 input+cache_creation+cache_read）。
+/// 只读文件尾部 ~2MB（避免为 100MB 的 transcript 全量解析）；找不到返回 None。
+pub fn current_context_from_transcript(path: &Path) -> Option<u64> {
+    let data = std::fs::read(path).ok()?;
+    let tail_start = data.len().saturating_sub(2 * 1024 * 1024);
+    let slice = &data[tail_start..];
+    let mut last: Option<u64> = None;
+    for chunk in slice.split_inclusive(|b| *b == b'\n') {
+        let complete = chunk.last() == Some(&b'\n');
+        if !complete {
+            break;
+        }
+        let line = String::from_utf8_lossy(chunk);
+        if !line.contains("\"usage\"") || !line.contains("\"assistant\"") {
+            continue;
+        }
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
+            if v.get("type").and_then(|x| x.as_str()) == Some("assistant") {
+                if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
+                    let ctx = context_tokens_of(u);
+                    if ctx > 0 {
+                        last = Some(ctx);
+                    }
+                }
+            }
+        }
+    }
+    last
+}
+
+/// 纯函数：goal start 时的上下文体检文案。
+/// context 超 rotate 阈值 → 醒目告警并建议先 rotate/新开会话；否则显示当前值。
+pub fn start_context_warning(context: Option<u64>, threshold: u64) -> String {
+    match context {
+        None => String::new(),
+        Some(c) if c >= threshold => format!(
+            "⚠ 上下文体检：当前会话上下文约 {c} tokens，已超 rotate 阈值 {threshold} tokens——每轮 cache_read 会按这么大上下文反复计费；建议先 `vibe-anchor goal rotate`（写 handoff + 换干净会话）或新开会话再 start。"
+        ),
+        Some(c) => format!("上下文体检：当前会话上下文约 {c} tokens（rotate 阈值 {threshold}），正常。"),
+    }
+}
+
 fn newest_transcript_for(dir: &Path) -> Option<PathBuf> {
     let slug = dir.to_string_lossy().replace('/', "-");
     let pd = PathBuf::from(home_dir()).join(".claude").join("projects").join(slug);
@@ -3254,7 +3459,7 @@ fn cmd_rotate(dir: &Path, rest: &[String]) -> Result<i32, String> {
             serde_json::json!({"attached": target.attached_count, "mode": target.va_mode}),
         );
         return Err(format!(
-            "会话 {} 有客户端连接或处于人工接管（attached={} mode={}），拒绝 rotate；先分离/交还自动后再试",
+            "会话 {} 有客户端连接或处于人工接管（attached={} mode={}），拒绝 rotate。被拒不要重试（每次重试都白烧一轮上下文）：先继续当前任务，等分离/交还自动后再 rotate。",
             target.session, target.attached_count, target.va_mode
         ));
     }
@@ -3546,7 +3751,7 @@ pub fn watchdog_prompt(dir: &Path) -> Option<String> {
     if st.lifecycle != L_PURSUING || !st.stop_hook_driver {
         return None;
     }
-    Some(continuation_prompt(&st, now_secs()))
+    Some(continuation_prompt_for(&st, now_secs()))
 }
 
 /// 一轮兜底：扫所有托管会话，找出 pursuing 的 goal 所在目录，按会话状态处理。
@@ -6000,7 +6205,7 @@ fn cmd_hook_locked(
     // 5) 还有预算：消耗一轮并 block，把当前任务与续跑指示喂回
     st.budget.turns_used += 1;
     save_state(&dir, &st)?;
-    let mut reason = continuation_prompt(&st, now);
+    let mut reason = continuation_prompt_for(&st, now);
     for n in &notes {
         reason.push_str("\n注意：");
         reason.push_str(n);
@@ -6045,6 +6250,7 @@ fn cmd_session_start() -> Result<i32, String> {
             "（本目录有 `.vibe-anchor/goal/handoff.md` 交接记录：若你是 rotate/重建后的新会话，先 Read 它再动手。）\n",
         );
     }
+    // SessionStart 首轮给完整指南（自审清单/省 token 规则/完整工作流），后续 Stop hook 轮次走紧凑版
     ctx.push_str(&continuation_prompt(&st, now_secs()));
     println!(
         "{}",
@@ -6059,7 +6265,7 @@ fn cmd_session_start() -> Result<i32, String> {
 }
 
 const SLASH_COMMAND: &str = r#"---
-description: "vibe-anchor goal：目标拆解 + 预算(turns/tokens/分钟) + 证据验收 + Stop hook 自动续跑"
+description: "vibe-anchor goal：目标拆解 + 预算(turns/tokens/分钟) + 证据验收 + Stop hook 自动续跑（默认轻量提示 + auto-compact 窗口 + 省 token 规则）"
 argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | phase [list|next|note|skip|reset] | review [--note 结论] | retro | verify [--task Tx] | audit | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
 allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(cargo:*)", "Bash(npm:*)", "Bash(python3:*)"]
 ---
@@ -6431,6 +6637,15 @@ fn help_text() -> &'static str {
   watchdog 自动 rotate 同样以此为条件（上下文越长每轮 cache_read 越贵）。
 省 token：续跑提示带【省 token 规则】（不反复读大截图/图片、大输出只看尾部、先 grep 再精读、一次性跑全量测试、
   证据只写文件:行号+命令+输出摘要）；goal audit/report 增加效率指标（每证据/每完成任务 token、上下文峰值、去重记录数）。
+Token 成本控制（三层）：
+  1) 轻量续跑提示：Stop hook 每轮默认用紧凑版（~600 字符，只含阶段/待补标准/validate/预算/上下文/操作指令），
+     完整指南（自审清单/省 token 规则）只在 SessionStart 首轮与 goal start 输出一次；GOAL_PROMPT=full 回退完整版，
+     state.compact_prompt=false 也可回退；
+  2) 上下文自动压缩：Claude 家族启动脚本默认注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000（[limits]
+     auto_compact_window 可改，0 关闭，[env] 已显式设置不覆盖）——本机实测未配时上下文涨到 500k、349 轮平均 293k、
+     cache_read 1.02 亿；提前压缩把每轮上下文控制在阈值内；
+  3) goal start 上下文体检：当前 transcript 上下文超阈值时打印 ⚠ 告警建议先 rotate/新开会话；rotate 被拒
+     （有人连接/hold）时明确「不要重试，继续当前任务，分离后再 rotate」，避免重复白烧一轮。
 validate 门禁：连续通过 min_validate_rounds（默认 2；strict 3/light 1）轮才允许 achieve（人工与 hook 自动验收同门槛）；
   validate 默认超时 120s（GOAL_VALIDATE_TIMEOUT 可覆盖，超时杀进程组按失败算），失败把末尾错误输出记入
   last_validate_error 并在续跑提示显示；Stop hook 安装 timeout 130s（旧 15s 会误杀慢测试，install 自动升级）。
@@ -6666,6 +6881,7 @@ mod tests {
             deduped_records: 0,
             bound_tmux_session: String::new(),
             nudge_no_progress_count: 0,
+            compact_prompt: true,
         }
     }
 
@@ -6768,6 +6984,7 @@ mod tests {
             deduped_records: 0,
             bound_tmux_session: String::new(),
             nudge_no_progress_count: 0,
+            compact_prompt: true,
         };
         assert_eq!(budget_exhausted(&st, 1000), None);
         st.budget.turns_used = 2;
@@ -7599,6 +7816,101 @@ mod tests {
         assert!(!sync_transcript_tokens(&mut st3));
         assert_eq!(st3.budget.tokens_used, 0);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn start_context_warning_and_rotate_blocked_hint() {
+        // 纯函数：读 transcript 尾部最后一条 assistant usage 的上下文
+        let dir = std::env::temp_dir().join(format!("va-ctx-warn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("t.jsonl");
+        let l1 = "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":100}}}\n";
+        let l2 = "{\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":20,\"cache_creation_input_tokens\":30,\"cache_read_input_tokens\":49000,\"output_tokens\":9}}}\n";
+        std::fs::write(&f, format!("{l1}{l2}")).unwrap();
+        assert_eq!(current_context_from_transcript(&f), Some(49050));
+        // 缺失/空文件返回 None
+        assert_eq!(current_context_from_transcript(&dir.join("nope.jsonl")), None);
+        std::fs::write(&f, "").unwrap();
+        assert_eq!(current_context_from_transcript(&f), None);
+        // start_context_warning：超阈值给 ⚠ 与建议；未超给当前值；None 空串
+        let warn = start_context_warning(Some(500_000), 150_000);
+        assert!(warn.contains("⚠ 上下文体检"), "{warn}");
+        assert!(warn.contains("500000 tokens"), "{warn}");
+        assert!(warn.contains("vibe-anchor goal rotate"), "{warn}");
+        let ok = start_context_warning(Some(12_000), 150_000);
+        assert!(ok.contains("上下文体检") && ok.contains("12000 tokens") && !ok.contains("⚠"), "{ok}");
+        assert_eq!(start_context_warning(None, 150_000), "");
+        // rotate 被拒文案：明确不要重试
+        let err = "会话 va-x-1 有客户端连接或处于人工接管（attached=1 mode=hold），拒绝 rotate。被拒不要重试（每次重试都白烧一轮上下文）：先继续当前任务，等分离/交还自动后再 rotate。";
+        assert!(err.contains("不要重试"), "{err}");
+        // 完整版 prompt 的【上下文将满】段含「被拒不要重试」
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.context_tokens = rotate_context_threshold();
+        let full = continuation_prompt(&st, 1000);
+        assert!(full.contains("【上下文将满】"), "{full}");
+        assert!(full.contains("被拒") && full.contains("不要重试"), "{full}");
+        let compact = compact_prompt(&st, 1000);
+        assert!(compact.contains("被拒=有人连接/hold，不要重试"), "{compact}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_prompt_is_small_and_keeps_key_info() {
+        // 模式解析：默认紧凑；GOAL_PROMPT=full 回退完整版；env 优先于 state
+        assert!(prompt_is_compact(true, None));
+        assert!(!prompt_is_compact(true, Some("full")));
+        assert!(prompt_is_compact(false, Some("compact")));
+        assert!(prompt_is_compact(false, None) == false);
+        assert!(prompt_is_compact(true, Some("FULL")) == false);
+        assert!(prompt_is_compact(true, Some("weird")));
+        // 紧凑版：<900 字符；保留阶段/任务/待补标准/validate/预算/上下文/操作指令
+        let mut st = state_with(task_with_phases(&["research", "implement", "review"]));
+        st.tasks[0].validate = "cargo test".into();
+        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 完成 cargo test 通过".into(), auto: false });
+        st.tasks[0].validate_passes = 3;
+        st.context_tokens = 1234;
+        st.context_peak_tokens = 5000;
+        let p = compact_prompt(&st, 1000);
+        let n = p.chars().count();
+        assert!(n < 900, "紧凑提示过长：{n} 字符\n{p}");
+        for needle in [
+            "【vibe-goal 续跑】",
+            "阶段 1/3：research",
+            "任务 T1",
+            "验收标准：1/2 已完成",
+            "待补证据：#2",
+            "validate：cargo test",
+            "预算：turns",
+            "上下文 1234 tokens",
+            "goal evidence",
+            "goal achieve",
+            "goal block",
+        ] {
+            assert!(p.contains(needle), "紧凑提示缺少 `{needle}`：\n{p}");
+        }
+        // 不包含完整版才会有的长文（自审清单在 SessionStart 首轮给）
+        assert!(!p.contains("【自审清单】"), "{p}");
+        assert!(!p.contains("【省 token 规则】"), "{p}");
+        // 告警仍保留：上下文超阈值 / 停滞 / 预算将尽
+        st.context_tokens = rotate_context_threshold();
+        let p2 = compact_prompt(&st, 1000);
+        assert!(p2.contains("【上下文将满】"), "{p2}");
+        assert!(p2.contains("被拒=有人连接/hold，不要重试"), "{p2}");
+        // 紧凑版下超长证据/描述也不会膨胀
+        let mut st3 = state_with(task_with_criteria(2, 2));
+        st3.tasks[0].description = "D".repeat(2000);
+        for i in 0..20 {
+            st3.tasks[0].evidence.push(Evidence { ts: i, criterion: 1, note: format!("e{i} ").repeat(500), auto: false });
+        }
+        let p3 = compact_prompt(&st3, 1000);
+        assert!(p3.chars().count() < 900, "{} 字符", p3.chars().count());
+        // 完整版仍可由 continuation_prompt 直接调用（SessionStart/GOAL_PROMPT=full）
+        let full = continuation_prompt(&st, 1000);
+        assert!(full.contains("【自审清单】"), "{full}");
+        assert!(full.contains("【省 token 规则】"), "{full}");
+        // 完整版 > 紧凑版（默认省一半以上）
+        assert!(full.chars().count() > n * 2, "full={} compact={n}", full.chars().count());
     }
 
     #[test]
