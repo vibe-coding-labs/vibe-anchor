@@ -798,6 +798,15 @@ pub struct GoalState {
     /// 被去重的重复 assistant 记录条数（审计用：体现 token 计量修正前的高估量）
     #[serde(default)]
     pub deduped_records: u64,
+    /// 绑定的 tmux 会话名（start 时取 VIBE_ANCHOR_SESSION；同一目录有多个会话时，
+    /// 只有这个会话的 Stop/SessionStart hook 能驱动 goal——防止 rotate 后旧大会话
+    /// 把 session_id 抢回去、用巨大上下文继续跑。空 = 未绑定（兼容旧 state / 手动调用））
+    #[serde(default)]
+    pub bound_tmux_session: String,
+    /// 连续没有进展的 watchdog nudge 次数（mark_progress 清零；达到上限后 watchdog
+    /// 自动 pause 交给人，避免每 10 分钟灌一次续跑提示空转烧 token）
+    #[serde(default)]
+    pub nudge_no_progress_count: u32,
 }
 
 /// 连续 block 超过这个数且长时间没有实质进展 → 放行并提示需要人
@@ -911,6 +920,28 @@ pub fn nudge_backoff_extra_secs(turns_since_progress: u32) -> i64 {
     NUDGE_BACKOFF_BASE_SECS.saturating_mul(n)
 }
 
+/// watchdog 连续无进展 nudge 的默认上限（达到后自动 pause，可通过 GOAL_MAX_NUDGES 覆盖）。
+pub const MAX_NUDGES_DEFAULT: u32 = 3;
+
+/// 纯函数：解析 nudge 上限（<=0 表示不限制）。
+pub fn parse_max_nudges(raw: Option<&str>) -> u32 {
+    match raw.and_then(|v| v.trim().parse::<i64>().ok()) {
+        Some(v) if v <= 0 => 0,
+        Some(v) => v.min(u32::MAX as i64) as u32,
+        None => MAX_NUDGES_DEFAULT,
+    }
+}
+
+/// 当前 nudge 上限（环境变量 GOAL_MAX_NUDGES 可覆盖；<=0 关闭该保护）。
+pub fn max_nudges() -> u32 {
+    parse_max_nudges(std::env::var("GOAL_MAX_NUDGES").ok().as_deref())
+}
+
+/// 纯函数：连续无进展 nudge 次数是否达到上限（上限 0 = 不限制）。
+pub fn nudge_limit_reached(count: u32, limit: u32) -> bool {
+    limit > 0 && count >= limit
+}
+
 fn default_version() -> u32 {
     1
 }
@@ -955,6 +986,27 @@ pub fn project_dir() -> Result<PathBuf, String> {
 fn resolve_hook_dir(input: &HookInput) -> Result<PathBuf, String> {
     let env_dir = std::env::var("VIBE_ANCHOR_DIR").unwrap_or_default();
     resolve_hook_dir_with_env(input, &env_dir)
+}
+
+/// 纯函数：当前 hook 调用是否来自 goal 绑定的 tmux 会话。
+/// 绑定为空（旧 state）或 env 未设置（手动/非 vibe-anchor 会话）时放行；否则必须同名。
+pub(crate) fn hook_session_matches(bound_tmux: &str, env_tmux: &str) -> bool {
+    bound_tmux.is_empty() || env_tmux.is_empty() || bound_tmux == env_tmux
+}
+
+/// 纯函数：hook 收到新的 Claude session_id 时，是否允许重绑 goal。
+/// - 不同 tmux 会话 → 拒绝（多会话同目录时防止旧大会话抢走绑定）；
+/// - 同一 tmux 会话（或未绑定/无 env 的旧调用）→ 允许（重启/--resume/--continue 后 session_id 变化）。
+pub(crate) fn hook_may_rebind_session(
+    bound_tmux: &str,
+    env_tmux: &str,
+    old_session_id: &str,
+    new_session_id: &str,
+) -> bool {
+    if !hook_session_matches(bound_tmux, env_tmux) {
+        return false;
+    }
+    !new_session_id.is_empty() && new_session_id != old_session_id
 }
 
 fn resolve_hook_dir_with_env(input: &HookInput, env_dir: &str) -> Result<PathBuf, String> {
@@ -1127,6 +1179,7 @@ pub fn with_project_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -
 fn mark_progress(st: &mut GoalState) {
     st.consecutive_blocks = 0;
     st.turns_since_progress = 0;
+    st.nudge_no_progress_count = 0;
     st.last_progress_at = now_secs();
     st.handoff_pending = false;
 }
@@ -1994,6 +2047,16 @@ pub fn render_cursor(st: &GoalState, now: i64) -> String {
     out
 }
 
+/// 按字符数截断（超出加 `…`），用于续跑提示里压缩长文本。
+pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let mut out: String = s.chars().take(max.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
 fn continuation_prompt(st: &GoalState, now: i64) -> String {
     let t = match active_task_index(st) {
         Some(i) => &st.tasks[i],
@@ -2036,29 +2099,25 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
     p.push_str(&format!("总目标：{}\n", st.mission));
     p.push_str(&format!("当前任务 {}：{}\n", t.id, t.title));
     if !t.description.is_empty() {
-        p.push_str(&format!("任务描述：{}\n", t.description));
+        p.push_str(&format!("任务描述：{}\n", truncate_chars(&t.description, 600)));
     }
     if t.criteria.is_empty() {
         p.push_str("验收标准：（无显式标准，请自行确保任务真正完成）\n");
     } else {
-        p.push_str("验收标准（每条都必须有证据）：\n");
+        // 每条标准只标 [x]/[ ] 与标准文本：证据全文不再塞进这里（否则每轮重复几千字）
+        p.push_str("验收标准（每条都必须有证据；已完成的标 x，最近证据摘要见下）：\n");
         for (i, c) in t.criteria.iter().enumerate() {
-            let ev: Vec<&str> = t
+            let ev: Vec<&Evidence> = t
                 .evidence
                 .iter()
                 .filter(|e| e.criterion == i + 1)
-                .map(|e| e.note.as_str())
                 .collect();
             p.push_str(&format!(
-                "  [{}] #{} {}{}\n",
+                "  [{}] #{} {}（证据 {} 条）\n",
                 if ev.is_empty() { " " } else { "x" },
                 i + 1,
                 c,
-                if ev.is_empty() {
-                    String::new()
-                } else {
-                    format!("  证据：{}", ev.join("；"))
-                }
+                ev.len()
             ));
         }
     }
@@ -2085,15 +2144,26 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
             ));
         }
     }
-    let all_ev: Vec<String> = t
-        .evidence
-        .iter()
-        .map(|e| format!("  - [criterion {}] {}", e.criterion, e.note))
-        .collect();
-    if !all_ev.is_empty() {
-        p.push_str("已有证据：\n");
-        for e in all_ev.iter().take(20) {
-            p.push_str(e);
+    // 已有证据摘要：按 criterion 汇总「条数 + 最近一条截断摘要」，不重复贴证据全文
+    if !t.evidence.is_empty() {
+        let mut lines: Vec<String> = Vec::new();
+        let mut crits: Vec<usize> = t.evidence.iter().map(|e| e.criterion).collect();
+        crits.sort_unstable();
+        crits.dedup();
+        for c in crits {
+            let evs: Vec<&Evidence> = t.evidence.iter().filter(|e| e.criterion == c).collect();
+            if let Some(last) = evs.last() {
+                lines.push(format!(
+                    "  - [c{}] {} 条，最近：{}",
+                    c,
+                    evs.len(),
+                    truncate_chars(&last.note, 120)
+                ));
+            }
+        }
+        p.push_str("已有证据（摘要）：\n");
+        for l in lines {
+            p.push_str(&l);
             p.push('\n');
         }
     }
@@ -2186,21 +2256,20 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         }
     }
     p.push_str(
-        "\n【全自动模式 · 完整推进】不要复述计划、不要询问、不要等确认；像完整团队一样把当前任务做到可交付：\n\
+        "\n【全自动模式 · 完整推进】不要复述计划/询问/等确认；像完整团队一样把当前任务做到可交付：\n\
 调研（读代码/测试/文档，不凭猜）→ 方案（改动点/边界）→ 实现（含错误处理与测试）→ 跑构建/测试看真实输出 → 自审 → 交付（改了什么、验证了什么）。\n\
-质量要求（缺一不可）：不能只改一半就 achieve、不能把「应该可以」当验证；有 validate 的任务 achieve 前必须真正通过（goal achieve 会同步再跑，失败被拒）；证据必须具体可复核（文件/行号/命令/真实输出，禁止 done/ok/完成 这类敷衍词）；验收标准不合理或与目标冲突时用 `goal block \"原因\"` 说明，不要硬凑。\n\
+质量要求：不能只改一半就 achieve、不能把「应该可以」当验证；有 validate 的任务 achieve 前必须真正通过（goal achieve 会同步再跑，失败被拒）；证据必须具体可复核（文件/行号/命令/真实输出，禁止 done/ok/完成 这类敷衍词）；验收标准不合理时用 `goal block \"原因\"` 说明。\n\
 【自审清单】（achieve 前逐项打勾，不要跳过）：\n\
 - [ ] 逐条对照上面的验收标准：每条都能指出对应的代码/文件/行号或命令输出，不能拿「测试绿了」代替第 2 条起的具体标准；\n\
 - [ ] 回归检查：改动涉及的调用方/相邻功能/旧行为有没有被破坏（跑全量测试，而不只是新测试）；\n\
 - [ ] 边界与错误处理：空输入、多候选、失败/超时/并发（按任务相关度）是否覆盖并测过；\n\
 - [ ] 没有遗留 TODO / 临时调试输出 / 未验证的「应该可以」；\n\
 - [ ] 证据与标准一一对应，且每条都能让别人照着复核（文件:行号 / 命令 / 输出摘要）。\n\
-【省 token 规则】（每轮都会带上下文，成本按上下文长度线性增长）：\n\
-- 不要反复 Read 大图片/截图（一张几百 KB 的 PNG 每次进上下文都会反复付 cache_read）；确需看图只读 1~2 张关键截图，优先用脚本断言 DOM/样式/文本结果代替截图对比；\n\
-- 大输出只看尾部/关键行（测试输出用 tail、grep 过滤、加 -q）；不要 cat 整个大文件，先 grep/读片段再改；\n\
-- 同一文件不要反复整篇读写；改完一次性跑全量测试，不重复跑同一个命令；\n\
-- 上下文 tokens 超阈值时（见下方上下文行）先落证据/achieve 当前任务，再 `vibe-anchor goal rotate` 换干净上下文；不要复制粘贴大段代码/日志到证据里；\n\
-- 证据写「文件:行号 + 命令 + 关键输出摘要」，不要贴大段原文。\n\
+【省 token 规则】（每轮都会带上下文）：\n\
+- 不反复 Read 大图片/截图（几百 KB 的 PNG 每次进上下文都会反复付 cache_read）；优先用脚本断言 DOM/样式/文本代替截图对比；\n\
+- 大输出只看尾部/关键行（tail、grep 过滤）；不要 cat 整个大文件，先 grep/读片段再改；\n\
+- 同一文件不反复整篇读写；改完一次性跑全量测试；\n\
+- 上下文 tokens 超阈值（见下方上下文行）先落证据/achieve 再 `vibe-anchor goal rotate`；证据写「文件:行号 + 命令 + 关键输出摘要」，不贴大段原文。\n\
 结束时（Stop hook 会自动把你带回下一轮，直到达成或预算耗尽）：\n\
 1. 每完成一条验收标准就立即记证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`（validate 通过只自动记 #1 且需连续通过若干轮；#2 起必须逐条给证据）；\n\
 2. 阶段全部通过后才允许 achieve：`vibe-anchor goal phase next \"说明\"` 推进阶段（阶段未走完 achieve 会被拒）；\n\
@@ -2316,6 +2385,8 @@ fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
         context_tokens: 0,
         context_peak_tokens: 0,
         deduped_records: 0,
+        bound_tmux_session: String::new(),
+        nudge_no_progress_count: 0,
     };
     let m = st.mission.clone();
     push_history(&mut st, "plan-created", &m);
@@ -2625,6 +2696,12 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
     st.context_tokens = 0;
     st.context_peak_tokens = 0;
     st.deduped_records = 0;
+    st.nudge_no_progress_count = 0;
+    if let Ok(tmux_name) = std::env::var("VIBE_ANCHOR_SESSION") {
+        if !tmux_name.trim().is_empty() {
+            st.bound_tmux_session = tmux_name;
+        }
+    }
     st.lifecycle = L_PURSUING.into();
     st.started_at = Some(now);
     st.ended_at = None;
@@ -2924,6 +3001,7 @@ fn task_achieved(st: &mut GoalState, idx: usize) -> bool {
 
 fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
+    sync_transcript_tokens(&mut st);
     let idx = if let Some(id) = arg_value(rest, "--task") {
         st.tasks
             .iter()
@@ -3392,6 +3470,9 @@ fn rotate_session_quiet_locked(
     st.tally_last_msg_id.clear();
     st.context_tokens = 0;
     st.context_peak_tokens = 0;
+    if st.bound_tmux_session.is_empty() {
+        st.bound_tmux_session = session.to_string();
+    }
     st.session_id.clear();
     st.consecutive_blocks = 0;
     st.handoff_pending = true;
@@ -3678,6 +3759,24 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                                         "deduped：同一条续跑指令 {DELIVERY_DEDUP_SECS}s 内已投递过（idle {age}s），跳过"
                                     ),
                                 )
+                            } else if nudge_limit_reached(g.nudge_no_progress_count, max_nudges()) {
+                                // 连续 N 次 nudge 都没有进展：自动 pause 交给人，不再继续灌提示烧 token
+                                let cnt = g.nudge_no_progress_count;
+                                let limit = max_nudges();
+                                let _ = update_state(dir_p, |g3| {
+                                    g3.lifecycle = L_PAUSED.into();
+                                    g3.paused_by = "nudge-stalled".into();
+                                    g3.budget.paused_at = now;
+                                    push_history(
+                                        g3,
+                                        "auto-paused",
+                                        &format!("watchdog: 连续 {cnt} 次无进展 nudge（上限 {limit}），自动暂停"),
+                                    );
+                                });
+                                (
+                                    "auto-paused",
+                                    format!("连续 {cnt} 次无进展 nudge（上限 {limit}），已自动暂停（paused_by=nudge-stalled）"),
+                                )
                             } else if age < eff_stall {
                                 (
                                     "ok",
@@ -3692,8 +3791,16 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                                 let _ = tmux.send_enter(&rec.session);
                                 let _ = update_state(dir_p, |g3| {
                                     record_delivery(g3, "nudge", &digest, now);
+                                    g3.nudge_no_progress_count = g3.nudge_no_progress_count.saturating_add(1);
                                 });
-                                ("nudged", format!("idle {age}s，已投递续跑指令"))
+                                (
+                                    "nudged",
+                                    format!(
+                                        "idle {age}s，已投递续跑指令（连续无进展 nudge {}/{}）",
+                                        g.nudge_no_progress_count.saturating_add(1),
+                                        max_nudges()
+                                    ),
+                                )
                             }
                         } else {
                             ("idle", "没有可投递的目标".to_string())
@@ -4715,7 +4822,297 @@ pub fn render_audit(a: &GoalAudit) -> String {
     out
 }
 
+// ---------------------------------------------------------------------------
+// insights：机器级运行分析（聚合本机所有 goal state + watchdog 日志）
+// ---------------------------------------------------------------------------
+
+/// 单条 watchdog 日志解析结果（纯函数：`【时间】 目录 会话 动作 任务 — 说明`）。
+pub(crate) fn parse_watchdog_line(line: &str) -> Option<(String, String, String)> {
+    let line = line.trim();
+    let rest = line.strip_prefix('[')?;
+    let (_, rest) = rest.split_once("] ")?;
+    let mut it = rest.split_whitespace();
+    let _dir = it.next()?;
+    let session = it.next()?.to_string();
+    let action = it.next()?.to_string();
+    Some((session, action, rest.to_string()))
+}
+
+/// 单个 goal state 的摘要（纯函数：给定 state 结构；文件扫描在外层）。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct InsightGoal {
+    pub name: String,
+    pub dir: String,
+    pub lifecycle: String,
+    pub turns_used: u64,
+    pub tokens_used: u64,
+    pub tasks: usize,
+    pub achieved_tasks: usize,
+    pub evidence: usize,
+    pub criteria: usize,
+    pub max_note_chars: usize,
+    pub avg_note_chars: usize,
+    pub context_tokens: u64,
+    pub context_peak_tokens: u64,
+    pub deduped_records: u64,
+    pub nudge_no_progress_count: u32,
+    pub bound_tmux_session: String,
+    pub stale_days: f64,
+}
+
+/// 机器级洞察结果。
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct Insights {
+    pub generated_at: i64,
+    pub goal_count: usize,
+    pub lifecycles: std::collections::BTreeMap<String, usize>,
+    pub total_tokens: u64,
+    pub token_top: Vec<InsightGoal>,
+    pub nudge_actions: std::collections::BTreeMap<String, usize>,
+    pub nudged_sessions_top: Vec<(String, usize)>,
+    pub rotated_sessions_top: Vec<(String, usize)>,
+    pub evidence: usize,
+    pub criteria: usize,
+    pub max_note_chars: usize,
+    pub avg_note_chars: usize,
+    pub goals_without_token_stats: usize,
+    pub stale_pursuing: Vec<InsightGoal>,
+    pub suggestions: Vec<String>,
+}
+
+fn insight_from_state(dir: &Path, st: &GoalState, now: i64) -> InsightGoal {
+    let name = dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let ev_notes: Vec<&str> = st
+        .tasks
+        .iter()
+        .flat_map(|t| t.evidence.iter())
+        .filter(|e| !e.note.is_empty())
+        .map(|e| e.note.as_str())
+        .collect();
+    let note_chars: Vec<usize> = ev_notes.iter().map(|n| n.chars().count()).collect();
+    let max_note = note_chars.iter().copied().max().unwrap_or(0);
+    let avg_note = if note_chars.is_empty() { 0 } else { note_chars.iter().sum::<usize>() / note_chars.len() };
+    let last_ev = st
+        .tasks
+        .iter()
+        .flat_map(|t| t.evidence.iter())
+        .map(|e| e.ts)
+        .max()
+        .unwrap_or(0)
+        .max(st.last_progress_at);
+    let stale_days = if last_ev > 0 && now > last_ev {
+        (now - last_ev) as f64 / 86400.0
+    } else {
+        0.0
+    };
+    InsightGoal {
+        name,
+        dir: dir.to_string_lossy().to_string(),
+        lifecycle: st.lifecycle.clone(),
+        turns_used: st.budget.turns_used,
+        tokens_used: st.budget.tokens_used,
+        tasks: st.tasks.len(),
+        achieved_tasks: st.tasks.iter().filter(|t| t.status == "achieved").count(),
+        evidence: ev_notes.len(),
+        criteria: st.tasks.iter().map(|t| t.criteria.len()).sum(),
+        max_note_chars: max_note,
+        avg_note_chars: avg_note,
+        context_tokens: st.context_tokens,
+        context_peak_tokens: st.context_peak_tokens,
+        deduped_records: st.deduped_records,
+        nudge_no_progress_count: st.nudge_no_progress_count,
+        bound_tmux_session: st.bound_tmux_session.clone(),
+        stale_days,
+    }
+}
+
+/// 纯聚合（测试友好）：把扫描到的 (dir, GoalState) 与 watchdog 日志行合成 Insights。
+pub(crate) fn build_insights(
+    states: &[(PathBuf, GoalState)],
+    watchdog_lines: &[String],
+    now: i64,
+    top: usize,
+) -> Insights {
+    let mut out = Insights {
+        generated_at: now,
+        goal_count: states.len(),
+        ..Default::default()
+    };
+    let mut goals: Vec<InsightGoal> = Vec::new();
+    for (dir, st) in states {
+        *out.lifecycles.entry(st.lifecycle.clone()).or_insert(0) += 1;
+        let g = insight_from_state(dir, st, now);
+        out.total_tokens = out.total_tokens.saturating_add(st.budget.tokens_used);
+        out.evidence += g.evidence;
+        out.criteria += g.criteria;
+        out.max_note_chars = out.max_note_chars.max(g.max_note_chars);
+        if st.budget.turns_used == 0 && st.budget.tokens_used == 0 {
+            out.goals_without_token_stats += 1;
+        }
+        if st.lifecycle == "pursuing" && g.stale_days >= 1.0 {
+            out.stale_pursuing.push(g.clone());
+        }
+        goals.push(g);
+    }
+    out.avg_note_chars = if out.evidence == 0 { 0 } else {
+        let sum: usize = goals.iter().map(|g| g.avg_note_chars * g.evidence).sum();
+        sum / out.evidence
+    };
+    goals.sort_by(|a, b| b.tokens_used.cmp(&a.tokens_used).then_with(|| a.name.cmp(&b.name)));
+    out.token_top = goals.into_iter().take(top).collect();
+    out.stale_pursuing.sort_by(|a, b| b.stale_days.partial_cmp(&a.stale_days).unwrap_or(std::cmp::Ordering::Equal));
+    // watchdog 日志统计
+    let mut nudged: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    let mut rotated: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for line in watchdog_lines {
+        if let Some((session, action, _)) = parse_watchdog_line(line) {
+            *out.nudge_actions.entry(action.clone()).or_insert(0) += 1;
+            match action.as_str() {
+                "nudged" => *nudged.entry(session).or_insert(0) += 1,
+                "rotated" => *rotated.entry(session).or_insert(0) += 1,
+                _ => {}
+            }
+        }
+    }
+    let mut nv: Vec<(String, usize)> = nudged.into_iter().collect();
+    nv.sort_by(|a, b| b.1.cmp(&a.1));
+    out.nudged_sessions_top = nv.into_iter().take(top).collect();
+    let mut rv: Vec<(String, usize)> = rotated.into_iter().collect();
+    rv.sort_by(|a, b| b.1.cmp(&a.1));
+    out.rotated_sessions_top = rv.into_iter().take(top).collect();
+    // 建议（按数据驱动的阈值）
+    if !out.nudged_sessions_top.is_empty() && out.nudged_sessions_top[0].1 >= 10 {
+        out.suggestions.push(format!(
+            "watchdog nudge 热点：{} 被 nudged {} 次（共 {} 次）——检查该会话是否卡在确认弹窗/阻塞，或调小 GOAL_MAX_NUDGES（默认 3 次后自动 pause）",
+            out.nudged_sessions_top[0].0, out.nudged_sessions_top[0].1, out.nudge_actions.get("nudged").copied().unwrap_or(0)
+        ));
+    }
+    if !out.rotated_sessions_top.is_empty() && out.rotated_sessions_top[0].1 >= 3 {
+        out.suggestions.push(format!(
+            "反复 rotate：{} 已 rotate {} 次——确认 rotate 后 bound_tmux_session 绑定生效（旧大会话不应抢绑定），否则新会话上下文会立刻又超阈值",
+            out.rotated_sessions_top[0].0, out.rotated_sessions_top[0].1
+        ));
+    }
+    if out.max_note_chars > 1000 || out.avg_note_chars > 300 {
+        out.suggestions.push(format!(
+            "证据过长：最长 {} 字、平均 {} 字——续跑提示已按 120 字截断摘要，建议证据写「文件:行号+命令+关键输出」不要贴大段原文",
+            out.max_note_chars, out.avg_note_chars
+        ));
+    }
+    if out.goals_without_token_stats > 0 {
+        out.suggestions.push(format!(
+            "{} 个 goal 的 tokens_used=0（未经过 Stop hook 或未盘点 transcript）——status/achieve/audit 现会自动 sync_transcript_tokens 补算",
+            out.goals_without_token_stats
+        ));
+    }
+    if !out.stale_pursuing.is_empty() {
+        out.suggestions.push(format!(
+            "{} 个 pursuing goal 超过 1 天无证据进展（最久 {:.1} 天）——确认对应会话/人工接管状态，或 `goal pause` 避免继续消耗",
+            out.stale_pursuing.len(), out.stale_pursuing[0].stale_days
+        ));
+    }
+    out
+}
+
+fn render_insights(ins: &Insights) -> String {
+    let mut out = String::new();
+    out.push_str(&format!("vibe-anchor goal insights（{} 个 goal）\n", ins.goal_count));
+    out.push_str("生命周期：");
+    out.push_str(&ins.lifecycles.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" · "));
+    out.push('\n');
+    out.push_str(&format!(
+        "token 合计：{}；证据 {} 条 / 标准 {} 条；证据平均 {} 字 / 最长 {} 字；无 token 统计 {} 个\n",
+        ins.total_tokens, ins.evidence, ins.criteria, ins.avg_note_chars, ins.max_note_chars, ins.goals_without_token_stats
+    ));
+    out.push_str("token 消耗 TOP：\n");
+    for g in &ins.token_top {
+        out.push_str(&format!(
+            "  {:>12} tok  turns={:<3} tasks={}/{} ev={:<3} peak_ctx={:<7} dedup={:<4} {:<10} {}（{}）\n",
+            g.tokens_used, g.turns_used, g.achieved_tasks, g.tasks, g.evidence, g.context_peak_tokens, g.deduped_records, g.lifecycle, g.name, g.dir
+        ));
+    }
+    if !ins.nudge_actions.is_empty() {
+        out.push_str("watchdog 动作：");
+        out.push_str(&ins.nudge_actions.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" · "));
+        out.push('\n');
+        if !ins.nudged_sessions_top.is_empty() {
+            out.push_str("nudge 热点：");
+            out.push_str(&ins.nudged_sessions_top.iter().map(|(s, n)| format!("{s}×{n}")).collect::<Vec<_>>().join(" · "));
+            out.push('\n');
+        }
+        if !ins.rotated_sessions_top.is_empty() {
+            out.push_str("rotate 热点：");
+            out.push_str(&ins.rotated_sessions_top.iter().map(|(s, n)| format!("{s}×{n}")).collect::<Vec<_>>().join(" · "));
+            out.push('\n');
+        }
+    }
+    if !ins.stale_pursuing.is_empty() {
+        out.push_str("长期停滞 pursuing：\n");
+        for g in &ins.stale_pursuing {
+            out.push_str(&format!("  {:.1} 天  tasks={}/{}  {}（{}）\n", g.stale_days, g.achieved_tasks, g.tasks, g.name, g.dir));
+        }
+    }
+    if !ins.suggestions.is_empty() {
+        out.push_str("建议：\n");
+        for (i, s) in ins.suggestions.iter().enumerate() {
+            out.push_str(&format!("  {}. {}\n", i + 1, s));
+        }
+    }
+    out
+}
+
+/// 扫描范围内所有 goal state（registry 里托管目录 + cwd），只读，不写任何目录。
+fn scan_goal_states(cwd: &Path) -> Vec<(PathBuf, GoalState)> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    {
+        let reg = crate::store::Registry::load();
+        for rec in &reg.sessions {
+            if !rec.dir.is_empty() {
+                let p = PathBuf::from(&rec.dir);
+                if !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    if !dirs.contains(&cwd.to_path_buf()) {
+        dirs.push(cwd.to_path_buf());
+    }
+    let mut out = Vec::new();
+    for d in dirs {
+        if let Some(st) = load_state(&d) {
+            out.push((d, st));
+        }
+    }
+    out
+}
+
+fn cmd_insights(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let json = rest.iter().any(|a| a == "--json");
+    let top = arg_value(rest, "--top").and_then(|v| v.parse::<usize>().ok()).unwrap_or(10);
+    let now = now_secs();
+    let states = scan_goal_states(dir);
+    let log_path = crate::launch::state_dir().join("goal-watchdog.log");
+    let wd_lines: Vec<String> = std::fs::read_to_string(&log_path)
+        .unwrap_or_default()
+        .lines()
+        .map(|l| l.to_string())
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    let ins = build_insights(&states, &wd_lines, now, top);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&ins).unwrap());
+    } else {
+        print!("{}", render_insights(&ins));
+    }
+    Ok(0)
+}
+
 fn cmd_audit(dir: &Path, rest: &[String]) -> Result<i32, String> {
+    let _ = update_state(dir, sync_transcript_tokens);
     let st = load_state(dir).ok_or("当前目录没有 goal")?;
     let now = now_secs();
     let a = build_audit(&st, now);
@@ -5042,6 +5439,36 @@ pub(crate) fn tally_new_tokens_ex(
     out
 }
 
+/// 把 state 的 token 账本从 transcript 同步到最新（复用去重 + 上下文跟踪）。
+/// 用于 Stop hook 之外的入口（cmd_achieve / status / audit）：没有 hook 触发时，
+/// 单轮达成或手动查看也能看到真实 tokens_used / context 峰值。
+pub(crate) fn sync_transcript_tokens(st: &mut GoalState) -> bool {
+    if st.transcript_path.is_empty() {
+        return false;
+    }
+    let p = PathBuf::from(&st.transcript_path);
+    if !p.exists() {
+        return false;
+    }
+    let mut off = st.transcript_offset;
+    let mut last_id = st.tally_last_msg_id.clone();
+    let d = tally_new_tokens_ex(&p, &mut off, &mut last_id);
+    let changed = d.tokens > 0
+        || d.deduped > 0
+        || d.context_tokens > 0
+        || off != st.transcript_offset
+        || last_id != st.tally_last_msg_id;
+    st.budget.tokens_used += d.tokens;
+    st.tally_last_msg_id = last_id;
+    st.deduped_records += d.deduped;
+    if d.context_tokens > 0 {
+        st.context_tokens = d.context_tokens;
+        st.context_peak_tokens = st.context_peak_tokens.max(d.context_tokens);
+    }
+    st.transcript_offset = off;
+    changed
+}
+
 /// 兼容旧签名（无去重状态）：仅用于不关心去重的单测/调用。
 #[cfg_attr(not(test), allow(dead_code))]
 fn tally_new_tokens(path: &Path, offset: &mut u64) -> u64 {
@@ -5323,12 +5750,20 @@ fn cmd_hook_locked(
     if st.lifecycle != L_PURSUING || !st.stop_hook_driver {
         return Ok(0);
     }
-    // 会话绑定：未绑定 → 绑定当前会话；已绑定但不同 → 自动重绑到当前活跃会话
-    // （vibe-anchor 一个目录只跑一个会话；会话重启/--resume 后 session_id 会变，
-    //  不重绑的话 goal 会失去 Stop hook 驱动）。
+    // 多会话同目录：只有绑定的那个 tmux 会话能驱动 goal。否则 rotate 后旧的大上下文会话
+    // 会把 session_id 抢回去，用几十 MB 历史继续跑（实测 snapsnap 被旧会话抢走 3.4B tokens）。
+    let env_tmux = std::env::var("VIBE_ANCHOR_SESSION").unwrap_or_default();
+    if !hook_session_matches(&st.bound_tmux_session, &env_tmux) {
+        return Ok(0);
+    }
+    if st.bound_tmux_session.is_empty() && !env_tmux.is_empty() {
+        st.bound_tmux_session = env_tmux.clone();
+    }
+    // 会话绑定：未绑定 → 绑定当前会话；同一 tmux 会话内 session_id 变化（重启/--resume）→
+    // 自动重绑并记 session-rebound；不同 tmux 会话在上面已被拒绝。
     if st.session_id.is_empty() {
         st.session_id = input.session_id.clone();
-    } else if !input.session_id.is_empty() && st.session_id != input.session_id {
+    } else if hook_may_rebind_session(&st.bound_tmux_session, &env_tmux, &st.session_id, &input.session_id) {
         let old = st.session_id.clone();
         let new_id = input.session_id.clone();
         st.session_id = new_id.clone();
@@ -5597,6 +6032,10 @@ fn cmd_session_start() -> Result<i32, String> {
         None => return Ok(0),
     };
     if st.lifecycle != L_PURSUING || !st.stop_hook_driver {
+        return Ok(0);
+    }
+    let env_tmux = std::env::var("VIBE_ANCHOR_SESSION").unwrap_or_default();
+    if !hook_session_matches(&st.bound_tmux_session, &env_tmux) {
         return Ok(0);
     }
     let mut ctx = String::new();
@@ -5955,6 +6394,7 @@ fn help_text() -> &'static str {
   /vibe-goal retro [--print]    生成复盘 retro.md（做了什么/卡在哪/下次如何避免/方法论是否有效）
   /vibe-goal verify [--task Tx] 一次性验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL，不改状态
   /vibe-goal audit [--json]     运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 audit.json
+  /vibe-goal insights [--json] [--top N]  机器级分析：聚合本机全部 goal state + watchdog 日志（token 排行/nudge·rotate 热点/证据膨胀/停滞 goal/建议）
   /vibe-goal watchdog [--loop] [--auto] [--all]  兜底驱动：默认只处理当前项目；--all 扫描所有项目（仅 timer 兜底用）
   /vibe-goal report [--print]   生成/打印交付报告（.vibe-anchor/goal/report.md）
   /vibe-goal help               本说明
@@ -5966,7 +6406,7 @@ fn help_text() -> &'static str {
   vibe-anchor goal approve
   vibe-anchor goal start --turns 100 --tokens 5000000 --minutes 240
   vibe-anchor goal status | current | evidence ... | achieve | block ... | pause | resume | extend ... | abandon | clear
-  vibe-anchor goal phase list|next|note|skip|reset | review | retro | verify | audit
+  vibe-anchor goal phase list|next|note|skip|reset | review | retro | verify | audit | insights [--json] [--top N]
   vibe-anchor goal hook          （Stop hook 入口，由 Claude Code 调用）
   vibe-anchor goal install       （安装 /vibe-goal 斜线命令 + Stop hook 到 ~/.claude）
   vibe-anchor goal uninstall     （卸载斜线命令 + Stop hook）
@@ -6068,11 +6508,13 @@ fn run_locked(dir: &Path, sub: &str, rest: &[String]) -> Result<i32, String> {
         "approve" => cmd_approve(dir),
         "start" => cmd_start(dir, rest),
         "status" => {
+            let _ = update_state(dir, sync_transcript_tokens);
             let st = load_state(dir).ok_or("当前目录没有 goal")?;
             print!("{}", render_status(&st, now_secs()));
             Ok(0)
         }
         "current" | "cursor" => {
+            let _ = update_state(dir, sync_transcript_tokens);
             let st = load_state(dir).ok_or("当前目录没有 goal")?;
             print!("{}", render_cursor(&st, now_secs()));
             Ok(0)
@@ -6105,6 +6547,7 @@ fn run_locked(dir: &Path, sub: &str, rest: &[String]) -> Result<i32, String> {
         "retro" | "ret" => cmd_retro(dir, rest),
         "verify" | "check" => cmd_verify(dir, rest),
         "audit" | "stats" => cmd_audit(dir, rest),
+        "insights" => cmd_insights(dir, rest),
         "extend" => cmd_extend(dir, rest),
         "abandon" => cmd_abandon(dir, rest),
         "clear" => cmd_clear(dir),
@@ -6221,6 +6664,8 @@ mod tests {
             context_tokens: 0,
             context_peak_tokens: 0,
             deduped_records: 0,
+            bound_tmux_session: String::new(),
+            nudge_no_progress_count: 0,
         }
     }
 
@@ -6321,6 +6766,8 @@ mod tests {
             context_tokens: 0,
             context_peak_tokens: 0,
             deduped_records: 0,
+            bound_tmux_session: String::new(),
+            nudge_no_progress_count: 0,
         };
         assert_eq!(budget_exhausted(&st, 1000), None);
         st.budget.turns_used = 2;
@@ -7041,6 +7488,195 @@ mod tests {
         assert_eq!(d3.tokens, 301);
         assert_eq!(d3.context_tokens, 301);
         assert_eq!(last, "m2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_session_binding_blocks_other_tmux_session() {
+        // 多会话同目录：只有绑定的 tmux 会话能驱动 goal
+        assert!(!hook_session_matches("va-snapsnap-21a9741c", "va-snapsnap-1"), "旧大会话不能抢绑定");
+        assert!(hook_session_matches("va-snapsnap-21a9741c", "va-snapsnap-21a9741c"));
+        // 旧 state（未绑定）/无 env（手动调用）放行
+        assert!(hook_session_matches("", "va-snapsnap-1"));
+        assert!(hook_session_matches("va-snapsnap-21a9741c", ""));
+        // 同 tmux 会话内 session_id 变化仍允许重绑（重启/--resume）
+        assert!(hook_may_rebind_session("va-x-1", "va-x-1", "s-old", "s-new"));
+        // 不同 tmux 会话即使 session_id 不同也拒绝
+        assert!(!hook_may_rebind_session("va-x-1", "va-x-2", "s-old", "s-new"));
+        // 同 id 无需重绑
+        assert!(!hook_may_rebind_session("va-x-1", "va-x-1", "s-old", "s-old"));
+        // 空新 id 不重绑
+        assert!(!hook_may_rebind_session("va-x-1", "va-x-1", "s-old", ""));
+        // 旧 state 反序列化：缺 bound_tmux_session 字段 → 空串（兼容）
+        let v = serde_json::to_value(state_with(task_with_criteria(1, 2))).unwrap();
+        let mut v2 = v.clone();
+        v2.as_object_mut().unwrap().remove("bound_tmux_session");
+        let old: GoalState = serde_json::from_value(v2).unwrap();
+        assert_eq!(old.bound_tmux_session, "");
+        assert!(hook_session_matches(&old.bound_tmux_session, "va-any-1"));
+    }
+
+    #[test]
+    fn prompt_compacts_long_evidence_and_description() {
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.tasks[0].description = "D".repeat(2000);
+        for i in 0..20 {
+            st.tasks[0].evidence.push(Evidence {
+                ts: 100 + i,
+                criterion: if i % 2 == 0 { 1 } else { 2 },
+                note: format!("证据{i} ").repeat(500),
+                auto: false,
+            });
+        }
+        let p = continuation_prompt(&st, 1000);
+        // 任务描述已截断到 600 字符以内（含省略号）
+        assert!(p.contains(&format!("任务描述：{}…", "D".repeat(599))), "描述应截断为 599+…");
+        assert!(!p.contains(&"D".repeat(601)));
+        // criterion 行不再贴证据全文，只标条数；已有证据按 criterion 汇总条数 + 截断摘要
+        assert!(p.contains("（证据 10 条）"), "{p}");
+        assert!(p.contains("已有证据（摘要）："), "{p}");
+        assert!(p.contains("[c1] 10 条，最近："), "{p}");
+        assert!(p.contains("[c2] 10 条，最近："), "{p}");
+        assert!(p.contains('…'), "摘要应有省略号");
+        // 超长证据不再让提示爆炸（固定部分 <2500 字符）
+        let n = p.chars().count();
+        assert!(n < 2500, "提示过长：{n} 字符");
+        // 关键信息（哪条未完成、validate 状态）不丢
+        let mut st2 = st.clone();
+        st2.tasks[0].evidence.clear();
+        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 完成并 cargo test 通过".into(), auto: false });
+        let p2 = continuation_prompt(&st2, 1000);
+        assert!(p2.contains("[x] #1"), "{p2}");
+        assert!(p2.contains("[ ] #2"), "未完成标准必须可辨认：{p2}");
+        assert!(p2.contains("validate"), "{p2}");
+        // truncate_chars 边界
+        assert_eq!(truncate_chars("abc", 3), "abc");
+        assert_eq!(truncate_chars("abcd", 3), "ab…");
+        assert_eq!(truncate_chars("中文中文中文", 4), "中文中…");
+    }
+
+    #[test]
+    fn nudge_limit_parsing_and_transcript_sync_on_achieve() {
+        // nudge 上限解析：默认 3，环境变量可覆盖，<=0 关闭保护
+        assert_eq!(parse_max_nudges(None), MAX_NUDGES_DEFAULT);
+        assert_eq!(parse_max_nudges(Some("5")), 5);
+        assert_eq!(parse_max_nudges(Some("")), MAX_NUDGES_DEFAULT);
+        assert_eq!(parse_max_nudges(Some("abc")), MAX_NUDGES_DEFAULT);
+        assert_eq!(parse_max_nudges(Some("0")), 0);
+        assert_eq!(parse_max_nudges(Some("-2")), 0);
+        assert!(!nudge_limit_reached(0, 3));
+        assert!(!nudge_limit_reached(2, 3));
+        assert!(nudge_limit_reached(3, 3));
+        assert!(!nudge_limit_reached(100, 0), "上限 0 关闭保护");
+        // mark_progress 清零 nudge 计数
+        let mut st = state_with(task_with_criteria(1, 2));
+        st.nudge_no_progress_count = 3;
+        mark_progress(&mut st);
+        assert_eq!(st.nudge_no_progress_count, 0);
+        // sync_transcript_tokens：无 hook 触发时也能盘点 transcript token 与上下文，且幂等
+        let dir = std::env::temp_dir().join(format!("va-goal-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let tr = dir.join("t.jsonl");
+        let m1 = "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":100}}}\n";
+        let m2 = "{\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":3,\"output_tokens\":7,\"cache_read_input_tokens\":20000}}}\n";
+        std::fs::write(&tr, format!("{m1}{m1}{m2}")).unwrap();
+        let mut st2 = state_with(task_with_criteria(1, 2));
+        st2.transcript_path = tr.to_string_lossy().to_string();
+        // 单轮直接 achieve 的 goal（turns_used=0）也应能看到真实 token
+        assert_eq!(st2.budget.turns_used, 0);
+        assert!(sync_transcript_tokens(&mut st2));
+        assert_eq!(st2.budget.tokens_used, 115 + 20010);
+        assert_eq!(st2.context_tokens, 20003);
+        assert_eq!(st2.context_peak_tokens, 20003);
+        assert_eq!(st2.deduped_records, 1);
+        // 再调用不重复计
+        assert!(!sync_transcript_tokens(&mut st2));
+        assert_eq!(st2.budget.tokens_used, 115 + 20010);
+        // 路径空/不存在不报错不改变
+        let mut st3 = state_with(task_with_criteria(1, 2));
+        st3.transcript_path = dir.join("missing.jsonl").to_string_lossy().to_string();
+        assert!(!sync_transcript_tokens(&mut st3));
+        assert_eq!(st3.budget.tokens_used, 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn insights_aggregate_and_watchdog_parse() {
+        // watchdog 日志行解析（纯函数）
+        let (sess, act, _) = parse_watchdog_line("[2026-12-27 22:49:56] /home/u/proj va-proj-1 nudged T7 — idle 673s，已投递续跑指令").unwrap();
+        assert_eq!(sess, "va-proj-1");
+        assert_eq!(act, "nudged");
+        assert!(parse_watchdog_line("not a log line").is_none());
+        // 临时目录构造 3 个 state
+        let dir = std::env::temp_dir().join(format!("va-goal-insights-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for n in ["a", "b", "c"] {
+            std::fs::create_dir_all(dir.join(n)).unwrap();
+        }
+        let mk = |tokens: u64, lc: &str, note: &str, ev_ts: i64, nudge: u32| {
+            let mut st = state_with(Task {
+                id: "T1".into(),
+                title: "t".into(),
+                criteria: vec!["c1".into(), "c2".into()],
+                validate: "true".into(),
+                status: "active".into(),
+                evidence: vec![Evidence { ts: ev_ts, criterion: 1, note: note.into(), auto: false }],
+                ..Default::default()
+            });
+            st.lifecycle = lc.into();
+            st.budget.tokens_used = tokens;
+            st.budget.turns_used = if tokens > 0 { 2 } else { 0 };
+            st.nudge_no_progress_count = nudge;
+            st
+        };
+        let now = 2_000_000_000i64;
+        let states = vec![
+            (dir.join("a"), mk(3_000_000_000, "achieved", &"长".repeat(1500), now - 3600, 0)),
+            (dir.join("b"), mk(100_000, "pursuing", "src/x.rs:1 完成 cargo test 通过", now - 3 * 86400, 2)),
+            (dir.join("c"), mk(0, "achieved", "done", now - 100, 0)),
+        ];
+        let wd = vec![
+            "[2026-12-27 10:00:00] /d va-a-1 nudged T1 — idle".to_string(),
+            "[2026-12-27 10:10:00] /d va-a-1 nudged T1 — idle".to_string(),
+            "[2026-12-27 10:20:00] /d va-b-1 rotated T1 — 超阈值".to_string(),
+            "garbage line".to_string(),
+        ];
+        let ins = build_insights(&states, &wd, now, 2);
+        assert_eq!(ins.goal_count, 3);
+        assert_eq!(ins.lifecycles.get("achieved").copied(), Some(2));
+        assert_eq!(ins.lifecycles.get("pursuing").copied(), Some(1));
+        assert_eq!(ins.total_tokens, 3_000_100_000);
+        assert_eq!(ins.token_top.len(), 2, "top 2");
+        assert_eq!(ins.token_top[0].name, "a");
+        assert_eq!(ins.token_top[0].tokens_used, 3_000_000_000);
+        assert_eq!(ins.evidence, 3);
+        assert_eq!(ins.criteria, 6);
+        assert_eq!(ins.max_note_chars, 1500);
+        assert_eq!(ins.goals_without_token_stats, 1, "c 无 token 统计");
+        assert_eq!(ins.nudge_actions.get("nudged").copied(), Some(2));
+        assert_eq!(ins.nudge_actions.get("rotated").copied(), Some(1));
+        assert_eq!(ins.nudged_sessions_top[0], ("va-a-1".to_string(), 2));
+        assert_eq!(ins.stale_pursuing.len(), 1);
+        assert_eq!(ins.stale_pursuing[0].name, "b");
+        assert!(ins.stale_pursuing[0].stale_days > 2.9);
+        // 建议：证据过长 / 无 token 统计 / 停滞 pursuing
+        let joined = ins.suggestions.join("\n");
+        assert!(joined.contains("证据过长"), "{joined}");
+        assert!(joined.contains("tokens_used=0"), "{joined}");
+        assert!(joined.contains("pursuing goal 超过 1 天"), "{joined}");
+        let txt = render_insights(&ins);
+        assert!(txt.contains("vibe-anchor goal insights"), "{txt}");
+        assert!(txt.contains("token 消耗 TOP"), "{txt}");
+        assert!(txt.contains("建议："), "{txt}");
+        // nudge 热点 / rotate 热点建议在阈值触发时出现
+        let mut wd2: Vec<String> = Vec::new();
+        for _ in 0..12 { wd2.push("[2026-12-27 10:00:00] /d va-hot-1 nudged T1 — idle".to_string()); }
+        for _ in 0..4 { wd2.push("[2026-12-27 10:00:00] /d va-rot-1 rotated T1 — 超阈值".to_string()); }
+        let ins2 = build_insights(&states, &wd2, now, 5);
+        let j2 = ins2.suggestions.join("\n");
+        assert!(j2.contains("nudge 热点"), "{j2}");
+        assert!(j2.contains("反复 rotate"), "{j2}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
