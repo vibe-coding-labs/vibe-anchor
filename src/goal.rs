@@ -784,6 +784,20 @@ pub struct GoalState {
     /// 最近一次失败动作摘要（成功动作清空）
     #[serde(default)]
     pub last_action_error: String,
+    /// token 统计去重：上一条已计入的 assistant message.id（同一 message 在 transcript 里
+    /// 会按 thinking / tool_use / text 分多条写入且 usage 相同，只计一次，避免高估 ~1.76x）
+    #[serde(default)]
+    pub tally_last_msg_id: String,
+    /// 最近一次模型请求的上下文 token 数（input + cache_creation + cache_read）
+    /// —— 比 transcript 字节数更直接的「上下文还剩多少余量」指标，用于 rotate 决策
+    #[serde(default)]
+    pub context_tokens: u64,
+    /// 本次 goal（或 rotate 以来）观察到的上下文峰值 token 数
+    #[serde(default)]
+    pub context_peak_tokens: u64,
+    /// 被去重的重复 assistant 记录条数（审计用：体现 token 计量修正前的高估量）
+    #[serde(default)]
+    pub deduped_records: u64,
 }
 
 /// 连续 block 超过这个数且长时间没有实质进展 → 放行并提示需要人
@@ -796,6 +810,30 @@ pub const STALL_STRONG_TURNS: u32 = 15;
 pub const NO_PROGRESS_SECS: i64 = 45 * 60;
 /// transcript 超过这个体量就建议 rotate（换新会话、重新基线，保住 goal）
 pub const ROTATE_BYTES: u64 = 40 * 1024 * 1024;
+/// 最近一次请求的上下文 token 数超过这个阈值就建议 rotate（默认 150k）。
+/// 这是比 transcript 字节数更直接的「上下文成本」指标：cache_read 随上下文线性增长，
+/// 上下文越长，每轮越贵。可用环境变量 GOAL_ROTATE_CONTEXT_TOKENS 覆盖。
+pub const ROTATE_CONTEXT_TOKENS: u64 = 150_000;
+
+/// 纯函数：解析 rotate 上下文阈值（测试友好，不碰环境）。
+/// 空/缺省/非法 → 默认 ROTATE_CONTEXT_TOKENS；<=0 → 关闭该维度（u64::MAX）。
+pub fn parse_rotate_context_threshold(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<i64>().ok())
+        .map(|v| if v <= 0 { u64::MAX } else { v as u64 })
+        .unwrap_or(ROTATE_CONTEXT_TOKENS)
+}
+
+/// rotate 上下文阈值（环境变量 GOAL_ROTATE_CONTEXT_TOKENS 覆盖；<=0 表示关闭该维度，
+/// 只按 transcript 字节判断）。
+pub fn rotate_context_threshold() -> u64 {
+    parse_rotate_context_threshold(std::env::var("GOAL_ROTATE_CONTEXT_TOKENS").ok().as_deref())
+}
+
+/// 是否需要 rotate（纯函数）：transcript 字节超阈值，或最近一次请求的上下文 token 超阈值。
+/// hook 的【上下文将满】提示与 watchdog 的自动 rotate 共用同一判定。
+pub fn rotate_needed(transcript_bytes: u64, context_tokens: u64) -> bool {
+    transcript_bytes >= ROTATE_BYTES || context_tokens >= rotate_context_threshold()
+}
 /// 同一条 watchdog 投递在该窗口内只发一次（秒）；避免多 timer 周期重复灌消息
 pub const DELIVERY_DEDUP_SECS: i64 = 600;
 /// 进展回退（turns_since_progress>=3）时，续跑投递的退避基数（秒）：nudge 间隔随停滞轮数拉长
@@ -1476,6 +1514,16 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             human_ah,
             g("task-blocked") + g("task-blocked(tag)"),
         ));
+        let ev_cnt: usize = st.tasks.iter().map(|t| t.evidence.len()).sum();
+        let done_cnt = st.tasks.iter().filter(|t| t.status == "achieved").count();
+        out.push_str(&format!(
+            "- 上下文：{} tokens / 峰值 {} tokens；已去重 {} 条重复记录\n- 效率：每证据约 {} tokens；每完成任务约 {} tokens\n\n",
+            st.context_tokens,
+            st.context_peak_tokens,
+            st.deduped_records,
+            if ev_cnt == 0 { 0 } else { st.budget.tokens_used / ev_cnt as u64 },
+            if done_cnt == 0 { 0 } else { st.budget.tokens_used / done_cnt as u64 },
+        ));
     }
     // 质量摘要：每任务标准覆盖、validate 轮数、证据条数、人工/自动完成
     out.push_str("## 质量摘要\n\n");
@@ -1792,6 +1840,26 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
     if let Some(axis) = budget_nearing_limit(st, now) {
         out.push_str(&format!("⚠ 预算将尽（{axis} 已用 ≥{BUDGET_WARN_PCT}%）\n"));
     }
+    {
+        let transcript_bytes = std::fs::metadata(&st.transcript_path)
+            .map(|m| m.len())
+            .unwrap_or(0);
+        let rotate_hint = rotate_needed(transcript_bytes, st.context_tokens);
+        out.push_str(&format!(
+            "context: {} tokens（峰值 {} tokens；rotate 阈值 {} tokens / {} MiB；transcript {} MiB{}{}）\n",
+            st.context_tokens,
+            st.context_peak_tokens,
+            rotate_context_threshold().min(1_000_000_000),
+            ROTATE_BYTES / (1024 * 1024),
+            transcript_bytes / (1024 * 1024),
+            if st.deduped_records > 0 {
+                format!("；已去重 {} 条重复记录", st.deduped_records)
+            } else {
+                String::new()
+            },
+            if rotate_hint { "；⚠ 已超阈值，建议 goal rotate" } else { "" }
+        ));
+    }
     if !st.cursor.is_empty() {
         out.push_str(&format!("cursor: {}\n", st.cursor));
     }
@@ -2063,13 +2131,16 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
             "【预算将尽·{axis}】已用 ≥{BUDGET_WARN_PCT}%：优先收尾当前任务（落证据/achieve），不要开新的大改动；\n如果确实还需要更多轮次/时间/预算，显式用 `vibe-anchor goal extend --turns/--tokens/--minutes` 追加并说明理由。\n"
         ));
     }
-    // 上下文体检：transcript 体量是「还剩多少上下文余量」最直接的可观测代理
+    // 上下文体检：transcript 体量 + 最近一次请求的上下文 token 数（后者直接决定每轮 cache_read 成本）
     let transcript_bytes = std::fs::metadata(&st.transcript_path)
         .map(|m| m.len())
         .unwrap_or(0);
-    let rotate_hint = transcript_bytes >= ROTATE_BYTES;
+    let rotate_hint = rotate_needed(transcript_bytes, st.context_tokens);
     p.push_str(&format!(
-        "上下文：transcript {} MiB（rotate 阈值 {} MiB，block 计数 {}/{}，距上次进展 {} 轮{}）\n",
+        "上下文：{} tokens / 峰值 {} tokens（rotate 阈值 {}，transcript {} MiB / 阈值 {} MiB，block 计数 {}/{}，距上次进展 {} 轮{}）\n",
+        st.context_tokens,
+        st.context_peak_tokens,
+        rotate_context_threshold().min(1_000_000_000),
         transcript_bytes / (1024 * 1024),
         ROTATE_BYTES / (1024 * 1024),
         st.consecutive_blocks,
@@ -2115,34 +2186,25 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         }
     }
     p.push_str(
-        "\n【全自动模式 · 完整推进】不要在回复里复述计划、不要询问、不要等用户确认。\n\
-像一支完整团队一样把当前任务做完整、做到能交付，而不是只做最小一步就停：\n\
-1. 调研：先读相关代码/文档/测试/配置，弄清现状与约束（不要凭猜改代码）；\n\
-2. 方案：想清楚改动点与边界情况，再动手；\n\
-3. 实现：把当前任务真正实现完整（含错误处理、边界、必要的测试）；\n\
-4. 编译与测试：实际运行构建/测试命令，看到通过的真实输出；\n\
-5. 自审：对照每条验收标准逐条核对，检查是否漏改、回归、遗留 TODO；\n\
-6. 交付：写清改了什么、验证了什么。\n\
-质量要求（缺一不可）：\n\
-- 不能只改一半就 achieve；不能只写计划/承诺；不能把「应该可以」当验证；\n\
-- 有 validate 命令的任务，achieve 前必须让 validate 真正通过（goal achieve 会同步跑一遍，失败会被拒）；\n\
-- 证据必须具体可复核：写清文件/行号/命令与真实输出，禁止「done」「ok」「完成」这类敷衍词；\n\
-- 发现验收标准本身不合理或与目标冲突时，用 `goal block \"原因\"` 说明，不要硬凑。\n\
+        "\n【全自动模式 · 完整推进】不要复述计划、不要询问、不要等确认；像完整团队一样把当前任务做到可交付：\n\
+调研（读代码/测试/文档，不凭猜）→ 方案（改动点/边界）→ 实现（含错误处理与测试）→ 跑构建/测试看真实输出 → 自审 → 交付（改了什么、验证了什么）。\n\
+质量要求（缺一不可）：不能只改一半就 achieve、不能把「应该可以」当验证；有 validate 的任务 achieve 前必须真正通过（goal achieve 会同步再跑，失败被拒）；证据必须具体可复核（文件/行号/命令/真实输出，禁止 done/ok/完成 这类敷衍词）；验收标准不合理或与目标冲突时用 `goal block \"原因\"` 说明，不要硬凑。\n\
 【自审清单】（achieve 前逐项打勾，不要跳过）：\n\
 - [ ] 逐条对照上面的验收标准：每条都能指出对应的代码/文件/行号或命令输出，不能拿「测试绿了」代替第 2 条起的具体标准；\n\
 - [ ] 回归检查：改动涉及的调用方/相邻功能/旧行为有没有被破坏（跑全量测试，而不只是新测试）；\n\
 - [ ] 边界与错误处理：空输入、多候选、失败/超时/并发（按任务相关度）是否覆盖并测过；\n\
 - [ ] 没有遗留 TODO / 临时调试输出 / 未验证的「应该可以」；\n\
 - [ ] 证据与标准一一对应，且每条都能让别人照着复核（文件:行号 / 命令 / 输出摘要）。\n\
-\n
-Stop hook 会在你结束本轮后自动把你带回下一轮，直到目标达成或预算耗尽。\n\
-结束时：\n\
-1. 每完成一条验收标准就立即记证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`；\n\
-  （validate 通过只会自动记 #1，且要连续通过若干轮；#2 及以后必须你自己逐条给证据）\n\
-1.5 阶段全部通过后才允许 achieve：`vibe-anchor goal phase next \"说明\"` 推进阶段（阶段未走完 achieve 会被拒）；\n\
-2. 当前任务每条标准都有证据后：`vibe-anchor goal achieve`；\n\
-3. 确实无法推进：`vibe-anchor goal block \"阻塞原因\"`；\n\
-4. 不要输出完成承诺，除非 status 已显示任务完成。\n",
+【省 token 规则】（每轮都会带上下文，成本按上下文长度线性增长）：\n\
+- 不要反复 Read 大图片/截图（一张几百 KB 的 PNG 每次进上下文都会反复付 cache_read）；确需看图只读 1~2 张关键截图，优先用脚本断言 DOM/样式/文本结果代替截图对比；\n\
+- 大输出只看尾部/关键行（测试输出用 tail、grep 过滤、加 -q）；不要 cat 整个大文件，先 grep/读片段再改；\n\
+- 同一文件不要反复整篇读写；改完一次性跑全量测试，不重复跑同一个命令；\n\
+- 上下文 tokens 超阈值时（见下方上下文行）先落证据/achieve 当前任务，再 `vibe-anchor goal rotate` 换干净上下文；不要复制粘贴大段代码/日志到证据里；\n\
+- 证据写「文件:行号 + 命令 + 关键输出摘要」，不要贴大段原文。\n\
+结束时（Stop hook 会自动把你带回下一轮，直到达成或预算耗尽）：\n\
+1. 每完成一条验收标准就立即记证据：`vibe-anchor goal evidence --criterion N \"证据说明（文件/命令输出）\"`（validate 通过只自动记 #1 且需连续通过若干轮；#2 起必须逐条给证据）；\n\
+2. 阶段全部通过后才允许 achieve：`vibe-anchor goal phase next \"说明\"` 推进阶段（阶段未走完 achieve 会被拒）；\n\
+3. 每条标准都有证据后：`vibe-anchor goal achieve`；确实无法推进：`vibe-anchor goal block \"阻塞原因\"`；不要输出完成承诺，除非 status 已显示完成。\n",
     );
     p
 }
@@ -2250,6 +2312,10 @@ fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
         action_fail_count: 0,
         action_retry_after: 0,
         last_action_error: String::new(),
+        tally_last_msg_id: String::new(),
+        context_tokens: 0,
+        context_peak_tokens: 0,
+        deduped_records: 0,
     };
     let m = st.mission.clone();
     push_history(&mut st, "plan-created", &m);
@@ -2555,6 +2621,10 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
     st.budget.started_at = now;
     st.budget.paused_total_secs = 0;
     st.budget.paused_at = 0;
+    st.tally_last_msg_id.clear();
+    st.context_tokens = 0;
+    st.context_peak_tokens = 0;
+    st.deduped_records = 0;
     st.lifecycle = L_PURSUING.into();
     st.started_at = Some(now);
     st.ended_at = None;
@@ -2625,12 +2695,13 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
         );
     }
     println!(
-        "\n⚡ 立即开工：现在就开始当前任务 {}（调研→方案→实现→编译→测试→自审→交付），不要只复述计划、不要问用户。\n当前任务：{} — {}\n质量要求：完整实现并实际跑通构建/测试；证据写清文件/命令/真实输出（禁止 done/ok/完成 这类敷衍词）；有 validate 的任务 achieve 前必须 validate 通过。",
+        "\n⚡ 立即开工：现在就开始当前任务 {}（调研→方案→实现→编译→测试→自审→交付），不要只复述计划、不要问用户。\n当前任务：{} — {}\n质量要求：完整实现并实际跑通构建/测试；证据写清文件/命令/真实输出（禁止 done/ok/完成 这类敷衍词）；有 validate 的任务 achieve 前必须 validate 通过。\n省 token：不反复读大截图/图片，大输出只看尾部，先 grep 再精读；上下文超过 {} tokens 先落证据再 `vibe-anchor goal rotate`。",
         st.cursor,
         st.cursor,
         active_task_index(&st)
             .map(|i| st.tasks[i].title.clone())
-            .unwrap_or_default()
+            .unwrap_or_default(),
+        rotate_context_threshold().min(1_000_000_000)
     );
     println!(
         "提示：若当前会话的 Stop hook 续跑上限默认值过低，请用 vibe-claude 启动的会话（启动脚本已设置 {}={}）。",
@@ -3318,6 +3389,9 @@ fn rotate_session_quiet_locked(
     // 2) 清空 transcript 基线（新会话的 transcript 会是新文件）并标记交接待读
     st.transcript_path.clear();
     st.transcript_offset = 0;
+    st.tally_last_msg_id.clear();
+    st.context_tokens = 0;
+    st.context_peak_tokens = 0;
     st.session_id.clear();
     st.consecutive_blocks = 0;
     st.handoff_pending = true;
@@ -3497,7 +3571,7 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
             let transcript_bytes = std::fs::metadata(&g.transcript_path)
                 .map(|m| m.len())
                 .unwrap_or(0);
-            let need_rotate = transcript_bytes >= ROTATE_BYTES;
+            let need_rotate = rotate_needed(transcript_bytes, g.context_tokens);
             let (action, note) = match pane {
                 Some(p) if p.pane_dead => {
                     if auto {
@@ -4469,6 +4543,16 @@ pub struct GoalAudit {
     pub human_evidence: usize,
     /// 无产出轮次（turns_used - 自上次进展后的实质动作轮无法精确算，这里给进展率）
     pub turns_since_progress: u32,
+    /// token 效率：每条证据平均花费 token（tokens_used / 证据条数；0 证据为 0）
+    pub tokens_per_evidence: u64,
+    /// token 效率：每个已完成任务平均花费 token
+    pub tokens_per_task: u64,
+    /// 上下文峰值 token 数（本次 goal / rotate 以来）
+    pub context_peak_tokens: u64,
+    /// 最近一次请求的上下文 token 数
+    pub context_tokens: u64,
+    /// 被去重的重复 assistant 记录条数（token 计量修正）
+    pub deduped_records: u64,
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
@@ -4558,7 +4642,15 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
         }
     }
     let evidence_quality_pct = if evidence_total == 0 { 100 } else { (q_ok as u64 * 100) / evidence_total as u64 };
+    let achieved_tasks = st.tasks.iter().filter(|t| t.status == "achieved").count();
+    let tokens_per_evidence = if evidence_total == 0 { 0 } else { b.tokens_used / evidence_total as u64 };
+    let tokens_per_task = if achieved_tasks == 0 { 0 } else { b.tokens_used / achieved_tasks as u64 };
     GoalAudit {
+        tokens_per_evidence,
+        tokens_per_task,
+        context_peak_tokens: st.context_peak_tokens,
+        context_tokens: st.context_tokens,
+        deduped_records: st.deduped_records,
         action_fail_count: st.action_fail_count,
         evidence_quality_pct,
         duplicate_evidence_total: dup_total,
@@ -4604,6 +4696,10 @@ pub fn render_audit(a: &GoalAudit) -> String {
         "  质量摘要：证据合格率 {}%（{} 条，auto {} / human {}）；重复证据 {} 条；有效验收覆盖 {}/{}；距上次进展停滞 {} 轮\n",
         a.evidence_quality_pct, a.evidence_total, a.auto_evidence, a.human_evidence,
         a.duplicate_evidence_total, a.valid_criteria_covered, a.criteria_total, a.turns_since_progress
+    ));
+    out.push_str(&format!(
+        "  效率：每证据 {} tokens；每完成任务 {} tokens；上下文 {} / 峰值 {} tokens；已去重 {} 条重复记录\n",
+        a.tokens_per_evidence, a.tokens_per_task, a.context_tokens, a.context_peak_tokens, a.deduped_records
     ));
     out.push_str("任务：\n");
     for t in &a.tasks {
@@ -4862,18 +4958,49 @@ pub(crate) fn usage_tokens(u: &serde_json::Value) -> u64 {
     .sum()
 }
 
-fn tally_new_tokens(path: &Path, offset: &mut u64) -> u64 {
+/// tally_new_tokens 的完整结果：预算 token、最近一次请求上下文、去重掉的重复记录数。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct TallyDelta {
+    /// 计入预算的新增 token（input + output + cache_creation + cache_read，按 message.id 去重后）
+    pub tokens: u64,
+    /// 新记录中最近一次请求的上下文 token 数（input + cache_creation + cache_read）；没有新记录为 0
+    pub context_tokens: u64,
+    /// 因与上一条 assistant 记录同 message.id 而被去重的记录条数
+    pub deduped: u64,
+}
+
+/// 一次模型请求的上下文 token 数：input + cache_creation + cache_read（不含 output）。
+pub(crate) fn context_tokens_of(u: &serde_json::Value) -> u64 {
+    ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
+        .iter()
+        .map(|k| u.get(*k).and_then(|x| x.as_u64()).unwrap_or(0))
+        .sum()
+}
+
+/// 增量读取 transcript 统计 token。
+///
+/// 关键修正：Claude Code 会把同一条 assistant 消息按 content block（thinking / tool_use /
+/// text）拆成多条 `type=assistant` 记录写入 transcript，它们的 `message.id` 与 `usage`
+/// 完全相同。逐条累加会把 token 高估约 1.76x（实测 419 条记录只有 230 个 message.id）。
+/// 这里用 `last_msg_id` 记录上一条已计入的 message.id：同一 id 只计一次（跨多次增量读取
+/// 也生效）；没有 id 的旧格式记录仍逐条计数。
+pub(crate) fn tally_new_tokens_ex(
+    path: &Path,
+    offset: &mut u64,
+    last_msg_id: &mut String,
+) -> TallyDelta {
     let data = match std::fs::read(path) {
         Ok(d) => d,
-        Err(_) => return 0,
+        Err(_) => return TallyDelta::default(),
     };
     if data.len() < *offset as usize {
-        // 文件被截断/轮转：从头读
+        // 文件被截断/轮转：从头读，去重状态一并作废
         *offset = 0;
+        last_msg_id.clear();
     }
     let start = *offset as usize;
     let slice = &data[start..];
-    let mut total = 0u64;
+    let mut out = TallyDelta::default();
     let mut consumed = 0usize;
     for chunk in slice.split_inclusive(|b| *b == b'\n') {
         let complete = chunk.last() == Some(&b'\n');
@@ -4889,13 +5016,37 @@ fn tally_new_tokens(path: &Path, offset: &mut u64) -> u64 {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim()) {
             if v.get("type").and_then(|x| x.as_str()) == Some("assistant") {
                 if let Some(u) = v.get("message").and_then(|m| m.get("usage")) {
-                    total += usage_tokens(u);
+                    let msg_id = v
+                        .get("message")
+                        .and_then(|m| m.get("id"))
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("");
+                    if !msg_id.is_empty() && msg_id == last_msg_id.as_str() {
+                        // 同一条 message 的后续内容块记录：usage 相同，不重复计
+                        out.deduped += 1;
+                        continue;
+                    }
+                    if !msg_id.is_empty() {
+                        *last_msg_id = msg_id.to_string();
+                    }
+                    out.tokens += usage_tokens(u);
+                    let ctx = context_tokens_of(u);
+                    if ctx > 0 {
+                        out.context_tokens = ctx;
+                    }
                 }
             }
         }
     }
     *offset += consumed as u64;
-    total
+    out
+}
+
+/// 兼容旧签名（无去重状态）：仅用于不关心去重的单测/调用。
+#[cfg_attr(not(test), allow(dead_code))]
+fn tally_new_tokens(path: &Path, offset: &mut u64) -> u64 {
+    let mut id = String::new();
+    tally_new_tokens_ex(path, offset, &mut id).tokens
 }
 
 fn strip_code_regions(text: &str) -> String {
@@ -5190,6 +5341,7 @@ fn cmd_hook_locked(
     if !input.transcript_path.is_empty() && st.transcript_path != input.transcript_path {
         let first_bind = st.transcript_path.is_empty();
         st.transcript_path = input.transcript_path.clone();
+        st.tally_last_msg_id.clear();
         if !first_bind {
             st.transcript_offset = std::fs::metadata(&input.transcript_path)
                 .map(|m| m.len())
@@ -5200,12 +5352,19 @@ fn cmd_hook_locked(
     }
     let now = now_secs();
 
-    // 1) token 统计
+    // 1) token 统计（按 message.id 去重；同时记录最近一次请求的上下文 token 数与峰值）
     if !st.transcript_path.is_empty() {
         let p = PathBuf::from(&st.transcript_path);
         let mut off = st.transcript_offset;
-        let delta = tally_new_tokens(&p, &mut off);
-        st.budget.tokens_used += delta;
+        let mut last_id = st.tally_last_msg_id.clone();
+        let d = tally_new_tokens_ex(&p, &mut off, &mut last_id);
+        st.budget.tokens_used += d.tokens;
+        st.tally_last_msg_id = last_id;
+        st.deduped_records += d.deduped;
+        if d.context_tokens > 0 {
+            st.context_tokens = d.context_tokens;
+            st.context_peak_tokens = st.context_peak_tokens.max(d.context_tokens);
+        }
         st.transcript_offset = off;
     }
 
@@ -5822,10 +5981,16 @@ fn help_text() -> &'static str {
   其余 → standard（validate 2 轮、review/verify 不可跳）。status 显示 kind/risk[gate]。
 审查与回顾：`goal review` 写 review-<task>.md（git diff 摘要 + 7 项审查清单 + 证据）；`goal retro` 写 retro.md
   （做了什么/卡在哪/下次如何避免/方法论是否有效）；goal 达成时自动生成 retro.md，report 含「方法论与阶段」表。
-预算维度：turns（续跑轮次）、tokens（input+output+cache_creation+cache_read 累计）、minutes（墙钟分钟）；0=不限。
-  预算真计量：tokens 含 cache_read（大头，漏计会让预算形同虚设）；start 时用该项目最新 transcript 定基线
+预算维度：turns（续跑轮次）、tokens（input+output+cache_creation+cache_read 累计，按 message.id 去重）、minutes（墙钟分钟）；0=不限。
+  预算真计量：tokens 含 cache_read（大头，漏计会让预算形同虚设）；同一 message.id 的多条 assistant 记录
+  （按 thinking/tool_use/text 拆分、usage 相同）只计一次，避免高估约 1.76x；start 时用该项目最新 transcript 定基线
   （不把 start 前历史算进预算）；续跑提示/status 显示三轴百分比，任一 ≥80% 加【预算将尽】强提示；
   watchdog 对已耗尽预算的 pursuing goal 自动置 budget-limited；extend 后重新评估，仍有轴耗尽会报错提示。
+上下文成本：state 记录最近一次请求的上下文 token 数（input+cache_creation+cache_read）与峰值；
+  上下文 ≥150k tokens（GOAL_ROTATE_CONTEXT_TOKENS 可覆盖）或 transcript ≥40MiB 时续跑提示/status 给【上下文将满】，
+  watchdog 自动 rotate 同样以此为条件（上下文越长每轮 cache_read 越贵）。
+省 token：续跑提示带【省 token 规则】（不反复读大截图/图片、大输出只看尾部、先 grep 再精读、一次性跑全量测试、
+  证据只写文件:行号+命令+输出摘要）；goal audit/report 增加效率指标（每证据/每完成任务 token、上下文峰值、去重记录数）。
 validate 门禁：连续通过 min_validate_rounds（默认 2；strict 3/light 1）轮才允许 achieve（人工与 hook 自动验收同门槛）；
   validate 默认超时 120s（GOAL_VALIDATE_TIMEOUT 可覆盖，超时杀进程组按失败算），失败把末尾错误输出记入
   last_validate_error 并在续跑提示显示；Stop hook 安装 timeout 130s（旧 15s 会误杀慢测试，install 自动升级）。
@@ -5838,7 +6003,7 @@ review 新鲜度：goal review 记录工作区改动指纹；review 之后代码
   续跑提示要求完整工作流（调研→方案→实现→编译→测试→自审→交付），不是只做最小一步；
   连续 block 超过 30 轮且 45 分钟无进展会自动暂停（交给人），不会无限烧 token。
 人类接管：`vc attach` 会把该目录 pursuing 的 goal 暂停（history human-attached），最后一个客户端脱离后自动恢复 pursuing。
-上下文自愈：continuation prompt 带 transcript 体量与 rotate 阈值（40 MiB）；`goal rotate` 归档旧 transcript + 写
+上下文自愈：continuation prompt 带上下文 tokens/峰值与 transcript 体量（rotate 阈值 150k tokens 或 40 MiB）；`goal rotate` 归档旧 transcript + 写
   .vibe-anchor/goal/handoff.md（目标/当前任务/验收标准/证据/下一步），再用干净上下文重建会话（不带 --continue），
   新会话 SessionStart/Stop hook 首段要求先读 handoff.md。
 API 重试：`status.rs` 识别 503/retrying/attempt 为 retrying（只扫底部活跃区，paused 不算）；
@@ -6052,6 +6217,10 @@ mod tests {
             action_fail_count: 0,
             action_retry_after: 0,
             last_action_error: String::new(),
+            tally_last_msg_id: String::new(),
+            context_tokens: 0,
+            context_peak_tokens: 0,
+            deduped_records: 0,
         }
     }
 
@@ -6148,6 +6317,10 @@ mod tests {
             action_fail_count: 0,
             action_retry_after: 0,
             last_action_error: String::new(),
+            tally_last_msg_id: String::new(),
+            context_tokens: 0,
+            context_peak_tokens: 0,
+            deduped_records: 0,
         };
         assert_eq!(budget_exhausted(&st, 1000), None);
         st.budget.turns_used = 2;
@@ -6813,6 +6986,134 @@ mod tests {
     }
 
     #[test]
+    fn tally_dedupes_by_message_id_and_tracks_context() {
+        let dir = std::env::temp_dir().join(format!("va-goal-tally-dedup-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("t.jsonl");
+        // 同一条 message（id=m1）按 thinking / tool_use / text 拆成 3 条记录，usage 相同 →
+        // 只应计一次；下一条 message（id=m2）正常计；无 id 的旧记录仍逐条计。
+        let content = concat!(
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":100}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":100}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_creation_input_tokens\":20,\"cache_read_input_tokens\":100}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"cache_read_input_tokens\":200}}}\n",
+            "{\"type\":\"assistant\",\"message\":{\"usage\":{\"input_tokens\":7}}}\n",
+        );
+        std::fs::write(&f, content).unwrap();
+        let mut off = 0u64;
+        let mut last = String::new();
+        let d = tally_new_tokens_ex(&f, &mut off, &mut last);
+        assert_eq!(d.tokens, 135 + 205 + 7, "m1 只计一次 + m2 + 无 id 记录");
+        assert_eq!(d.deduped, 2, "m1 的两条重复记录应被去重");
+        assert_eq!(last, "m2");
+        // 上下文：最后一条带 usage 的记录（无 id 那条 input=7）→ 7；但如果最后一条没有上下文则保留上一条
+        assert_eq!(d.context_tokens, 7);
+        assert_eq!(context_tokens_of(&serde_json::json!({
+            "input_tokens": 10, "output_tokens": 99, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 100
+        })), 130, "上下文不含 output");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tally_dedupe_persists_across_incremental_reads() {
+        let dir = std::env::temp_dir().join(format!("va-goal-tally-inc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("t.jsonl");
+        let m1 = "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"cache_read_input_tokens\":100}}}\n";
+        let m2 = "{\"type\":\"assistant\",\"message\":{\"id\":\"m2\",\"usage\":{\"input_tokens\":1,\"cache_read_input_tokens\":300}}}\n";
+        std::fs::write(&f, m1).unwrap();
+        let mut off = 0u64;
+        let mut last = String::new();
+        let d1 = tally_new_tokens_ex(&f, &mut off, &mut last);
+        assert_eq!(d1.tokens, 115);
+        assert_eq!(d1.context_tokens, 110);
+        // 第二次读取：同 message.id=m1 的后续内容块记录跨 offset 到达 → 不得重复计
+        std::fs::write(&f, format!("{m1}{m1}")).unwrap();
+        let d2 = tally_new_tokens_ex(&f, &mut off, &mut last);
+        assert_eq!(d2.tokens, 0, "跨增量读取同 message.id 不应重复计");
+        assert_eq!(d2.deduped, 1);
+        assert_eq!(d2.context_tokens, 0, "没有新消息时上下文不更新");
+        // 再写 m2：正常计，上下文更新为该次请求的 input+cache_read
+        std::fs::write(&f, format!("{m1}{m1}{m2}")).unwrap();
+        let d3 = tally_new_tokens_ex(&f, &mut off, &mut last);
+        assert_eq!(d3.tokens, 301);
+        assert_eq!(d3.context_tokens, 301);
+        assert_eq!(last, "m2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rotate_threshold_env_override_and_watchdog_condition() {
+        // 纯解析：缺省/非法 → 默认 150k；<=0 关闭；正数生效
+        assert_eq!(parse_rotate_context_threshold(None), ROTATE_CONTEXT_TOKENS);
+        assert_eq!(parse_rotate_context_threshold(Some("")), ROTATE_CONTEXT_TOKENS);
+        assert_eq!(parse_rotate_context_threshold(Some("abc")), ROTATE_CONTEXT_TOKENS);
+        assert_eq!(parse_rotate_context_threshold(Some("200000")), 200_000);
+        assert_eq!(parse_rotate_context_threshold(Some(" 80000 ")), 80_000);
+        assert_eq!(parse_rotate_context_threshold(Some("0")), u64::MAX);
+        assert_eq!(parse_rotate_context_threshold(Some("-5")), u64::MAX);
+        // rotate_needed 双条件互相独立：只有字节超 / 只有上下文超 都触发
+        assert!(rotate_needed(ROTATE_BYTES, 0));
+        assert!(rotate_needed(0, rotate_context_threshold()));
+        assert!(!rotate_needed(ROTATE_BYTES - 1, rotate_context_threshold() - 1));
+        // 旧阈值下被放过的高上下文（324k tokens、34MiB transcript）现在必须触发 rotate
+        assert!(rotate_needed(34 * 1024 * 1024, 324_266), "上轮 goal 的 324k 上下文应触发 rotate");
+        // 150k 阈值边界
+        assert!(!rotate_needed(0, 149_999));
+        assert!(rotate_needed(0, 150_000));
+    }
+
+    #[test]
+    fn context_rotate_threshold_and_prompt_status() {
+        // 纯函数：transcript 字节 或 上下文 token 超阈值 → 需要 rotate
+        assert!(!rotate_needed(0, 0));
+        assert!(!rotate_needed(ROTATE_BYTES - 1, 1000));
+        assert!(rotate_needed(ROTATE_BYTES, 0), "transcript 字节超阈值");
+        assert!(rotate_needed(0, rotate_context_threshold()), "上下文 token 超阈值");
+        assert!(!rotate_needed(0, rotate_context_threshold() - 1));
+        // continuation_prompt：显示 tokens/峰值；达到阈值给【上下文将满】；未达到不给
+        let mut st = state_with(task_with_criteria(2, 2));
+        st.context_tokens = 1000;
+        st.context_peak_tokens = 5000;
+        let p = continuation_prompt(&st, 1000);
+        assert!(p.contains("上下文：1000 tokens / 峰值 5000 tokens"), "{p}");
+        assert!(!p.contains("【上下文将满】"), "未超阈值不该提示");
+        st.context_tokens = rotate_context_threshold();
+        let p2 = continuation_prompt(&st, 1000);
+        assert!(p2.contains("【上下文将满】"), "{p2}");
+        // render_status 显示 context 行与峰值
+        let s = render_status(&st, 1000);
+        assert!(s.contains("context: "), "{s}");
+        assert!(s.contains("峰值 5000 tokens"), "{s}");
+        assert!(s.contains("已超阈值"), "{s}");
+        // audit 效率字段
+        st.budget.tokens_used = 1000;
+        st.tasks[0].status = "achieved".into();
+        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 完成并 cargo test 通过".into(), auto: false });
+        st.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/x.rs:2 实测 exit 0".into(), auto: false });
+        st.deduped_records = 7;
+        let a = build_audit(&st, 1000);
+        assert_eq!(a.tokens_per_evidence, 500);
+        assert_eq!(a.tokens_per_task, 1000);
+        assert_eq!(a.context_peak_tokens, 5000);
+        assert_eq!(a.context_tokens, rotate_context_threshold());
+        assert_eq!(a.deduped_records, 7);
+        let txt = render_audit(&a);
+        assert!(txt.contains("效率：每证据 500 tokens；每完成任务 1000 tokens"), "{txt}");
+        assert!(txt.contains("已去重 7 条重复记录"), "{txt}");
+        let rp = render_report(&st, 1000);
+        assert!(rp.contains("- 上下文："), "{rp}");
+        assert!(rp.contains("每证据约 500 tokens"), "{rp}");
+        // 省 token 规则写进续跑提示
+        let p3 = continuation_prompt(&state_with(task_with_criteria(2, 2)), 1000);
+        assert!(p3.contains("【省 token 规则】"), "{p3}");
+        assert!(p3.contains("大图片/截图"), "{p3}");
+        assert!(p3.contains("大输出只看尾部"), "{p3}");
+    }
+
+    #[test]
     fn budget_exhausted_detail_and_extend_semantics() {
         let mut st = state_with(task_with_criteria(1, 2));
         st.budget = Budget { turns_used: 5, turns_max: 5, tokens_used: 10, tokens_max: 0, minutes_max: 0, started_at: 0, ..Default::default() };
@@ -6948,6 +7249,60 @@ mod tests {
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["timeout"], 130);
         assert!(!add_event_hook(&sp, "Stop", "", cmd, 130).unwrap(), "已是 130 应幂等不再改");
         let _ = std::fs::remove_file(&sp);
+    }
+
+    #[test]
+    fn continuation_prompt_stays_compact_and_has_token_rules() {
+        let st = state_with(task_with_criteria(2, 2));
+        let p = continuation_prompt(&st, 1000);
+        // 固定样板保持精简（每轮 block 都会注入上下文）
+        let n = p.chars().count();
+        assert!(n < 3000, "续跑提示过长：{n} 字符，每轮都会增加上下文成本");
+        // 省 token 规则 + 高质量要求都在
+        for needle in [
+            "【省 token 规则】",
+            "大图片/截图",
+            "大输出只看尾部",
+            "grep",
+            "【自审清单】",
+            "逐条对照",
+            "回归检查",
+            "边界与错误处理",
+            "没有遗留 TODO",
+            "goal rotate",
+        ] {
+            assert!(p.contains(needle), "续跑提示缺少关键指引 `{needle}`：{p}");
+        }
+        // help_text 说明新机制
+        let h = help_text();
+        assert!(h.contains("message.id 去重"), "help 应说明 token 去重");
+        assert!(h.contains("上下文成本") && h.contains("GOAL_ROTATE_CONTEXT_TOKENS"), "help 应说明上下文阈值");
+        assert!(h.contains("【省 token 规则】"), "help 应说明省 token 规则");
+        // audit/report 效率指标字段齐全
+        let mut st2 = state_with(task_with_criteria(2, 2));
+        st2.budget.tokens_used = 400;
+        st2.tasks[0].status = "achieved".into();
+        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 完成并 cargo test 通过".into(), auto: false });
+        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/a.rs:2 实测 exit 0".into(), auto: false });
+        st2.context_peak_tokens = 2222;
+        st2.deduped_records = 3;
+        let a = build_audit(&st2, 1000);
+        let j = serde_json::to_value(&a).unwrap();
+        for k in ["tokens_per_evidence", "tokens_per_task", "context_peak_tokens", "deduped_records"] {
+            assert!(j.get(k).is_some(), "audit JSON 缺字段 {k}");
+        }
+        assert_eq!(a.tokens_per_evidence, 200);
+        assert_eq!(a.tokens_per_task, 400);
+        assert_eq!(a.context_peak_tokens, 2222);
+        assert_eq!(a.deduped_records, 3);
+        let txt = render_audit(&a);
+        assert!(txt.contains("每证据 200 tokens"), "{txt}");
+        assert!(txt.contains("每完成任务 400 tokens"), "{txt}");
+        assert!(txt.contains("峰值 2222 tokens"), "{txt}");
+        let rp = render_report(&st2, 1000);
+        assert!(rp.contains("每证据约 200 tokens"), "{rp}");
+        assert!(rp.contains("每完成任务约 400 tokens"), "{rp}");
+        assert!(rp.contains("峰值 2222 tokens"), "{rp}");
     }
 
     #[test]
