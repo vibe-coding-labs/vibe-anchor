@@ -6527,7 +6527,7 @@ fn cmd_session_start() -> Result<i32, String> {
 
 const SLASH_COMMAND: &str = r#"---
 description: "vibe-anchor goal：目标拆解 + 预算(turns/tokens/分钟) + 证据验收 + Stop hook 自动续跑（默认轻量提示 + auto-compact 窗口 + 省 token 规则）"
-argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | phase [list|next|note|skip|reset] | review [--note 结论] | retro | verify [--task Tx] | audit | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
+argument-hint: "<目标描述>（直接全自动）| plan <目标> | start [--turns N] [--tokens N] [--minutes N] | status | current | evidence <说明> [--criterion N] | finish [--note 说明] | phase [list|next [--all]|note|skip|reset] | review [--note 结论] | retro | verify [--task Tx] | audit | insights | achieve | block <原因> | pause | resume | extend ... | abandon [原因] | clear | help"
 allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)", "Bash(ls:*)", "Bash(cat:*)", "Bash(cargo:*)", "Bash(npm:*)", "Bash(python3:*)"]
 ---
 
@@ -6547,21 +6547,23 @@ allowed-tools: ["Bash(vibe-anchor goal:*)", "Read", "Glob", "Grep", "Bash(git:*)
 - **approve**：运行 `vibe-anchor goal approve`（可选；`start` 会自动 approve draft）。
 - **start ...**：运行 `vibe-anchor goal start --turns ... --tokens ... --minutes ...`（参数原样透传；无参数 = 不设上限）。**start 之后立刻开始干当前任务，不要只复述计划、不要问用户。** 验收门槛：validate 通过只自动记 #1（且需连续通过 2 轮），#2 及以后必须逐条 `goal evidence --criterion N`；`goal achieve` 会同步跑 validate，失败会被拒。
 - **status** / **current** / **pause** / **resume** / **abandon** / **clear**：直接运行 `vibe-anchor goal <子命令> ...` 并复述结果。
-- **evidence <说明> [--criterion N]**：运行 `vibe-anchor goal evidence ...`（证据要具体：文件/行号/命令/真实输出，禁止 done/ok/完成 这类敷衍词）。
-- **phase [list|next [说明]|note <说明>|skip <原因>|reset]**：运行 `vibe-anchor goal phase ...`。当前阶段与要求会在续跑提示最前给出；完成阶段要求后 `goal phase next "说明"` 推进；**阶段没走完做到会拒 achieve**。review 阶段要求先 `goal review` 生成审查产物（或 next 带说明）；verify 阶段要求 validate 已通过。strict 门控下任何阶段不可跳过。
+- **evidence <说明> [--criterion N]**：运行 `vibe-anchor goal evidence ...`（可一次多组 `--criterion N "说明"` 批量；证据要具体：文件/行号/命令/真实输出，禁止 done/ok/完成 这类敷衍词；也可在回复里写 `<evidence criterion="N" note="..."/>` 标签让 Stop hook 自动记录）。
+- **phase [list|next [--all] [说明]|note <说明>|skip <原因>|reset]**：运行 `vibe-anchor goal phase ...`。当前阶段与要求会在续跑提示最前给出；完成阶段要求后 `goal phase next "说明"` 推进；`next --all` 一次通过所有剩余阶段（review 缺产物会自动生成 review-<task>.md、verify 仍要求 validate 已通过、strict 不放松）；**阶段没走完做到会拒 achieve**。
+- **finish [--note 说明]**：运行 `vibe-anchor goal finish` 一站式收尾——自动跑满 validate 连续轮数（失败即停）→ 自动过剩余阶段（含自动 review 产物）→ 证据门禁 → achieve 推进下一任务；把多次 phase next/achieve/evidence 往返压成 1 次（省 token）。
 - **review [--note <结论>]**：运行 `vibe-anchor goal review [--note "approve/needs-change：说明"]` 生成 `review-<task>.md`（git diff 摘要 + 审查清单 + 验收标准证据）。
 - **retro [--print]**：运行 `vibe-anchor goal retro` 生成 `retro.md`（做了什么/卡在哪/下次如何避免/方法论是否有效）；goal 达成时自动生成。
 - **verify [--task Tx]**：运行 `vibe-anchor goal verify` 做验收自检（阶段/证据/validate/审查产物/strict），逐项 PASS/FAIL 不改状态；有 FAIL 先修再 achieve。
 - **audit [--json]**：运行 `vibe-anchor goal audit` 看运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工），写 `.vibe-anchor/goal/audit.json`。
-- **achieve**：运行 `vibe-anchor goal achieve`（每条标准都要有证据，validate 必须**连续通过** min_validate_rounds 轮（默认 2 轮，不是跑一次就行），有阶段的任务还需阶段全部通过且 review 产物不过期）。
+- **insights [--json] [--top N]**：运行 `vibe-anchor goal insights` 看机器级分析（全部 goal 的 token 排行/nudge·rotate 热点/证据膨胀/停滞/建议）。
+- **achieve**：运行 `vibe-anchor goal achieve`（每条标准都要有证据，validate 必须**连续通过** min_validate_rounds 轮（默认 2 轮，不是跑一次就行），有阶段的任务还需阶段全部通过且 review 产物不过期）。等价更省事：全部证据齐后直接 **`vibe-anchor goal finish`**。
 - **block <原因>**：运行 `vibe-anchor goal block "<原因>"`。
 - **extend ...**：运行 `vibe-anchor goal extend ...`。
 - **help** 或空：运行 `vibe-anchor goal help`。
 
 重要：在 goal 处于 pursuing 时（含用户刚发 start 的那一轮），像完整团队一样把任务做完整：
 - 按任务方法论/阶段推进（见续跑提示顶部的【当前阶段 N/M】）；调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 验证 → 回顾，不要只做最小一步就停；
-- 每完成一条验收标准就用 `vibe-anchor goal evidence --criterion N "..."` 记证据（或输出 `<evidence criterion="N" note="..."/>` 标签）；
-- 全部标准有证据且 validate 通过后 `vibe-anchor goal achieve`；
+- 每完成一条验收标准就用 `<evidence criterion="N" note="..."/>` 标签或 `vibe-anchor goal evidence --criterion N "..."` 记证据（多条可用一条命令批量 `--criterion 1 "…" --criterion 2 "…"`）；
+- 全部标准有证据后一条 `vibe-anchor goal finish` 收尾（自动补阶段/自动 review/跑满 validate 轮数/achieve）；也可分开 `goal phase next --all` → `goal achieve`；
 - 无法推进则 `vibe-anchor goal block "..."`；
 - 上下文快满时先落证据，再 `vibe-anchor goal rotate` 换新会话继续同一个 goal。
 另外 `vibe-anchor goal watchdog` 是兜底驱动：Stop hook 断了（上下文满/退出/卡死）也能靠它把会话拉回来继续跑。
@@ -8226,6 +8228,13 @@ mod tests {
     }
 
         // 空备注时使用阶段要求作为备注
+    #[test]
+    fn slash_command_template_mentions_new_goal_commands() {
+        for k in ["goal finish", "phase", "--all", "insights", "auto-compact", "批量", "<evidence criterion="] {
+            assert!(SLASH_COMMAND.contains(k), "斜线命令模板缺少 `{k}`");
+        }
+    }
+
     #[test]
     fn prompts_guide_batch_finish_and_tag_evidence() {
         let st = state_with(task_with_criteria(2, 2));
