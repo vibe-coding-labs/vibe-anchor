@@ -22,6 +22,7 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 - **续跑参数按工具自动适配**：`claude`/`cc-*` → `--continue`；`codex` → `resume --last`；`opencode` → `--continue`；`gemini` → `--resume`；未知 CLI 不自动加（`--fresh` 强制新会话）。
 - 支持任意 CLI 工具与自定义脚本：把命令名写进 `--dir` 同级位置（`vc new ./my-agent.sh`）或 `[launchers]` 别名；`vc <可执行脚本>` 直接建会话。
 - 状态机：`auto`（无人值守）与 `hold`（人类接管）。`attach` 进入即 `hold`，离开后自动恢复进入前的模式。
+- **按会话隔离，跨 CLI 也成立**：goal 状态存放在 `.vibe-anchor/goal/sessions/<session_id>/`，每个会话一棵独立状态树，同一目录的多个会话永远不读写、不驱动彼此的 goal。vibe-anchor 对**所有**启动器都会导出 `VIBE_ANCHOR_SESSION` / `VIBE_ANCHOR_DIR`，所以 tmux/目录级隔离对 Codex、OpenCode、Gemini 等同样生效；会话 ID 级的 hook 隔离按协议族分层接入（Codex、Qwen 与 Claude 的 Stop/SessionStart 协议同构；Gemini 需要翻译 AfterAgent；OpenCode 需要插件 shim）。逐环审计链路与 Claude Code / Codex CLI / Gemini CLI / Qwen Code / OpenCode / Cursor CLI / Aider 的对比表见 [docs/session-isolation.md](docs/session-isolation.md)。
 - **goal 闭环（`/vibe-goal`，由独立引擎 `vibe-goal` 提供）**：拆任务 → 预算（turns / tokens / minutes）→ 每条验收标准要有证据 → Stop hook 自动续跑 → 方法阶段门控与 validate 连续通过才放行。goal 引擎已拆到独立仓库 [`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal)；`vibe-anchor goal …` 委托给 `vibe-goal` 二进制。
 
 ## 官网 & 产品价值

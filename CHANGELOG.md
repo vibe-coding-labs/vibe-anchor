@@ -7,6 +7,8 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- Session-isolation audit and multi-CLI support analysis (`docs/session-isolation.md`): the per-session goal chain is verified end to end (identity source, directory, lock, lookup, legacy claim, with the tests that cover each link), the same question is answered for Codex CLI, Gemini CLI, Qwen Code, OpenCode and Cursor CLI/Aider, and the conclusion is a per-protocol-family plan instead of one-by-one adapters. Codex CLI 0.153.4 was probed live: hooks share Claude's payload shape, `decision: "block"` continues the turn, `SessionStart` `additionalContext` reaches the model, and `codex resume` keeps the same session id.
+
 
 - `vibe-anchor restart <target>` in-place launcher switching: `--launcher/-l <name|@alias|cmd|path>`
   relaunches the pane inside the same tmux session (dead panes are respawned via `respawn-pane`);
