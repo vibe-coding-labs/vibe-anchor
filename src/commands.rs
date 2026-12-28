@@ -1407,7 +1407,13 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
     // 交互式 claude 起来后会停在空提示符等输入，不发这一条就永远不动。
     // 人类 attach 不会走到这里（attach 会先 pause_for_human），所以不会和人抢输入。
     if !args.hold && args.no_attach {
-        let prompt = run_vibe_goal(&["kickoff", "--dir", &dir]).unwrap_or_default();
+        // 传递会话标识：同一项目多个会话各有各的 goal，kickoff 只能读本会话的 state。
+        let sid = ctx
+            .tmux
+            .find_session(&name)
+            .and_then(|p| util::proc_session_id(p.pane_pid));
+        let kick_args = kickoff_goal_args(&dir, &name, sid.as_deref());
+        let prompt = run_vibe_goal(&kick_args).unwrap_or_default();
         let prompt = prompt.trim();
         if !prompt.is_empty() {
             let _ = ctx.tmux.send_text(&name, prompt);
@@ -1755,7 +1761,7 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
 }
 
 /// client-detached：最后一个客户端离开后恢复 mode，并在该目录 goal 因人类接管暂停时自动 resume。
-const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux display-message -p -t "$s" "#{session_attached}"); m=$(tmux show-options -t "$s" -q -v @va_mode); if [ "$a" = 0 ]; then if [ "$m" = hold ]; then p=$(tmux show-options -t "$s" -q -v @va_prev_mode); [ -z "$p" ] && p=auto; tmux set-option -t "$s" @va_mode "$p"; tmux set-option -t "$s" @va_prev_mode ""; fi; d=$(tmux show-options -t "$s" -q -v @va_dir); [ -n "$d" ] && "'"__VG_BIN__"'" human-detach --dir "$d" >/dev/null 2>&1 || true; fi'"##;
+const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux display-message -p -t "$s" "#{session_attached}"); m=$(tmux show-options -t "$s" -q -v @va_mode); if [ "$a" = 0 ]; then if [ "$m" = hold ]; then p=$(tmux show-options -t "$s" -q -v @va_prev_mode); [ -z "$p" ] && p=auto; tmux set-option -t "$s" @va_mode "$p"; tmux set-option -t "$s" @va_prev_mode ""; fi; d=$(tmux show-options -t "$s" -q -v @va_dir); p=$(tmux display-message -p -t "$s" "#{pane_pid}" 2>/dev/null); [ -n "$d" ] && "'"__VG_BIN__"'" human-detach --dir "$d" --session "$s" ${p:+--pid "$p"} >/dev/null 2>&1 || true; fi'"##;
 
 /// client-attached：客户端进入会话时在底部显示一条操作提示（几秒后自动消失）。
 /// 解决「进去之后不知道怎么退出 / 怎么杀会话」的问题。
@@ -1811,6 +1817,55 @@ fn run_vibe_goal(args: &[&str]) -> Result<String, String> {
         .output()
         .map_err(|e| format!("无法执行 {bin}：{e}"))?;
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+/// 构造 `vibe-goal kickoff` 参数：总是带 --dir 与 --session（tmux 会话），
+/// 能从 pane 进程拿到 Claude 会话 ID 时再带 --session-id 精确定位。
+fn kickoff_goal_args<'a>(dir: &'a str, session: &'a str, sid: Option<&'a str>) -> Vec<&'a str> {
+    let mut v = vec!["kickoff", "--dir", dir, "--session", session];
+    if let Some(s) = sid.map(str::trim).filter(|s| !s.is_empty()) {
+        v.push("--session-id");
+        v.push(s);
+    }
+    v
+}
+
+/// 构造 `vibe-goal human-attach` 参数：带 --dir/--session/--pid，能取到 Claude 会话 ID 时带 --session-id。
+fn human_attach_goal_args(
+    dir: &str,
+    session: &str,
+    sid: Option<&str>,
+    pid: u32,
+    dry_run: bool,
+) -> Vec<String> {
+    let mut v = vec![
+        "human-attach".to_string(),
+        "--dir".into(),
+        dir.to_string(),
+        "--session".into(),
+        session.to_string(),
+    ];
+    if pid > 0 {
+        v.push("--pid".into());
+        v.push(pid.to_string());
+    }
+    if let Some(s) = sid.map(str::trim).filter(|s| !s.is_empty()) {
+        v.push("--session-id".into());
+        v.push(s.to_string());
+    }
+    if dry_run {
+        v.push("--dry-run".into());
+    }
+    v
+}
+
+/// client-detached hook 是否包含按会话定位 + 自动恢复 goal 的新版动作。
+/// 旧版（无 --session / 走 `vibe-anchor goal human-detach`）视为过期，attach 或 doctor --fix 时重装。
+fn detach_hook_is_current(hook_cmd: &str) -> bool {
+    hook_cmd.contains("va_mode")
+        && hook_cmd.contains("human-detach")
+        && hook_cmd.contains("--session")
+        && !hook_cmd.contains("goal human-detach")
 }
 
 fn missing_vibe_goal_msg() -> String {
@@ -2117,17 +2172,13 @@ fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
     // goal 引擎在独立二进制 vibe-goal 中，这里通过子进程委托（human-attach 负责 pause_for_human）。
     {
         let dir = dir_of(&r.pane);
-        let mut vg_args = vec![
-            "human-attach",
-            "--dir",
-            dir.as_str(),
-            "--session",
-            name.as_str(),
-        ];
-        if args.dry_run {
-            vg_args.push("--dry-run");
-        }
-        if let Ok(out) = run_vibe_goal(&vg_args)
+        // 传递会话标识（tmux 会话 + pane 进程所属 Claude 会话 ID）：
+        // human-attach 只暂停这个会话的 goal，不碰同目录其他会话。
+        let sid = util::proc_session_id(r.pane.pane_pid);
+        let vg_args =
+            human_attach_goal_args(&dir, &name, sid.as_deref(), r.pane.pane_pid, args.dry_run);
+        let vg_refs: Vec<&str> = vg_args.iter().map(String::as_str).collect();
+        if let Ok(out) = run_vibe_goal(&vg_refs)
             && !out.is_empty()
         {
             print!("{out}");
@@ -4079,15 +4130,14 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
         true,
         launch::state_dir().display().to_string(),
     ));
-    // 老版本只装过「恢复 mode」的 hook；新版还要在最后一个客户端离开时恢复 goal，缺 human-detach 视为过期。
+    // 老版本只装过「恢复 mode」的 hook；新版还要在最后一个客户端离开时按会话恢复 goal，
+    // 缺 human-detach 或未传 --session（旧版按目录、会误恢复同目录其他会话）都视为过期。
     let hook_cmd = ctx
         .tmux
         .run(&["show-options", "-g", "client-detached"])
         .unwrap_or_default();
     // 旧版 hook 写的是 `vibe-anchor goal human-detach`，拆分后必须直接调 vibe-goal。
-    let hook_installed = hook_cmd.contains("va_mode")
-        && hook_cmd.contains("human-detach")
-        && !hook_cmd.contains("goal human-detach");
+    let hook_installed = detach_hook_is_current(&hook_cmd);
     lines.push((
         "client-detached-hook".into(),
         hook_installed,
@@ -4956,5 +5006,100 @@ mod view_guard_tests {
             )
             .is_none()
         );
+    }
+}
+
+#[cfg(test)]
+mod session_bridge_tests {
+    use super::*;
+
+    #[test]
+    fn kickoff_args_carry_session_identity() {
+        let a = kickoff_goal_args(
+            "/p/app",
+            "va-app-1",
+            Some("8631d46e-57b5-4381-8b7f-c925b8673651"),
+        );
+        assert_eq!(
+            a,
+            vec![
+                "kickoff",
+                "--dir",
+                "/p/app",
+                "--session",
+                "va-app-1",
+                "--session-id",
+                "8631d46e-57b5-4381-8b7f-c925b8673651"
+            ]
+        );
+        // 取不到会话 ID 时仍带 --session，不能退化成整目录
+        let b = kickoff_goal_args("/p/app", "va-app-2", None);
+        assert_eq!(
+            b,
+            vec!["kickoff", "--dir", "/p/app", "--session", "va-app-2"]
+        );
+        let c = kickoff_goal_args("/p/app", "va-app-2", Some("  "));
+        assert!(!c.contains(&"--session-id"));
+    }
+
+    #[test]
+    fn human_attach_args_carry_pid_and_sid() {
+        let a = human_attach_goal_args(
+            "/p/app",
+            "va-app-1",
+            Some("8631d46e-57b5-4381-8b7f-c925b8673651"),
+            4242,
+            true,
+        );
+        assert_eq!(
+            a,
+            vec![
+                "human-attach",
+                "--dir",
+                "/p/app",
+                "--session",
+                "va-app-1",
+                "--pid",
+                "4242",
+                "--session-id",
+                "8631d46e-57b5-4381-8b7f-c925b8673651",
+                "--dry-run",
+            ]
+        );
+        let b = human_attach_goal_args("/p/app", "va-app-1", None, 0, false);
+        assert_eq!(
+            b,
+            vec!["human-attach", "--dir", "/p/app", "--session", "va-app-1"]
+        );
+    }
+
+    #[test]
+    fn detach_hook_carries_session_and_pid() {
+        assert!(DETACH_HOOK_CMD.contains("human-detach"));
+        assert!(DETACH_HOOK_CMD.contains("--dir \"$d\""));
+        assert!(DETACH_HOOK_CMD.contains("--session \"$s\""));
+        assert!(DETACH_HOOK_CMD.contains("--pid"));
+        assert!(!DETACH_HOOK_CMD.contains("goal human-detach"));
+        assert!(detach_hook_is_current(DETACH_HOOK_CMD));
+    }
+
+    #[test]
+    fn doctor_detects_stale_detach_hooks() {
+        // 旧版（只恢复 mode）
+        assert!(!detach_hook_is_current(
+            "run-shell 'tmux set-option @va_mode auto'"
+        ));
+        // 拆分后旧版（按目录 human-detach，无 --session）
+        assert!(!detach_hook_is_current(
+            "run-shell '/x/vibe-goal human-detach --dir \"$d\"'"
+        ));
+        // 更旧（走 vibe-anchor goal 委托）
+        assert!(!detach_hook_is_current(
+            "run-shell '/x/vibe-anchor goal human-detach --dir \"$d\" --session \"$s\"'"
+        ));
+        // 新版
+        assert!(detach_hook_is_current(
+            &DETACH_HOOK_CMD.replace("__VG_BIN__", "/home/u/.local/bin/vibe-goal")
+        ));
     }
 }

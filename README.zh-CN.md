@@ -214,7 +214,7 @@ example-model | cc-agent-003 [va] | shop-web | ...
 
 ### goal 模式（`/vibe-goal`，由独立引擎 `vibe-goal` 提供）
 
-拆分后 goal 引擎位于独立仓库 [`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal)（拆分测试期间为私有仓库），以独立二进制 `vibe-goal` 发布。`vibe-anchor` 不再内置 goal 引擎：`vibe-anchor goal …` 只是薄桥接层，查找 `~/.local/bin/vibe-goal`（或 PATH 上的 `vibe-goal`）并把全部参数与退出码原样透传；`vibe-anchor start --no-attach` 调用 `vibe-goal kickoff`，`vibe-anchor attach` 调用 `vibe-goal human-attach`（人类接管时暂停 goal），tmux 的 `client-detached` hook 调用 `vibe-goal human-detach`（最后一个客户端离开后恢复 goal）。
+拆分后 goal 引擎位于独立仓库 [`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal)（拆分测试期间为私有仓库），以独立二进制 `vibe-goal` 发布。`vibe-anchor` 不再内置 goal 引擎：`vibe-anchor goal …` 只是薄桥接层，查找 `~/.local/bin/vibe-goal`（或 PATH 上的 `vibe-goal`）并把全部参数与退出码原样透传；`vibe-anchor start --no-attach` 调用 `vibe-goal kickoff --session <会话> --session-id <claude-session-id>`，`vibe-anchor attach` 调用 `vibe-goal human-attach --session <会话> --session-id <claude-session-id> --pid <pane-pid>`（只暂停该会话的 goal），tmux 的 `client-detached` hook 调用 `vibe-goal human-detach --session <会话> --pid <pane-pid>`（最后一个客户端离开后恢复该会话的 goal）。未带 `--session` 的旧 hook 会被 `vibe-anchor doctor` 报出，并在下次 attach 或 `vibe-anchor doctor --fix` 时自动升级。
 
 用 `vibe-goal` 仓库的 `install.sh` 安装引擎（安装 `~/.local/bin/vibe-goal` 并执行 `vibe-goal install`），之后既可用 `/vibe-goal` 斜线命令也可用命令行：
 
@@ -240,14 +240,14 @@ vibe-goal status
 vibe-goal evidence --criterion 1 "测试通过输出"
 vibe-goal achieve
 vibe-goal hook             # Stop hook 入口（Claude Code 自动调用，无需手动）
-vibe-goal kickoff --dir D  # 桥接：目录有 pursuing goal 时输出「立即开工」指令（vibe-anchor start 调用）
-vibe-goal human-attach --dir D --session S [--dry-run]  # 桥接：人类接管会话时暂停 goal
-vibe-goal human-detach --dir D                          # 桥接：人类离开后恢复 goal
+vibe-goal kickoff --dir D --session S [--session-id ID]  # 桥接：该会话有 pursuing goal 时投递「立即开工」指令（vibe-anchor start 调用）
+vibe-goal human-attach --dir D --session S [--session-id ID] [--pid P] [--dry-run]  # 桥接：人类接管时只暂停该会话的 goal
+vibe-goal human-detach --dir D --session S [--session-id ID] [--pid P]              # 桥接：人类离开后恢复该会话的 goal
 ```
 
 机制要点（参考 `lokafinnsw/claude-code-goal-mode` 的思路重做，纯 Rust 零依赖）：
-- 状态存项目 `.vibe-anchor/goal/state.json`（并写 `.vibe-anchor/.gitignore` 忽略），跨 `/clear`/压缩/重开会话都在；目录不存在 goal 时 hook 直接放行（空操作）。
-- **项目隔离**：一个项目目录只有一套 state（在子目录执行任意 `goal` 子命令都会重定向到同项目根的 state；向上查找止于最近 `.git` 边界，不借用嵌套工作区父项目的 state）；Stop/SessionStart hook 优先用会话启动脚本 export 的 `VIBE_ANCHOR_DIR`（@va_dir），其次 cwd 同项目边界内最近 state，不再按 transcript slug 猜目录；状态文件读写走 `state.lock`（flock）锁内重读-改-写，hook 的慢 validate 在锁外跑、结果在锁内合并，所有产物用唯一临时文件原子 rename；手动 `vibe-goal watchdog` 默认只处理当前项目，只有 systemd timer 带 `--all` 才全局兜底。
+- 状态在项目 `.vibe-anchor/goal/sessions/<session_id>/` 下（并写 `.vibe-anchor/.gitignore` 忽略），每个 Claude Code 会话一棵独立状态树（`state.json`、`handoff.md`、`archive/`、`report.md`、`retro.md`、`review-<task>.md`），跨压缩/重开都在；目录或会话不存在 goal 时 hook 直接放行（空操作）。会话 ID 来自 `--session-id`、`CLAUDE_CODE_SESSION_ID` 或 hook JSON 的 `session_id`；旧版单份 `.vibe-anchor/goal/state.json` 首次访问时自动迁移到对应会话目录。
+- **项目与会话隔离**：一个（项目根，Claude Code 会话）只有一套 state（子目录执行任意 `goal` 子命令都会重定向到同项目根；向上查找止于最近 `.git` 边界，不借用嵌套工作区父项目的 state），同一项目里的多个会话互不读写、互不驱动对方的 goal；Stop/SessionStart hook 优先用会话启动脚本 export 的 `VIBE_ANCHOR_DIR`（@va_dir），其次 cwd 同项目边界内最近 state，并按 hook JSON 的 `session_id` 定位自己的 state 目录；状态文件读写走该会话的 `state.lock`（flock）锁内重读-改-写，hook 的慢 validate 在锁外跑、结果在锁内合并，所有产物用唯一临时文件原子 rename；手动 `vibe-goal watchdog` 默认只处理当前项目，`--all` 与 systemd timer 按 `(dir, session_id)` 逐个独立兜底；`rotate`/`kickoff`/`human-attach`/`human-detach` 通过 `--session-id`/`--session`/`--pid` 定位目标会话，歧义或错配时直接拒绝。
 - **预算三维**：`--turns N`（续跑轮次）、`--tokens N`（`5000000` / `5m` / `500k`，统计 transcript 里 `input+output+cache_creation+cache_read`，增量读取且按 `message.id` 去重——同一条 assistant 消息会按 thinking/tool_use/text 拆成多条记录、usage 相同，逐条累加会高估约 1.76x）、`--minutes N`（`240` / `240m` / `4h`；暂停时间不计）。任一耗尽 → `budget-limited` 自动停止，`goal extend` 可加预算。
 - **真验收门槛（validate ≠ 完成）**：任务带 `criteria` 时，每条标准都需 `goal evidence --criterion N "..."`（或 `<evidence criterion="N" note="..."/>` 标签），否则 `achieve` 会被拒绝并列出缺哪条。
   - 有 `validate` 命令时，它**只**能自动覆盖第 1 条标准，且必须**连续通过 `min_validate_rounds` 轮**（默认 2；`task-add --min-validate-rounds N` 可调，失败即清零）。
@@ -260,7 +260,7 @@ vibe-goal human-detach --dir D                          # 桥接：人类离开�
 - **自动续跑**：Stop hook 在 `pursuing` 且还有预算时返回 `{"decision":"block","reason":<渲染好的当前任务+验收标准+证据+下一步指令+上下文体检>}`，Claude Code 立即开始下一轮（同一会话内）。也兼容 agent 输出 `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` 标签（代码块内的不解析）。
 - **会话重绑**：会话重启/`--resume` 后 session_id 变了会自动重绑并记录 history。
 - 关键：Claude Code 默认只允许 Stop hook 连续 block **3~4 次**，`vibe-anchor` 的启动脚本已 export `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=1000`（`vibe-claude new/start` 创建的会话自动有；手动 `claude` 需自己设）。
-- **人类接管即暂停**：`vc attach` 会把该目录 pursuing 的 goal 置为 `paused`（`paused_by=human-attached`，history 记 `human-attached`），Stop hook 立刻放行，不再和人抢终端；最后一个客户端脱离（`client-detached` hook → `vibe-goal human-detach --dir`）后自动恢复 `pursuing`（history `human-released`）。多客户端共用时保持暂停，直到最后一个离开；手动 `goal pause` 不会被误恢复。
+- **人类接管即暂停**：`vc attach` 会把该会话 pursuing 的 goal 置为 `paused`（`paused_by=human-attached`，history 记 `human-attached`），Stop hook 立刻放行，不再和人抢终端；最后一个客户端脱离（`client-detached` hook → `vibe-goal human-detach --dir <目录> --session <会话> --pid <pane-pid>`）后自动恢复 `pursuing`（history `human-released`）。多客户端共用时保持暂停，直到最后一个离开；手动 `goal pause` 不会被误恢复。
 - **API 重试不打扰**：`status.rs` 识别 Claude Code 的 API 自动重试为 `State::Retrying`（`vc list` / TUI 显示 `[retrying] API 重试中（503 ... retrying in 19s · attempt 50/100）`）；watchdog 返回 `ok`（不投递、不 rotate、不按 Esc），`keep` 也跳过；`Goal paused after 3 automatic retries` 视为 `idle`（不是 retrying）。
 - **Token 成本控制（四层，实测口径）**：本机当前会话 349 轮平均上下文 293k tokens、cache_read 合计 1.02 亿（上下文从 29k 一路涨到 500k，0 次自动压缩），每轮续跑提示固定样板约 2000 字符；上一轮 goal 44 个模型轮次里 17 轮（38% 上下文，9.55M/24.7M tokens）全是纯管理命令（phase next 21 次、achieve 7 次、evidence 5 次、review 2 次）。
   1. **轻量续跑提示**：Stop hook 每轮默认走紧凑版（实测 617 字符，只含当前阶段/待补标准/validate 状态/预算/上下文告警/一行操作规则）；完整指南（自审清单/省 token 规则/完整 workflow）只在 SessionStart 首轮和 `goal start` 输出一次；`GOAL_PROMPT=full` 或 `state.compact_prompt=false` 可回退完整版。
@@ -268,13 +268,13 @@ vibe-goal human-detach --dir D                          # 桥接：人类离开�
   3. **goal start 上下文体检 + rotate 不重试**：`goal start` 读取当前 transcript 最近一次上下文，超过 rotate 阈值时打印 ⚠ 告警并建议先 `goal rotate` 或新开会话；`goal rotate` 被拒（有人连接/hold）时明确「不要重试（每次重试都白烧一轮上下文），继续当前任务，分离后再 rotate」，续跑提示的【上下文将满】同步说明。
   4. **管理命令批量收尾**：`<evidence criterion="N" note="..."/>` 标签（Stop hook 自动写入，0 次 CLI 调用）或一条 `goal evidence --criterion 1 "…" --criterion 2 "…"` 批量记多条；`goal phase next --all` 一次通过剩余阶段（review 缺产物自动生成、verify 仍要求 validate 通过、strict 不放松）；`goal finish [--note 说明]` 一条命令完成收尾（validate 自动跑满连续轮数→自动过剩余阶段含 review 产物→证据门禁→achieve 推进下一任务）。把原来每任务 5~8 次管理调用压成 1~2 次，少烧几轮 50 万上下文。
 - **省 token 与上下文成本**：state 记录最近一次请求的上下文 token 数（`input+cache_creation+cache_read`，`context_tokens`）与峰值（`context_peak_tokens`）——实测 230 次请求里 98.5% 的 token 是 cache_read，上下文从 28k 涨到 324k 后每轮都按 30 万+ 计费；现在上下文 ≥ **150k tokens**（`GOAL_ROTATE_CONTEXT_TOKENS` 可覆盖，`<=0` 关闭该维度）或 transcript ≥ 40 MiB 就会在续跑提示/status 里给【上下文将满】，watchdog 自动 rotate 同样用这个判定。续跑提示带【省 token 规则】：不反复 Read 大截图/图片（一张几百 KB 的 PNG 每次进上下文都反复付 cache_read，优先用脚本断言 DOM/样式/文本）、大输出只看尾部/关键行、先 grep 再精读、同一文件不反复整篇读写、一次性跑全量测试、证据只写「文件:行号 + 命令 + 输出摘要」。`goal audit`/`report` 增加效率指标：每证据/每完成任务 token、上下文峰值、被去重的重复记录数。
-- **上下文自愈（rotate）**：continuation prompt 带「上下文 tokens/峰值 / rotate 阈值（150k tokens 或 40 MiB）/ transcript MiB / block 计数」体检行；超阈值时追加【上下文将满】段——先落证据/achieve，再 `goal rotate`：**归档旧 transcript 到 `.vibe-anchor/goal/archive/` → 写 `.vibe-anchor/goal/handoff.md`（目标/当前任务/验收标准/已有证据/已完成要点/下一步）→ kill 旧会话 → 同 key 重建，且启动脚本带 `--va-fresh`（去掉 `--continue/-c/--resume`，不再复灌旧历史）**；新会话的 SessionStart/Stop hook 续跑提示首段会要求【先读交接记录】`handoff.md`，goal 进度与任务全保留。
+- **上下文自愈（rotate）**：continuation prompt 带「上下文 tokens/峰值 / rotate 阈值（150k tokens 或 40 MiB）/ transcript MiB / block 计数」体检行；超阈值时追加【上下文将满】段——先落证据/achieve，再 `goal rotate`：**归档旧 transcript 到 `.vibe-anchor/goal/sessions/<session_id>/archive/` → 写 `.vibe-anchor/goal/sessions/<session_id>/handoff.md`（目标/当前任务/验收标准/已有证据/已完成要点/下一步）→ kill 旧会话 → 同 key 重建，且启动脚本带 `--va-fresh`（去掉 `--continue/-c/--resume`，不再复灌旧历史）**；rotate 按 `--session-id`、tmux 绑定或 `/proc` 定位目标会话，显式 id 不存在时拒绝；新会话的 SessionStart/Stop hook 续跑提示首段会要求【先读交接记录】`handoff.md`，goal 进度与任务全保留。
 - **watchdog 投递去重 + 退避**：`GoalState.recent_deliveries` 记录最近投递（kind+digest+ts，最多 20 条）；同一条续跑指令（同 kind+digest）在 `DELIVERY_DEDUP_SECS=600s` 内只发一次（动作 `ok` + note `deduped：...`）；nudge 等待阈值按 `turns_since_progress` 退避（每 3 轮 +600s，最多 +1200s），会话越停滞灌得越稀。
 - **死循环保护**：连续 block ≥ 30 轮且距上次实质进展（evidence/achieve）≥ 45 分钟 → 自动 `paused`（history `auto-paused`），放行并提示人去检查，不会无限烧 token。watchdog 连续无进展 nudge 达 **`GOAL_MAX_NUDGES`（默认 3，`<=0` 关闭）** 也会自动 `paused`（`paused_by=nudge-stalled`）——本机实测单会话被 nudged 48 次却无进展，不能一直灌提示。
-- **同目录多会话防抢绑定**：`GoalState.bound_tmux_session` 记录 start 时的 `VIBE_ANCHOR_SESSION`，hook/SessionStart 只接受同一 tmux 会话的调用（空绑定/无 env 的旧调用放行；同会话内 session_id 变化仍自动重绑）。本机 snapsnap 实测：rotate 新建的干净会话（400KB transcript）与带 `--continue` 的旧会话（124MB）并存，旧会话反复把 `session_id` 抢回去，累计 3.4B tokens。
-- **机器级分析 `goal insights [--json] [--top N]`**：扫描 registry 里全部托管目录的 `.vibe-anchor/goal/state.json` 与 `~/.local/state/vibe-goal/goal-watchdog.log`（只读不写），输出生命周期分布、token 消耗排行、nudge/rotate 热点、证据长度膨胀、无 token 统计的 goal、长期停滞 pursuing 与数据驱动的建议（如 nudge 热点 → 调 `GOAL_MAX_NUDGES`、反复 rotate → 查绑定）。本机首次分析：60 个 goal、token 合计 5.4B（其中 snapsnap 3.4B 为旧大会话反复续跑）、nudge 161 次（com.NuanuanTC 48 次）、rotate 15 次（snapsnap 12 次）、证据平均 400 字/最长 1813 字、28 个 goal tokens_used=0。
+- **同目录多会话防抢绑定**：`GoalState.bound_tmux_session` 记录 start 时的 `VIBE_ANCHOR_SESSION`，hook/SessionStart 只接受同一 tmux 会话、同一 session_id 的调用（空绑定/无 env 的旧调用放行；同会话内 session_id 变化仍自动重绑，但 state 本身按 session_id 隔离在各自目录，不会互相覆盖）。本机 snapsnap 实测：rotate 新建的干净会话（400KB transcript）与带 `--continue` 的旧会话（124MB）并存，旧会话反复把 `session_id` 抢回去，累计 3.4B tokens。
+- **机器级分析 `goal insights [--json] [--top N]`**：扫描 registry 里全部托管目录的 `.vibe-anchor/goal/sessions/*/state.json` 与 `~/.local/state/vibe-goal/goal-watchdog.log`（只读不写），输出生命周期分布、token 消耗排行、nudge/rotate 热点、证据长度膨胀、无 token 统计的 goal、长期停滞 pursuing 与数据驱动的建议（如 nudge 热点 → 调 `GOAL_MAX_NUDGES`、反复 rotate → 查绑定）。本机首次分析：60 个 goal、token 合计 5.4B（其中 snapsnap 3.4B 为旧大会话反复续跑）、nudge 161 次（com.NuanuanTC 48 次）、rotate 15 次（snapsnap 12 次）、证据平均 400 字/最长 1813 字、28 个 goal tokens_used=0。
 - **单轮达成也计 token**：`goal achieve` / `status` / `current` / `audit` 读取前会调用 `sync_transcript_tokens` 从 transcript 补算 token/上下文（复用了按 message.id 去重的逻辑），没经过 Stop hook 的单轮 goal 也能看到真实预算消耗。
-- **兜底驱动 `goal watchdog`**：`--once`（默认）/`--loop`（`--iterations N`，0=常驻）处理 pursuing goal 的会话。**默认只处理当前项目目录**，显式 `--all` 才扫描所有项目（systemd timer 兜底专用）：
+- **兜底驱动 `goal watchdog`**：`--once`（默认）/`--loop`（`--iterations N`，0=常驻）处理 pursuing goal 的会话。**默认只处理当前项目目录**，显式 `--all` 才扫描所有项目（systemd timer 兜底专用）；同一目录的多个会话按 `(dir, session_id)` 去重并各自独立处理（各自在自己的 pane 里 nudge / rotate），JSON 条目带 `session` 与 `session_id`：
   - `dead`（pane 已退出）→ 报告并提示 `vibe-anchor ensure` 重建；
   - `missing`（tmux 里没有）→ 报告（ensure 会重建）；
   - `idle` 超过 `--stall-secs`（默认 600）→ 把续跑指令投进会话（`nudged`）；
@@ -298,7 +298,7 @@ vibe-goal human-detach --dir D                          # 桥接：人类离开�
 - **审查与回顾**：`goal review [--note "approve/needs-change：…"]` 生成 `.vibe-anchor/goal/review-<task>.md`（git diff/status 摘要 + 7 项审查清单 + 验收标准与证据）；`goal retro [--print]` 生成 `.vibe-anchor/goal/retro.md`（做了什么/卡在哪/下次如何避免/方法论是否有效/过程统计）；goal 达成时自动生成 retro；`report.md` 增加「方法论与阶段」表；`handoff.md` 带入方法论、分级与逐阶段进度。
 - **预算真计量**：`tokens` 统计 `input+output+cache_creation+cache_read`（cache_read 通常是最大头）；goal start 时用该项目最新 transcript 定基线（不把 start 前历史算进预算）；续跑提示/`status` 显示三轴百分比，任一 ≥80% 加【预算将尽】强提示；`watchdog` 对已耗尽预算的 pursuing goal 自动置 `budget-limited`；`extend` 后重新按新预算评估（仍有轴耗尽会报错说明还差哪轴）。
 - **validate 高质量门禁**：`achieve`（人工与 hook 自动验收同门槛）要求 validate **连续通过** `min_validate_rounds` 轮（默认 2；strict 3 / light 1），跑一次不行；validate 默认超时 **120s**（`GOAL_VALIDATE_TIMEOUT` 可覆盖，超时杀整个进程组按失败算）；失败时把末尾错误输出写进 `Task.last_validate_error` 并在续跑提示显示【validate 上次失败】；`goal install` 会把 Stop hook timeout 升到 130s（旧 15s 会误杀慢测试）。
-- **审查新鲜度 & 验收自检**：`goal review` 记录工作区改动指纹；review 之后代码再改 → `phase next` 在 review 阶段被拒，要求重新 review；`goal verify [--task Tx]` 输出逐项 PASS/FAIL（阶段/证据/validate/审查产物/strict 门控，不改状态）；证据里提到的文件路径不存在时给警告；`goal audit [--json]` 输出运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工）并写 `audit.json`，`report.md` 含「验收自检」「预算与运行审计」段。
+- **审查新鲜度 & 验收自检**：`goal review` 记录工作区改动指纹；review 之后代码再改 → `phase next` 在 review 阶段被拒，要求重新 review；`goal verify [--task Tx]` 输出逐项 PASS/FAIL（阶段/证据/validate/审查产物/strict 门控，不改状态）；证据里提到的文件路径不存在时给警告；`goal audit [--json]` 输出运行审计（预算利用率/证据/validate 失败/rotate/auto vs 人工）并写会话目录里的 `audit.json`，`report.md` 含「验收自检」「预算与运行审计」段。
 - `vibe-goal uninstall`（或 `vibe-anchor goal uninstall`）可移除斜线命令与 Stop hook（Stop 与 SessionStart 一起清）。
 
 ### 除了 /goal，让 Claude Code 持续工作的其他手段
@@ -480,7 +480,7 @@ rows = 50
 - 完整命令说明、状态判据、配置项、故障排查见本文件其余章节与 GitHub 仓库；English 版见 [README.md](README.md)。
 - 官网：<https://vibe-coding-labs.github.io/vibe-anchor/>
 - 仓库：<https://github.com/vibe-coding-labs/vibe-anchor>
-- `goal` 状态（`vibe-anchor` 与 `vibe-goal` 共用）：`.vibe-anchor/goal/{state.json,report.md,retro.md,handoff.md,audit.json}`
+- `goal` 状态（`vibe-anchor` 与 `vibe-goal` 共用，按会话隔离）：`.vibe-anchor/goal/sessions/<session_id>/{state.json,report.md,retro.md,handoff.md,audit.json}`
 - Claude Code 斜线命令与 hooks：`~/.claude/commands/vibe-goal.md`、`~/.claude/settings.json`
 - `vibe-goal` 二进制：`~/.local/bin/vibe-goal`（由 [`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal) 安装）
 - systemd watchdog（`vibe-goal install` 安装）：`~/.config/systemd/user/vibe-goal-watchdog.{service,timer}`；日志 `~/.local/state/vibe-goal/goal-watchdog.log`
