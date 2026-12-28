@@ -151,7 +151,7 @@ pub enum Command {
     Anchor(AnchorArgs),
     /// 先发 /compact 压缩会话，再在空闲时发任务文本
     Run(RunArgs),
-    /// 让已退出/僵死的会话在本目录重新拉起（同目录 key 不变）
+    /// 让会话在原 tmux 会话内重新拉起（同目录 key 不变；--launcher 可原地切换启动脚本并续跑同一对话）
     Restart(RestartArgs),
     /// 关闭并移除某个锚定会话
     #[command(alias = "k")]
@@ -394,6 +394,21 @@ pub struct RunArgs {
 pub struct RestartArgs {
     /// 会话名 / 目录 / 子串
     pub target: String,
+    /// 切换到新的启动器（claude / cc-opencode / @别名 …）；省略则沿用当前启动器
+    #[arg(long, short)]
+    pub launcher: Option<String>,
+    /// 追传给启动器的原始参数（可多次）
+    #[arg(long = "arg", allow_hyphen_values = true)]
+    pub extra_args: Vec<String>,
+    /// 不接续旧对话，开全新会话（不自动带 --resume）
+    #[arg(long)]
+    pub fresh: bool,
+    /// 指定接续的 Claude session id（claude --resume <id>）
+    #[arg(long)]
+    pub resume_id: Option<String>,
+    /// 额外环境变量 K=V（可多次）
+    #[arg(long = "env", value_name = "K=V", allow_hyphen_values = true)]
+    pub envs: Vec<String>,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -625,6 +640,63 @@ mod tests {
                 assert!(k.all && k.force);
             }
             other => panic!("expected kill, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn restart_accepts_launcher_fresh_resume_id_arg_env() {
+        let cli = Cli::try_parse_from([
+            "vibe-anchor",
+            "restart",
+            "va-x-1",
+            "--launcher",
+            "cc-commandcode-003",
+            "--fresh",
+            "--arg",
+            "--model",
+            "--arg",
+            "x",
+            "--env",
+            "FOO=bar=baz",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Restart(r)) => {
+                assert_eq!(r.target, "va-x-1");
+                assert_eq!(r.launcher.as_deref(), Some("cc-commandcode-003"));
+                assert!(r.fresh);
+                assert_eq!(r.extra_args, vec!["--model", "x"]);
+                assert_eq!(r.envs, vec!["FOO=bar=baz"]);
+                assert!(r.resume_id.is_none());
+            }
+            other => panic!("expected restart, got {other:?}"),
+        }
+        // 兼容旧用法：只给 target
+        let cli0 = Cli::try_parse_from(["vibe-anchor", "restart", "va-x-1"]).unwrap();
+        match cli0.command {
+            Some(Command::Restart(r)) => {
+                assert_eq!(r.target, "va-x-1");
+                assert!(r.launcher.is_none() && !r.fresh && r.resume_id.is_none());
+                assert!(r.extra_args.is_empty() && r.envs.is_empty());
+            }
+            other => panic!("expected restart, got {other:?}"),
+        }
+        let cli1 = Cli::try_parse_from([
+            "vibe-anchor",
+            "restart",
+            "va-x-1",
+            "--resume-id",
+            "8631d46e-57b5-4381-8b7f-c925b8673651",
+        ])
+        .unwrap();
+        match cli1.command {
+            Some(Command::Restart(r)) => {
+                assert_eq!(
+                    r.resume_id.as_deref(),
+                    Some("8631d46e-57b5-4381-8b7f-c925b8673651")
+                );
+            }
+            other => panic!("expected restart, got {other:?}"),
         }
     }
 

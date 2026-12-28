@@ -57,6 +57,10 @@ jobs:
         if: runner.os == 'Linux'
         run: bash tests/completion.bats.sh
 
+      - name: Restart launcher e2e test
+        if: runner.os == 'Linux'
+        run: bash tests/restart_e2e.sh ./target/release/vibe-anchor
+
       - name: Smoke test binary
         run: ./target/release/vibe-anchor --version
 

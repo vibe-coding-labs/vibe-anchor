@@ -304,7 +304,41 @@ _va_complete() {
         return 0
       fi
       ;;
-    attach|a|release|r|detach|d|send|s|capture|c|anchor|run|restart|kill|k|rename|prompt|p|autostart|keep|recover|reconcile|ensure)
+    restart)
+      # 选项：--launcher/-l 后补启动器；--resume-id/--arg/--env 后不补；否则补目标或选项
+      case "$prev" in
+        --launcher|-l)
+          COMPREPLY=($(compgen -W "$(_va_launchers "$cur")" -- "$cur"))
+          return 0
+          ;;
+        --resume-id|--arg|--env|--dir|-d)
+          return 0
+          ;;
+      esac
+      local _rpos=0 _rj _rskip=0
+      for ((_rj = i + 1; _rj < COMP_CWORD; _rj++)); do
+        w="${COMP_WORDS[_rj]}"
+        if [[ $_rskip -eq 1 ]]; then _rskip=0; continue; fi
+        case "$w" in
+          --launcher|-l|--resume-id|--arg|--env|-d) _rskip=1; continue ;;
+          -*) continue ;;
+          *) _rpos=$((_rpos + 1)) ;;
+        esac
+      done
+      if [[ $_rpos -eq 0 ]]; then
+        local _t
+        local -a _cands=()
+        while IFS= read -r _t; do
+          [[ -n "$_t" ]] && _cands+=("$_t")
+        done < <(_va_attach_targets "$cur")
+        COMPREPLY=("${_cands[@]}")
+      fi
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "--launcher -l --fresh --resume-id --arg --env --json -t --tui" -- "$cur"))
+      fi
+      return 0
+      ;;
+    attach|a|release|r|detach|d|send|s|capture|c|anchor|run|kill|k|rename|prompt|p|autostart|keep|recover|reconcile|ensure)
       # 第一个位置参数：会话/目录（若还没给）
       local pos=0 j
       for ((j = i + 1; j < COMP_CWORD; j++)); do

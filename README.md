@@ -256,7 +256,7 @@ Key mechanisms (inspired by `lokafinnsw/claude-code-goal-mode`, rebuilt in pure 
 - **Full workflow**: the continuation prompt asks you to work like a full team ("research → plan → implement → build → test → self-review → deliver"), not minimal steps; `goal start` prints the same quality bar.
 - **First-round action**: `goal start` names the current task and asks to start now; `vibe-anchor start --no-attach` injects a short "start now" prompt when a pursuing goal exists (SessionStart context only fires at session start); SessionStart hook also injects the full goal + current task + criteria.
 - **Auto-continue**: the Stop hook returns `{"decision":"block","reason":<task + criteria + evidence + next steps + context check>}` while `pursuing` with budget, so Claude Code continues immediately in the same session. Also reads agent tags `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` (ignores code blocks).
-- **Session rebinding**: after restart / `--resume` a changed session_id rebinds automatically and logs history.
+- **Session rebinding**: after restart / `--resume` a changed session_id rebinds automatically and logs history. `vibe-anchor restart <target> --launcher <B>` swaps the launch script in place inside the same tmux session and (for `claude`/`cc-*`) `--resume`s the old Claude session id, so the same conversation and its `.vibe-anchor/goal/sessions/<session-id>/` goal tree continue; `--fresh` / `--resume-id <sid>` / `--arg` / `--env K=V` control the rest.
 - Key: Claude Code allows only 3~4 consecutive Stop-hook blocks by default; vibe-anchor launch scripts export `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=1000` (sessions created by `vibe-claude new/start`; manual `claude` sessions must set it).
 - **Human takeover pauses**: `vc attach` sets that session's pursuing goal to `paused` (`paused_by=human-attached`, history), so the Stop hook steps aside; the last client detaching (`client-detached` hook → `vibe-goal human-detach --dir <dir> --session <session> --pid <pane-pid>`) resumes `pursuing` (history `human-released`). Multiple clients keep it paused until the last leaves; manual `goal pause` is not auto-resumed.
 - **API retries don't disturb**: `status.rs` detects Claude Code retry lines as `State::Retrying` (`vc list`/TUI shows `[retrying] API 重试中（503 ... retrying in 19s · attempt 50/100）`); watchdog returns `ok` (no delivery, no rotate, no Esc), `keep` skips too; `Goal paused after 3 automatic retries` counts as `idle`.
@@ -325,6 +325,10 @@ vibe-anchor anchor  <target>                     # PNG screenshot -> ~/.local/st
 vibe-anchor release <target>      # hand back to auto (refused while working; VIBE_ANCHOR_FORCE=1 overrides)
 vibe-anchor detach  <target>      # detach all clients (remote safe exit)
 vibe-anchor restart <target>      # relaunch (same directory key, keeps original launch args)
+vibe-anchor restart <target> --launcher cc-opencode   # switch to another launcher script in place; auto-adds --resume <old Claude session-id> for claude/cc-* so the same conversation (and its vibe-goal session) continues
+vibe-anchor restart <target> --fresh                  # switch launcher and start a brand-new conversation (no --resume/--continue)
+vibe-anchor restart <target> --resume-id <sid>        # switch launcher and resume a specific Claude session id
+vibe-anchor restart <target> --arg --model=... --env GATEWAY_URL=...  # extra launcher args / env vars (repeatable)
 vibe-anchor kill <target> [<t2> ...] [-f]  # close and remove (multiple targets; wildcards * ? [...]; dir-scoped by default, --all global; selective confirm unless -f; omit = current dir)
 vibe-anchor recover             # registry vs actual tmux state
 vibe-anchor ensure              # respawn missing/dead sessions from registry (timer every minute)
@@ -416,7 +420,7 @@ max_memory_mb = 0        # total RSS of managed claude process trees in MB (0 = 
 
 - **Doesn't decide for Claude** (never answers permission dialogs); `hold/auto` is a mode marker for external automation (vibe-focus, scripts, hooks).
 - Shortcut launchers (`cc-opencode` etc.) run their own health check and print session counts; `va` just runs them; if they exit, `list` shows `dead` + exit code and `va new` relaunches.
-- Rebuilding after a crash starts a **new Claude session** (new id); to continue the old conversation use `/resume` in Claude, or rely on `--continue`.
+- Rebuilding after a crash starts a **new Claude session** (new id); to continue the old conversation use `/resume` in Claude, or rely on `--continue`. To switch launch scripts while keeping the conversation, use `vibe-anchor restart <target> --launcher <B>` (in-place in the same tmux session; `claude`/`cc-*` resumes the old session id automatically).
 - PNG is plain text rendering (no colors), Nerd icons replaced by ASCII.
 - Detach inside attach with tmux `Ctrl-b d`; to change the prefix, configure `~/.tmux.conf` and source it into the va server (`tmux -L va source-file`).
 

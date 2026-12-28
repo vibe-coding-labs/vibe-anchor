@@ -258,7 +258,7 @@ vibe-goal human-detach --dir D --session S [--session-id ID] [--pid P]          
 - **完整工作流**：continuation prompt 要求像完整团队一样「调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 交付」，不能只做最小一步就停；`goal start` 输出同样带质量要求。
 - **首轮即干**：`goal start` 的输出直接点名当前任务并要求立即动手；`vibe-anchor start --no-attach` 起来后发现该目录有 pursuing 的 goal，会先把一条「立即开工」短指令投进会话（`SessionStart` 上下文只在会话启动时注入一次，交互式 claude 停在空提示符不会自己动）；新会话启动时 `SessionStart` hook 也会注入完整目标+当前任务+验收标准。
 - **自动续跑**：Stop hook 在 `pursuing` 且还有预算时返回 `{"decision":"block","reason":<渲染好的当前任务+验收标准+证据+下一步指令+上下文体检>}`，Claude Code 立即开始下一轮（同一会话内）。也兼容 agent 输出 `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` 标签（代码块内的不解析）。
-- **会话重绑**：会话重启/`--resume` 后 session_id 变了会自动重绑并记录 history。
+- **会话重绑**：会话重启/`--resume` 后 session_id 变了会自动重绑并记录 history。`vibe-anchor restart <目标> --launcher <B>` 在原 tmux 会话内原地切换启动脚本，对新启动器是 `claude`/`cc-*` 时自动带 `--resume <旧 Claude session_id>`，同一对话与其 `.vibe-anchor/goal/sessions/<session-id>/` goal 目录继续；`--fresh` / `--resume-id <sid>` / `--arg` / `--env K=V` 控制续跑与参数。
 - 关键：Claude Code 默认只允许 Stop hook 连续 block **3~4 次**，`vibe-anchor` 的启动脚本已 export `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=1000`（`vibe-claude new/start` 创建的会话自动有；手动 `claude` 需自己设）。
 - **人类接管即暂停**：`vc attach` 会把该会话 pursuing 的 goal 置为 `paused`（`paused_by=human-attached`，history 记 `human-attached`），Stop hook 立刻放行，不再和人抢终端；最后一个客户端脱离（`client-detached` hook → `vibe-goal human-detach --dir <目录> --session <会话> --pid <pane-pid>`）后自动恢复 `pursuing`（history `human-released`）。多客户端共用时保持暂停，直到最后一个离开；手动 `goal pause` 不会被误恢复。
 - **API 重试不打扰**：`status.rs` 识别 Claude Code 的 API 自动重试为 `State::Retrying`（`vc list` / TUI 显示 `[retrying] API 重试中（503 ... retrying in 19s · attempt 50/100）`）；watchdog 返回 `ok`（不投递、不 rotate、不按 Esc），`keep` 也跳过；`Goal paused after 3 automatic retries` 视为 `idle`（不是 retrying）。
@@ -350,6 +350,10 @@ vibe-anchor anchor  <目标>                     # PNG 截图 -> ~/.local/state/
 vibe-anchor release <目标>      # 交还 auto（working 时拒绝，VIBE_ANCHOR_FORCE=1 强制）
 vibe-anchor detach  <目标>      # 从外面分离所有客户端（安全退出 attach 的远程版）
 vibe-anchor restart <目标>      # 重新拉起（同目录 key 不变，保留原启动参数）
+vibe-anchor restart <目标> --launcher cc-opencode   # 原地切换启动脚本（同一个 tmux 会话，不新建）；新启动器是 claude/cc-* 时自动带 --resume <旧 Claude session_id>，同一对话与其 vibe-goal 会话继续
+vibe-anchor restart <目标> --fresh                  # 切启动器但不接续旧对话（不带 --resume/--continue，开全新会话）
+vibe-anchor restart <目标> --resume-id <sid>        # 切启动器并接续指定的 Claude session id
+vibe-anchor restart <目标> --arg --model=... --env GATEWAY_URL=...  # 追加启动参数 / 环境变量（可多次）
 vibe-anchor kill <目标> [<目标2> ...] [-f]  # 关闭并移除（可一次关多个；目标支持通配符 * ? [...]，默认只匹配当前目录，--all 全局；有人连接/hold 时会选择性确认，-f 强制跳过；目标可省略=当前目录）
 vibe-anchor recover             # registry 记录 vs tmux 实际存活
 vibe-anchor ensure              # 按 registry 拉起所有消失/死掉的会话（timer 每分钟跑）
@@ -442,7 +446,7 @@ max_memory_mb = 0        # 托管 claude 进程树 RSS 总和上限 MB（0=不�
 
 - **不替 Claude 做自动决策**（不自动填权限弹窗）；`hold/auto` 是给外部自动化（vibe-focus、脚本、hook）看的模式标记。
 - 快捷启动器（`cc-opencode` 等）每个都会自检 Sub2API 健康、打印会话计数，`va` 只是原样执行它；它自己报错退出时 `list` 会显示 `dead` + 退出码，`va new` 会重新拉起。
-- 崩溃重建是**新 Claude 会话**（新 session id）；要接回原对话在 Claude 里 `/resume`，或依赖上述 `--continue` 自动续跑。
+- 崩溃重建是**新 Claude 会话**（新 session id）；要接回原对话在 Claude 里 `/resume`，或依赖上述 `--continue` 自动续跑。若只是想换启动脚本而保留同一对话，用 `vibe-anchor restart <目标> --launcher <B>`（在同一 tmux 会话内原地重启；`claude`/`cc-*` 自动 `--resume` 旧 session id）。
 - PNG 是纯文本渲染（无终端颜色），Nerd 图标替换为 ASCII。
 - attach 里按 `tmux` 的 `Ctrl-b d` 分离；若你想改 prefix 键，在 `~/.tmux.conf` 配置后对 `va` 的独立 server 需自行 `tmux -L va source-file`。
 

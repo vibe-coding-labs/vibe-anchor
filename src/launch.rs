@@ -163,7 +163,132 @@ pub fn auto_compact_export(window: u64, env_has: bool) -> Option<u64> {
     }
 }
 
-/// 生成启动脚本内容。
+/// 清理旧启动参数里的续跑标记：`--continue` / `-c` / `--resume <id>` / `--resume=<id>` / `--va-fresh`。
+/// 其它用户参数原样保留（如 `--model`、`--dangerously-skip-permissions`）。
+pub fn strip_resume_args(args: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if a == "--va-fresh" || a == "--continue" || a == "-c" {
+            i += 1;
+            continue;
+        }
+        if a == "--resume" {
+            // `--resume <id>`：后面紧跟的非选项参数是它的值，一并去掉
+            if i + 1 < args.len() && !args[i + 1].starts_with('-') {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if a.starts_with("--resume=") {
+            i += 1;
+            continue;
+        }
+        out.push(a.clone());
+        i += 1;
+    }
+    out
+}
+
+/// 旧启动参数里显式写的 `--resume`：`Id` 带 session id，`Bare` 是不带值的 `--resume`（交互选会话）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExplicitResume {
+    Id(String),
+    Bare,
+}
+
+/// 取旧参数里最后一个显式 `--resume`（`--resume <id>` / `--resume=<id>` / 裸 `--resume`）。
+pub fn explicit_resume_arg(args: &[String]) -> Option<ExplicitResume> {
+    let mut found = None;
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = &args[i];
+        if let Some(rest) = a.strip_prefix("--resume=") {
+            let rest = rest.trim();
+            found = Some(if rest.is_empty() {
+                ExplicitResume::Bare
+            } else {
+                ExplicitResume::Id(rest.to_string())
+            });
+        } else if a == "--resume" {
+            if i + 1 < args.len() && !args[i + 1].starts_with('-') && !args[i + 1].trim().is_empty()
+            {
+                found = Some(ExplicitResume::Id(args[i + 1].trim().to_string()));
+                i += 1;
+            } else {
+                found = Some(ExplicitResume::Bare);
+            }
+        }
+        i += 1;
+    }
+    found
+}
+
+/// 原地切换启动器（restart --launcher B）时，为新启动器组装传给 `render_script` 的参数。
+///
+/// - 旧参数先去掉旧启动器 spec 里的 `base_args` 前缀（cmd_start 当初把它们放在最前），
+///   再去掉续跑标记（`--continue`/`--resume`/`--va-fresh`），保留用户其它参数；
+/// - 新启动器的 `base_args` 放在最前；
+/// - 续跑策略：
+///   - `fresh` → `--va-fresh`（render_script 不再自动补续跑）；
+///   - `resume_id` → `--resume <id>`（显式指定）；
+///   - 否则若旧会话属 Claude 家族（`claude` / `cc-*`）：
+///     1. 活进程的 session id 拿得到 → `--resume <旧 session_id>`，保持同一对话；
+///     2. 拿不到（例如 pane 已死）但旧参数里显式写了 `--resume <id>` / `--resume` → 原样保留；
+///     3. 旧参数里是显式 `--continue` → 保持 `--continue`；
+///   - 非 Claude 家族不传 Claude UUID（由 render_script 按新启动器自己的续跑语法处理）；
+/// - 最后追加本次 `--arg` 透传参数。
+#[allow(clippy::too_many_arguments)]
+pub fn restart_extra_args(
+    old_args: &[String],
+    old_base_args: &[String],
+    new_base_args: &[String],
+    new_claude_family: bool,
+    old_sid: Option<&str>,
+    fresh: bool,
+    resume_id: Option<&str>,
+    extra_args: &[String],
+) -> Vec<String> {
+    let old = old_args.to_vec();
+    let had_continue = old.iter().any(|a| a == "--continue" || a == "-c");
+    let old_resume = explicit_resume_arg(&old);
+    let mut old = old;
+    if !old_base_args.is_empty() && old.starts_with(old_base_args) {
+        old.drain(..old_base_args.len());
+    }
+    let old = strip_resume_args(&old);
+    let mut out: Vec<String> = new_base_args.to_vec();
+    if fresh {
+        out.push("--va-fresh".into());
+    } else if let Some(id) = resume_id {
+        out.push("--resume".into());
+        out.push(id.to_string());
+    } else if new_claude_family {
+        if let Some(sid) = old_sid.map(str::trim).filter(|s| !s.is_empty()) {
+            out.push("--resume".into());
+            out.push(sid.to_string());
+        } else if let Some(explicit) = old_resume {
+            match explicit {
+                ExplicitResume::Id(id) => {
+                    out.push("--resume".into());
+                    out.push(id);
+                }
+                ExplicitResume::Bare => out.push("--resume".into()),
+            }
+        } else if had_continue {
+            // 旧参数本来就是显式 --continue（且拿不到旧 sid）：保持原续跑行为
+            out.push("--continue".into());
+        }
+    }
+    out.extend(old);
+    out.extend(extra_args.iter().cloned());
+    out
+}
+
+/// 生成启动脚本内容（不带额外环境变量）。
 pub fn render_script(
     cfg: &Config,
     session: &str,
@@ -172,13 +297,37 @@ pub fn render_script(
     launcher_cmd: &str,
     extra_args: &[String],
 ) -> String {
+    render_script_env(
+        cfg,
+        session,
+        dir,
+        launcher_name,
+        launcher_cmd,
+        extra_args,
+        &[],
+    )
+}
+
+/// 生成启动脚本内容，并在配置 `[env]` 之后追加 `extra_env`（restart --env 透传；同名覆盖）。
+#[allow(clippy::too_many_arguments)]
+pub fn render_script_env(
+    cfg: &Config,
+    session: &str,
+    dir: &str,
+    launcher_name: &str,
+    launcher_cmd: &str,
+    extra_args: &[String],
+    extra_env: &[(String, String)],
+) -> String {
     // 续跑参数在最前（与启动器自身默认参数不冲突）；不同 AI CLI 的续跑语法不同：
     // claude/cc-* → --continue；codex → resume --last；opencode → --continue；gemini → --resume；
     // 未知 CLI → 不自动加（避免它把 --continue 当未知参数报错）。
     let fresh = extra_args.iter().any(|a| a == "--va-fresh");
     let mut all_args: Vec<String> = Vec::new();
     let wants_continue = extra_args.iter().any(|a| a == "--continue" || a == "-c");
-    let explicit_resume = extra_args.iter().any(|a| a == "--resume");
+    let explicit_resume = extra_args
+        .iter()
+        .any(|a| a == "--resume" || a.starts_with("--resume="));
     let has_user_resume = wants_continue || explicit_resume;
     let resume_args = resume_args_for_launcher(launcher_name, launcher_cmd);
     if cfg.default.resume
@@ -240,6 +389,11 @@ pub fn render_script(
         }
     }
     for (k, v) in &cfg.env {
+        if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !k.is_empty() {
+            s.push_str(&format!("export {k}={}\n", sh_quote(v)));
+        }
+    }
+    for (k, v) in extra_env {
         if k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !k.is_empty() {
             s.push_str(&format!("export {k}={}\n", sh_quote(v)));
         }
@@ -342,6 +496,233 @@ mod tests {
         assert!(is_claude_family("cc-agent-001", "cc-agent-001"));
         assert!(!is_claude_family("codex", "codex"));
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strip_resume_args_removes_continue_resume_and_fresh() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            strip_resume_args(&v(&[
+                "--continue",
+                "--model",
+                "x",
+                "-c",
+                "--resume",
+                "abc-123",
+                "--resume=def",
+                "--va-fresh",
+                "--allow",
+                "--resume"
+            ])),
+            v(&["--model", "x", "--allow"])
+        );
+        assert_eq!(strip_resume_args(&v(&["--continue"])), Vec::<String>::new());
+        assert_eq!(
+            strip_resume_args(&v(&["--resume", "--model", "x"])),
+            v(&["--model", "x"]),
+            "--resume 后紧跟选项时不吞掉它"
+        );
+    }
+
+    #[test]
+    fn restart_extra_args_policy() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let sid = "8631d46e-57b5-4381-8b7f-c925b8673651";
+        // 换到新 Claude 启动器：去掉旧续跑标记与旧 base_args，默认 --resume 旧 session_id
+        assert_eq!(
+            restart_extra_args(
+                &v(&["--dangerously-skip-permissions", "--continue"]),
+                &v(&["--dangerously-skip-permissions"]),
+                &v(&["--dangerously-skip-permissions"]),
+                true,
+                Some(sid),
+                false,
+                None,
+                &v(&["--model", "x"]),
+            ),
+            v(&[
+                "--dangerously-skip-permissions",
+                "--resume",
+                sid,
+                "--model",
+                "x"
+            ])
+        );
+        // fresh：不接续，保留旧非续跑参数
+        assert_eq!(
+            restart_extra_args(
+                &v(&["--continue", "--foo"]),
+                &[],
+                &[],
+                true,
+                Some(sid),
+                true,
+                None,
+                &[],
+            ),
+            v(&["--va-fresh", "--foo"])
+        );
+        // 显式 --resume-id 优先于旧 sid
+        assert_eq!(
+            restart_extra_args(
+                &v(&["--continue"]),
+                &[],
+                &[],
+                true,
+                Some(sid),
+                false,
+                Some("other-id"),
+                &[],
+            ),
+            v(&["--resume", "other-id"])
+        );
+        // 新启动器非 Claude 家族：不传 Claude UUID（由 render_script 按它自己的续跑语法处理）
+        assert_eq!(
+            restart_extra_args(
+                &v(&["--continue", "--foo"]),
+                &[],
+                &[],
+                false,
+                Some(sid),
+                false,
+                None,
+                &[],
+            ),
+            v(&["--foo"])
+        );
+        // 拿不到旧 sid：旧参数有 --continue 则保持显式续跑（向后兼容）
+        assert_eq!(
+            restart_extra_args(
+                &v(&["--continue", "--foo"]),
+                &[],
+                &[],
+                true,
+                None,
+                false,
+                None,
+                &[],
+            ),
+            v(&["--continue", "--foo"])
+        );
+        // 拿不到旧 sid 且旧参数没有 --continue：不加续跑参数，由 render_script 按默认策略处理
+        assert_eq!(
+            restart_extra_args(&v(&["--foo"]), &[], &[], true, None, false, None, &[]),
+            v(&["--foo"])
+        );
+        // pane 已死拿不到 sid，但旧参数里有显式 --resume <id>：保留（不能丢对话/退化成 --continue）
+        assert_eq!(
+            restart_extra_args(
+                &v(&["--resume", "old-sid", "--foo"]),
+                &[],
+                &[],
+                true,
+                None,
+                false,
+                None,
+                &[],
+            ),
+            v(&["--resume", "old-sid", "--foo"])
+        );
+        // 显式 --resume=<id> 同样保留
+        assert_eq!(
+            restart_extra_args(
+                &v(&["--resume=old-sid"]),
+                &[],
+                &[],
+                true,
+                None,
+                false,
+                None,
+                &[],
+            ),
+            v(&["--resume", "old-sid"])
+        );
+        // 裸 --resume（交互选会话）保留原样
+        assert_eq!(
+            restart_extra_args(
+                &v(&["--resume", "--model", "x"]),
+                &[],
+                &[],
+                true,
+                None,
+                false,
+                None,
+                &[],
+            ),
+            v(&["--resume", "--model", "x"])
+        );
+        // 活进程 sid 优先于旧参数里的显式 --resume
+        assert_eq!(
+            restart_extra_args(
+                &v(&["--resume", "old-sid"]),
+                &[],
+                &[],
+                true,
+                Some(sid),
+                false,
+                None,
+                &[],
+            ),
+            v(&["--resume", sid])
+        );
+        // 非 Claude 新启动器：旧显式 --resume 也不保留
+        assert_eq!(
+            restart_extra_args(
+                &v(&["--resume", "old-sid"]),
+                &[],
+                &[],
+                false,
+                None,
+                false,
+                None,
+                &[],
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn render_script_env_emits_extra_env_and_preserves_resume_id() {
+        let mut cfg = Config::default();
+        cfg.default.resume = false;
+        let dir = std::env::temp_dir().join(format!("va-envtest-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let d = dir.to_string_lossy().to_string();
+        let s = render_script_env(
+            &cfg,
+            "va-t-1",
+            &d,
+            "cc-commandcode-003",
+            "cc-commandcode-003",
+            &[
+                "--resume".into(),
+                "8631d46e-57b5-4381-8b7f-c925b8673651".into(),
+                "--continue".into(),
+            ],
+            &[("FOO_BAR".into(), "baz qux".into())],
+        );
+        assert!(s.contains("export FOO_BAR='baz qux'"), "{s}");
+        assert!(
+            s.contains("export STATUSBAR_LAUNCHER='cc-commandcode-003'"),
+            "{s}"
+        );
+        assert!(
+            s.contains("exec 'cc-commandcode-003' '--dangerously-skip-permissions' '--resume' '8631d46e-57b5-4381-8b7f-c925b8673651' '--continue'"),
+            "{s}"
+        );
+        assert!(!s.contains("export FOO_BAR=\n"), "非法变量名不应写入，{s}");
+        let bad = render_script_env(
+            &cfg,
+            "va-t-1",
+            &d,
+            "claude",
+            "claude",
+            &[],
+            &[("bad-name".into(), "1".into())],
+        );
+        assert!(!bad.contains("bad-name"), "{bad}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

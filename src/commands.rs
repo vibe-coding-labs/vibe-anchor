@@ -2495,6 +2495,80 @@ fn wait_state(ctx: &Ctx, name: &str, want: &[State], timeout: Duration) -> bool 
 // restart / kill
 // ---------------------------------------------------------------------------
 
+/// 把重启后的启动器信息写入 registry 快照（纯函数，便于测试）。
+/// 已有记录只更新启动器相关字段（保留 lock 内读到的最新统计）；旧记录里没有的新建一行，
+/// 沿用 old 的 created_at 等字段。
+#[allow(clippy::too_many_arguments)]
+fn apply_restart_registry(
+    reg: &mut Registry,
+    name: &str,
+    dir: &str,
+    launcher_name: &str,
+    launcher_cmd: &str,
+    extra: &[String],
+    mode: &str,
+    old: Option<&SessionRec>,
+) {
+    if let Some(rec) = reg.get_mut(name) {
+        rec.dir = dir.into();
+        rec.launcher = launcher_name.into();
+        rec.command = launcher_cmd.into();
+        rec.args = extra.to_vec();
+        rec.mode = mode.into();
+        return;
+    }
+    let (created_at, last_activity, last_attached_at, active_secs, last_sample_at, last_state) =
+        match old {
+            Some(r) => (
+                r.created_at,
+                r.last_activity.clone(),
+                r.last_attached_at,
+                r.active_secs,
+                r.last_sample_at,
+                r.last_state.clone(),
+            ),
+            None => (now_secs(), String::new(), 0, 0, 0, String::new()),
+        };
+    reg.upsert(SessionRec {
+        session: name.into(),
+        dir: dir.into(),
+        launcher: launcher_name.into(),
+        command: launcher_cmd.into(),
+        args: extra.to_vec(),
+        mode: mode.into(),
+        created_at,
+        last_activity,
+        last_attached_at,
+        active_secs,
+        last_sample_at,
+        last_state,
+    });
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_restart_registry(
+    name: &str,
+    dir: &str,
+    launcher_name: &str,
+    launcher_cmd: &str,
+    extra: &[String],
+    mode: &str,
+    old: Option<&SessionRec>,
+) -> Result<(), String> {
+    Registry::update(|reg| {
+        apply_restart_registry(
+            reg,
+            name,
+            dir,
+            launcher_name,
+            launcher_cmd,
+            extra,
+            mode,
+            old,
+        )
+    })
+}
+
 fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
     let r = resolve_target(ctx, &args.target)?;
     agent_guard(&r.pane, "restart")?;
@@ -2505,26 +2579,95 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
             p.session
         ));
     }
+    if args.fresh && args.resume_id.is_some() {
+        return Err("--fresh 和 --resume-id 不能同时使用".into());
+    }
     let dir = dir_of(&p);
     let name = p.session.clone();
-    let launcher_name = if p.va_launcher.is_empty() {
+    let old_launcher_name = if p.va_launcher.is_empty() {
         ctx.cfg.default.launcher.clone()
     } else {
         p.va_launcher.clone()
     };
-    let launcher = ctx.cfg.resolve_launcher(&launcher_name)?;
     let rec = Registry::load().get(&name).cloned();
-    let extra: Vec<String> = rec.as_ref().map(|r| r.args.clone()).unwrap_or_default();
+    let old_args: Vec<String> = rec.as_ref().map(|r| r.args.clone()).unwrap_or_default();
+    let old_base_args: Vec<String> = ctx
+        .cfg
+        .resolve_launcher(&old_launcher_name)
+        .map(|l| l.base_args)
+        .unwrap_or_default();
 
-    // 重新生成脚本（目录可能重新存在/脚本被清理）
+    // --env K=V 校验 + 解析
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    for kv in &args.envs {
+        match kv.split_once('=') {
+            Some((k, v)) if !k.trim().is_empty() => {
+                extra_env.push((k.trim().to_string(), v.to_string()))
+            }
+            _ => return Err(format!("--env 需要 K=V 形式：{kv}")),
+        }
+    }
+
+    // 新启动器：--launcher 指定则切换，否则沿用当前启动器
+    let new_launcher_spec = args
+        .launcher
+        .clone()
+        .unwrap_or_else(|| old_launcher_name.clone());
+    let launcher = ctx.cfg.resolve_launcher(&new_launcher_spec)?;
+    if which(&launcher.command).is_none() {
+        return Err(format!(
+            "启动器不存在：`{}` 不在 PATH 上（用 `vibe-anchor doctor` 看可用启动器）",
+            launcher.command
+        ));
+    }
+    // 进程还活着时先读旧 Claude session_id（kill 前读不到就没了），用于 --resume 接续同一对话
+    let old_sid = if p.pane_dead {
+        None
+    } else {
+        util::proc_session_id(p.pane_pid)
+    };
+    let new_is_claude = launch::is_claude_family(&launcher.name, &launcher.command);
+    let old_was_fresh = old_args.iter().any(|a| a == "--va-fresh");
+    let effective_fresh =
+        args.fresh || (old_was_fresh && args.resume_id.is_none() && old_sid.is_none());
+    let extra: Vec<String> = launch::restart_extra_args(
+        &old_args,
+        &old_base_args,
+        &launcher.base_args,
+        new_is_claude,
+        old_sid.as_deref(),
+        effective_fresh,
+        args.resume_id.as_deref(),
+        &args.extra_args,
+    );
+    // 实际生效的续跑目标（用于事件与输出）：显式 --resume-id 优先，其次活进程 sid，
+    // 最后是旧参数里原样保留的显式 --resume <id>（pane 已死时）。
+    let resumed_sid: Option<String> = if effective_fresh {
+        None
+    } else if let Some(id) = &args.resume_id {
+        Some(id.clone())
+    } else if new_is_claude {
+        match old_sid.clone() {
+            Some(sid) => Some(sid),
+            None => match launch::explicit_resume_arg(&extra) {
+                Some(launch::ExplicitResume::Id(id)) => Some(id),
+                _ => None,
+            },
+        }
+    } else {
+        None
+    };
+
+    // 重新生成脚本（目录可能重新存在/脚本被清理）；STATUSBAR_LAUNCHER 随新启动器更新
     let script_path = launch::run_script_path(&name);
-    let script = launch::render_script(
+    let script = launch::render_script_env(
         &ctx.cfg,
         &name,
         &dir,
         &launcher.name,
         &launcher.command,
         &extra,
+        &extra_env,
     );
     launch::write_script(&script_path, &script)?;
 
@@ -2532,34 +2675,86 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
         "restart",
         &name,
         &format!(
-            "restart_session {} (attached={} mode={} dead={})",
-            name, p.attached_count, p.va_mode, p.pane_dead
+            "restart_session {} launcher {} -> {} (resume={} attached={} mode={} dead={})",
+            name,
+            old_launcher_name,
+            launcher.name,
+            resumed_sid
+                .as_deref()
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| if effective_fresh {
+                    "fresh".into()
+                } else {
+                    "auto".into()
+                }),
+            p.attached_count,
+            p.va_mode,
+            p.pane_dead
         ),
-        json!({"attached_before": p.attached_count, "mode_before": p.va_mode}),
+        json!({
+            "attached_before": p.attached_count,
+            "mode_before": p.va_mode,
+            "launcher_from": old_launcher_name,
+            "launcher_to": launcher.name,
+            "resumed_session_id": resumed_sid,
+            "fresh": effective_fresh,
+            "args": extra,
+        }),
     );
+
+    let mut envs: Vec<(String, String)> = vec![
+        ("PATH".into(), launch::anchored_path()),
+        ("LANG".into(), launch::anchored_lang()),
+        ("TERM".into(), "tmux-256color".into()),
+    ];
+    for k in ["HOME", "USER", "LOGNAME", "SHELL", "COLORTERM"] {
+        if let Ok(v) = std::env::var(k) {
+            envs.push((k.into(), v));
+        }
+    }
+    for (k, v) in launch::config_env(&ctx.cfg) {
+        envs.push((k, v));
+    }
+    for (k, v) in &extra_env {
+        envs.push((k.clone(), v.clone()));
+    }
+    let mode = if is_auto(&p) { "auto" } else { "hold" };
+
     if p.pane_dead {
-        // 置换已死 pane
+        // 置换已死 pane；tmux >= 3.2 用 respawn-pane -e 透传环境变量
         let cmd = format!("exec sh {}", util::sh_quote(&script_path.to_string_lossy()));
-        // respawn-pane 会继承原 pane 的尺寸/目录，命令重跑即可
-        ctx.tmux
-            .run(&["respawn-pane", "-k", "-t", &name, "-c", &dir, &cmd])?;
-    } else {
-        // 还活着：杀掉会话，按同 key 重新拉起
-        let _ = ctx.tmux.kill_session(&name);
-        let _ = sleep_ms(200);
-        let mut envs: Vec<(String, String)> = vec![
-            ("PATH".into(), launch::anchored_path()),
-            ("LANG".into(), launch::anchored_lang()),
-            ("TERM".into(), "tmux-256color".into()),
+        let mut rargv: Vec<String> = vec![
+            "respawn-pane".into(),
+            "-k".into(),
+            "-t".into(),
+            name.clone(),
+            "-c".into(),
+            dir.clone(),
         ];
-        for k in ["HOME", "USER", "LOGNAME", "SHELL"] {
-            if let Ok(v) = std::env::var(k) {
-                envs.push((k.into(), v));
+        if tmux_supports_env() {
+            for (k, v) in &envs {
+                rargv.push("-e".into());
+                rargv.push(format!("{k}={v}"));
             }
         }
-        for (k, v) in launch::config_env(&ctx.cfg) {
-            envs.push((k, v));
-        }
+        rargv.push(cmd);
+        let refs: Vec<&str> = rargv.iter().map(|s| s.as_str()).collect();
+        ctx.tmux.run(&refs)?;
+        set_meta(ctx, &name, &dir, &launcher.name, &launcher.command, mode)?;
+        sync_restart_registry(
+            &name,
+            &dir,
+            &launcher.name,
+            &launcher.command,
+            &extra,
+            mode,
+            rec.as_ref(),
+        )?;
+        ctx.reload_registry();
+    } else {
+        // 还活着：杀掉会话，按同 key 重新拉起（tmux metadata 与 Registry 由 tmux_start 同步）
+        let _ = ctx.tmux.kill_session(&name);
+        sleep_ms(200);
         tmux_start(
             ctx,
             &name,
@@ -2573,12 +2768,53 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
             !is_auto(&p),
             &script_path,
         )?;
+        sync_restart_registry(
+            &name,
+            &dir,
+            &launcher.name,
+            &launcher.command,
+            &extra,
+            mode,
+            rec.as_ref(),
+        )?;
+        ctx.reload_registry();
+    }
+    // tmux_start / set_meta 会把 @va_created 重置为当前时间；restart 保留原创建时间
+    if p.va_created > 0 {
+        let _ = ctx
+            .tmux
+            .set_opt(&name, tmux::OPT_CREATED, &p.va_created.to_string());
     }
     let _ = wait_ready(ctx, &name, Duration::from_secs(8));
     if ctx.json {
-        println!("{}", json!({"ok": true, "session": name, "dir": dir}));
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "session": name,
+                "dir": dir,
+                "launcher": launcher.name,
+                "launcher_command": launcher.command,
+                "launcher_from": old_launcher_name,
+                "args": extra,
+                "resumed_session_id": resumed_sid,
+                "fresh": effective_fresh,
+            })
+        );
     } else {
-        println!("已重新拉起：{name}（{dir}）");
+        if args.launcher.is_some() && old_launcher_name != launcher.name {
+            println!(
+                "已重新拉起：{name}（{dir}） 启动器：{old_launcher_name} → {}",
+                launcher.name
+            );
+        } else {
+            println!("已重新拉起：{name}（{dir}） 启动器：{}", launcher.name);
+        }
+        if let Some(sid) = &resumed_sid {
+            println!("  接续对话：--resume {sid}");
+        } else if effective_fresh {
+            println!("  接续对话：不接续（fresh）");
+        }
     }
     Ok(0)
 }
@@ -5101,5 +5337,101 @@ mod session_bridge_tests {
         assert!(detach_hook_is_current(
             &DETACH_HOOK_CMD.replace("__VG_BIN__", "/home/u/.local/bin/vibe-goal")
         ));
+    }
+}
+
+#[cfg(test)]
+mod restart_registry_tests {
+    use super::*;
+
+    fn rec(launcher: &str, extra: &[&str], created_at: i64) -> SessionRec {
+        SessionRec {
+            session: "va-a-1".into(),
+            dir: "/proj/a".into(),
+            launcher: launcher.into(),
+            command: launcher.into(),
+            args: extra.iter().map(|s| s.to_string()).collect(),
+            mode: "hold".into(),
+            created_at,
+            last_activity: "2026-12-28".into(),
+            last_attached_at: 11,
+            active_secs: 22,
+            last_sample_at: 33,
+            last_state: "idle".into(),
+        }
+    }
+
+    #[test]
+    fn apply_restart_updates_existing_launcher_and_args() {
+        let old = rec("claude", &["--continue"], 100);
+        let mut reg = Registry {
+            sessions: vec![old.clone()],
+        };
+        apply_restart_registry(
+            &mut reg,
+            "va-a-1",
+            "/proj/a",
+            "cc-opencode",
+            "cc-opencode",
+            &["--resume".into(), "sid-1".into()],
+            "auto",
+            Some(&old),
+        );
+        let r = reg.get("va-a-1").unwrap();
+        assert_eq!(r.launcher, "cc-opencode");
+        assert_eq!(r.command, "cc-opencode");
+        assert_eq!(r.args, vec!["--resume".to_string(), "sid-1".to_string()]);
+        assert_eq!(r.mode, "auto");
+        // 统计字段保持不变
+        assert_eq!(r.created_at, 100);
+        assert_eq!(r.last_activity, "2026-12-28");
+        assert_eq!(r.active_secs, 22);
+    }
+
+    #[test]
+    fn apply_restart_preserves_newer_stats_written_while_locked() {
+        // 重启命令拿到的旧快照只用于补建记录；已存在记录在锁内保留最新统计
+        let old = rec("claude", &[], 100);
+        let mut live = rec("claude", &["--continue"], 100);
+        live.active_secs = 999;
+        live.last_state = "working".into();
+        let mut reg = Registry {
+            sessions: vec![live],
+        };
+        apply_restart_registry(
+            &mut reg,
+            "va-a-1",
+            "/proj/a",
+            "claude-new",
+            "claude",
+            &["--resume".into(), "sid-2".into()],
+            "hold",
+            Some(&old),
+        );
+        let r = reg.get("va-a-1").unwrap();
+        assert_eq!(r.launcher, "claude-new");
+        assert_eq!(r.active_secs, 999);
+        assert_eq!(r.last_state, "working");
+    }
+
+    #[test]
+    fn apply_restart_recreates_missing_record_from_old_snapshot() {
+        let old = rec("claude", &[], 100);
+        let mut reg = Registry::default();
+        apply_restart_registry(
+            &mut reg,
+            "va-a-1",
+            "/proj/a",
+            "cc-opencode",
+            "cc-opencode",
+            &[],
+            "hold",
+            Some(&old),
+        );
+        let r = reg.get("va-a-1").unwrap();
+        assert_eq!(r.launcher, "cc-opencode");
+        assert_eq!(r.created_at, 100);
+        assert_eq!(r.last_attached_at, 11);
+        assert_eq!(r.last_sample_at, 33);
     }
 }

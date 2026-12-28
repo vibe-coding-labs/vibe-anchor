@@ -8,6 +8,17 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `vibe-anchor restart <target>` in-place launcher switching: `--launcher/-l <name|@alias|cmd|path>`
+  relaunches the pane inside the same tmux session (dead panes are respawned via `respawn-pane`);
+  for Claude-family launchers (`claude` / `cc-*`) it automatically continues the live conversation
+  with `--resume <old Claude session-id>`, keeping the same conversation and its isolated
+  `.vibe-anchor/goal/sessions/<session-id>/` goal tree. `--fresh` starts a new conversation,
+  `--resume-id <sid>` resumes an explicit session id, `--arg <a>` forwards extra launcher args
+  and `--env K=V` adds environment variables. Original launch args are preserved (stripped of the
+  old launcher prefix, resume flags and `--va-fresh`), and the final resume target is reported in
+  text and `--json` (`launcher_from`, `resumed_session_id`, `fresh`). tmux metadata and the
+  registry stay in sync while preserving `@va_created` and session statistics. Bash completion
+  covers the new flags and `--launcher`; `tests/restart_e2e.sh` runs in CI.
 - `vibe-anchor` official open-source launch: MIT license, contribution guide,
   code of conduct, security policy, issue/PR templates, CI and release workflows.
 - Remote install from GitHub Releases (`install.sh` downloads the prebuilt

@@ -83,5 +83,10 @@ first_script=$(printf '%s\n' "${COMPREPLY[@]}" | grep -n '^cc-agent$' | cut -d: 
 first_sess=$(printf '%s\n' "${COMPREPLY[@]}" | grep -n '^cc-agent-001$' | cut -d: -f1)
 if [[ -n "$first_sess" && ( -z "$first_script" || "$first_sess" -lt "$first_script" ) ]]; then pass=$((pass+1)); echo "  ✓ 会话候选排在脚本候选前（位置 sess=$first_sess script=$first_script）"; else fail=$((fail+1)); echo "  ✗ 顺序不对：${COMPREPLY[*]:0:5}"; fi
 
+check "restart 后补目标" "vibe-anchor-2" vc restart ""
+check "restart --launcher 后补启动器" "cc-agent,cc-agent-001" vc restart vibe-anchor-2 --launcher cc-agent
+check "restart 选项补全含 --launcher/--fresh/--resume-id/--arg/--env" "--launcher,--fresh,--resume-id,--arg,--env" vc restart vibe-anchor-2 --
+check "restart --resume-id 后不补目标" "" vc restart vibe-anchor-2 --resume-id ""
+
 echo "completion e2e: $pass passed, $fail failed"
 [[ $fail -eq 0 ]]
