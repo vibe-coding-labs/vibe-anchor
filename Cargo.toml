@@ -2,7 +2,13 @@
 name = "vibe-anchor"
 version = "0.1.0"
 edition = "2024"
-description = "把 Claude Code 会话锚在 tmux 里，7x24 运行、随时接管"
+description = "Anchor your AI coding CLI sessions in tmux — survive SSH disconnects, run 24/7, take over and hand back anytime."
+license = "MIT"
+repository = "https://github.com/vibe-coding-labs/vibe-anchor"
+homepage = "https://vibe-coding-labs.github.io/vibe-anchor/"
+readme = "README.md"
+keywords = ["tmux", "claude-code", "ai-agent", "cli", "session"]
+categories = ["command-line-utilities", "development-tools"]
 
 [[bin]]
 name = "vibe-anchor"

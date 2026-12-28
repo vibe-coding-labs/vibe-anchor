@@ -570,7 +570,8 @@ mod tests {
     }
     #[test]
     fn kill_accepts_multiple_targets() {
-        let cli = Cli::try_parse_from(["vibe-anchor", "k", "va-a-1", "va-b-2", "cc-agent-003"]).unwrap();
+        let cli =
+            Cli::try_parse_from(["vibe-anchor", "k", "va-a-1", "va-b-2", "cc-agent-003"]).unwrap();
         match cli.command {
             Some(Command::Kill(k)) => {
                 assert_eq!(k.targets, vec!["va-a-1", "va-b-2", "cc-agent-003"]);
@@ -649,5 +650,4 @@ mod tests {
         let e = normalize_argv(apply_shortcut(os(&["vcl", "va-a-1"])));
         assert_eq!(e, os(&["vcl", "l", "va-a-1"]));
     }
-
 }

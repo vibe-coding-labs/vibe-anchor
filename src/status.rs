@@ -50,11 +50,20 @@ pub struct Status {
 /// 的 idle 态，不是 retrying（由 paused 检查挡掉）。
 pub fn retry_detail(tail: &str) -> Option<String> {
     // 活跃状态区：跳过输入框/分隔线/底部状态栏，从底部往上取最后 3 行正文
-    let all: Vec<&str> = tail.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    let all: Vec<&str> = tail
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
     let mut region: Vec<&str> = Vec::new();
     for l in all.iter().rev() {
-        let is_sep = l.chars().filter(|c| *c == '─' || *c == '-' || *c == '━').count() >= 10
-            && l.chars().all(|c| c == '─' || c == '-' || c == '━' || c.is_whitespace());
+        let is_sep = l
+            .chars()
+            .filter(|c| *c == '─' || *c == '-' || *c == '━')
+            .count()
+            >= 10
+            && l.chars()
+                .all(|c| c == '─' || c == '-' || c == '━' || c.is_whitespace());
         let is_input = l.starts_with('❯') || l.starts_with('›');
         let is_statusbar = l.contains("⏵⏵")
             || l.contains("shift+tab")
@@ -88,17 +97,26 @@ pub fn retry_detail(tail: &str) -> Option<String> {
             .map(|ch| "✻✽✳∗●·∷⚠".contains(ch))
             .unwrap_or(false);
         let starts_err = [
-            "retrying", "api error", "api 错误", "503 ", "502 ", "529 ", "overloaded", "rate limit",
-            "正在重试", "请求失败", "service temporarily unavailable", "upstream request failed",
+            "retrying",
+            "api error",
+            "api 错误",
+            "503 ",
+            "502 ",
+            "529 ",
+            "overloaded",
+            "rate limit",
+            "正在重试",
+            "请求失败",
+            "service temporarily unavailable",
+            "upstream request failed",
         ]
         .iter()
         .any(|p| clow.starts_with(p));
         if !ui_marked && !starts_err {
             return false;
         }
-        let countdown = clow.contains("retrying in")
-            || clow.contains("正在重试")
-            || clow.contains("重新尝试");
+        let countdown =
+            clow.contains("retrying in") || clow.contains("正在重试") || clow.contains("重新尝试");
         let progress = clow.contains("attempt ")
             || clow.contains("automatic retries")
             || clow.contains("/100")
@@ -269,7 +287,11 @@ pub fn classify(pane: &PaneInfo, screen: &str) -> Status {
         };
     }
     // OpenCode 进行中：底部 hint 含 "esc interrupt" / "ctrl+c interrupt" / 状态 "Working"
-    if is_opencode_screen(&tail) && (low.contains("esc interrupt") || low.contains("ctrl+c interrupt") || low.contains("esc to interrupt")) {
+    if is_opencode_screen(&tail)
+        && (low.contains("esc interrupt")
+            || low.contains("ctrl+c interrupt")
+            || low.contains("esc to interrupt"))
+    {
         return Status {
             state: State::Working,
             detail: "运行中（OpenCode）".into(),
@@ -316,7 +338,11 @@ pub fn classify(pane: &PaneInfo, screen: &str) -> Status {
         };
     }
     // OpenCode 空闲：「Ask anything」输入框 / 底部 hint（tab agents 等）
-    if is_opencode_screen(&tail) && (low.contains("ask anything") || low.contains("tab agents") || low.contains("ctrl+p commands")) {
+    if is_opencode_screen(&tail)
+        && (low.contains("ask anything")
+            || low.contains("tab agents")
+            || low.contains("ctrl+p commands"))
+    {
         let last = pane.activity.max(pane.va_hook_at);
         return Status {
             state: State::Idle,
@@ -417,7 +443,11 @@ mod tests {
                   ⏵⏵ bypass permissions on (shift+tab to cycle) · esc to interrupt\n";
         let st = classify(&pane(), s);
         assert_eq!(st.state, State::Retrying, "503 重试应优先于 working");
-        assert!(st.detail.contains("503"), "detail 应包含重试行：{}", st.detail);
+        assert!(
+            st.detail.contains("503"),
+            "detail 应包含重试行：{}",
+            st.detail
+        );
         assert_eq!(st.state.label(), "retrying");
         // 中文重试
         let s2 = "API 错误，正在重试 (3/10)\nesc to interrupt\n";
@@ -435,16 +465,26 @@ mod tests {
         let paused = "∷ API Error: 503 Service temporarily unavailable. This is a server-side issue.\n\n\
 ∷ Goal paused after 3 automatic retries · the API was unavailable or the connection dropped · send a message to continue\n\
 ────────\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle) · ◎ /goal paused\n";
-        assert_eq!(classify(&pane(), paused).state, State::Idle, "paused 不能误判为 retrying");
+        assert_eq!(
+            classify(&pane(), paused).state,
+            State::Idle,
+            "paused 不能误判为 retrying"
+        );
         // 「Goal still active · retrying in 15 min (3/3) · send a message to retry now」= 正在重试
         let active = "∷ API Error: 502 Upstream request failed.\n\n\
 ∷ Goal still active · the API was unavailable or the connection dropped · retrying in 15 min (3/3) · send a message to retry now\n────────\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n";
         assert_eq!(classify(&pane(), active).state, State::Retrying);
-        assert!(classify(&pane(), active).detail.contains("Goal still active"));
+        assert!(
+            classify(&pane(), active)
+                .detail
+                .contains("Goal still active")
+        );
         // 历史输出里提到过 retrying（旧正文）但当前 idle：不能误判（只扫底部活跃区）
         let mut historical = String::new();
         for i in 0..20 {
-            historical.push_str(&format!("旧日志行 {i}: curl retrying in 3s attempt 1/3 处理说明\n"));
+            historical.push_str(&format!(
+                "旧日志行 {i}: curl retrying in 3s attempt 1/3 处理说明\n"
+            ));
         }
         historical.push_str("────────\n❯ \n  ⏵⏵ bypass permissions on (shift+tab to cycle)\n");
         assert_eq!(classify(&pane(), &historical).state, State::Idle);

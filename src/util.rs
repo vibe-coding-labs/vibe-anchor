@@ -464,17 +464,25 @@ mod tests {
     #[test]
     fn uuid_extract() {
         assert_eq!(
-            uuid_in_path("/tmp/claude-1000/-home-x/8A9BD9A6-F1FC-47E4-AEA8-455CAB3FD12A/tasks/a.output"),
+            uuid_in_path(
+                "/tmp/claude-1000/-home-x/8A9BD9A6-F1FC-47E4-AEA8-455CAB3FD12A/tasks/a.output"
+            ),
             Some("8a9bd9a6-f1fc-47e4-aea8-455cab3fd12a".into())
         );
         assert_eq!(uuid_in_path("/no/uuid/here"), None);
         // 长度不足 / 格式不对不误报
-        assert_eq!(uuid_in_path("/a/8a9bd9a6-f1fc-47e4-aea8-455cab3fd12z/x"), None);
+        assert_eq!(
+            uuid_in_path("/a/8a9bd9a6-f1fc-47e4-aea8-455cab3fd12z/x"),
+            None
+        );
     }
 
     #[test]
     fn parse_session_names() {
-        assert_eq!(parse_session_name("va-vibe-anchor-2"), Some(("vibe-anchor", 2)));
+        assert_eq!(
+            parse_session_name("va-vibe-anchor-2"),
+            Some(("vibe-anchor", 2))
+        );
         assert_eq!(
             parse_session_name("va-example-shop-example-shop-1c2dcf7a"),
             None
@@ -510,5 +518,4 @@ mod tests {
         assert_eq!(human_ago(25 * 3600 + 7 * 60), "1天1小时7分钟前");
         assert_eq!(human_ago(3 * 86400 + 4 * 3600 + 5 * 60), "3天4小时5分钟前");
     }
-
 }

@@ -396,12 +396,19 @@ impl Tmux {
         crate::events::log_with(
             "view.spawn",
             target,
-            &format!("spawn_view_switch outer={} client={} view={} created={}", outer_sess, client_tty, view, !has),
+            &format!(
+                "spawn_view_switch outer={} client={} view={} created={}",
+                outer_sess, client_tty, view, !has
+            ),
             serde_json::json!({"outer_session": outer_sess, "client_tty": client_tty, "view": view}),
         );
         let ok = tmux_quiet(&["switch-client", "-c", &client_tty, "-t", &view]);
         if !ok {
-            crate::events::log("view.spawn_failed", target, &format!("switch-client failed client={} view={}", client_tty, view));
+            crate::events::log(
+                "view.spawn_failed",
+                target,
+                &format!("switch-client failed client={} view={}", client_tty, view),
+            );
             let _ = tmux_quiet(&["kill-session", "-t", &view]);
             return Err("外层 tmux switch-client 失败（客户端已断开？）".into());
         }
@@ -634,7 +641,14 @@ pub fn install_view_guard(view: &str, exe: &str, outer_sess: &str, client_tty: &
     let _ = tmux_quiet(&["set-option", "-t", view, "remain-on-exit", "on"]);
     let _ = tmux_quiet(&["set-option", "-t", view, "detach-on-destroy", "off"]);
     let _ = tmux_quiet(&["set-option", "-t", view, "destroy-unattached", "off"]);
-    let _ = tmux_quiet(&["set-hook", "-w", "-t", view, "pane-died", &view_cleanup_hook(exe, view, outer_sess, client_tty)]);
+    let _ = tmux_quiet(&[
+        "set-hook",
+        "-w",
+        "-t",
+        view,
+        "pane-died",
+        &view_cleanup_hook(exe, view, outer_sess, client_tty),
+    ]);
 }
 
 /// 没有外层信息（老 view 的 pane_start_command 也解不出来）时的兜底护栏：
@@ -783,7 +797,9 @@ pub fn guard_existing_views(exe: &str, dry_run: bool) -> Vec<GuardedView> {
             crate::events::log_with(
                 "view.guard_cleanup",
                 &view,
-                &format!("pane dead but client still attached; invoking cleanup outer={outer} tty={tty}"),
+                &format!(
+                    "pane dead but client still attached; invoking cleanup outer={outer} tty={tty}"
+                ),
                 serde_json::json!({"view": view, "outer": outer, "tty": tty}),
             );
             let _ = Command::new(exe)
@@ -795,4 +811,3 @@ pub fn guard_existing_views(exe: &str, dry_run: bool) -> Vec<GuardedView> {
     }
     done
 }
-

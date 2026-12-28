@@ -43,7 +43,6 @@ impl Ctx {
         self.registry = Registry::load();
     }
 
-
     fn managed_panes(&self) -> Vec<PaneInfo> {
         self.tmux
             .list_panes()
@@ -463,7 +462,11 @@ fn expand_glob_target(
         let pane = panes[i].clone();
         let screen = ctx.tmux.capture(&pane.session).unwrap_or_default();
         let st = status::classify(&pane, &screen);
-        out.push(Resolved { pane, status: st, screen });
+        out.push(Resolved {
+            pane,
+            status: st,
+            screen,
+        });
     }
     Ok(out)
 }
@@ -487,10 +490,7 @@ fn resolve_target_quiet(ctx: &Ctx, target: &str) -> Result<Option<Resolved>, Str
         .ok()
         .map(|p| p.to_string_lossy().to_string());
     // 只有「像 UUID / UUID 前缀」的目标才去读 /proc 里的 session_id，避免常态开销
-    let looks_sid = target.len() >= 4
-        && target
-            .chars()
-            .all(|c| c.is_ascii_hexdigit() || c == '-');
+    let looks_sid = target.len() >= 4 && target.chars().all(|c| c.is_ascii_hexdigit() || c == '-');
     let cands: Vec<Candidate> = panes
         .iter()
         .map(|p| Candidate {
@@ -552,7 +552,9 @@ pub(crate) fn looks_like_session_id(target: &str) -> bool {
         return false;
     }
     // 纯数字不算（短序号/数字名另有语义）；必须至少含一个 a-f 字母才是 hex id 特征
-    let has_hex_letter = t.chars().any(|c| c.is_ascii_hexdigit() && !c.is_ascii_digit());
+    let has_hex_letter = t
+        .chars()
+        .any(|c| c.is_ascii_hexdigit() && !c.is_ascii_digit());
     let has_digit = t.chars().any(|c| c.is_ascii_digit());
     has_hex_letter && has_digit
 }
@@ -797,7 +799,11 @@ pub(crate) fn session_display(session: &str) -> String {
 /// 按终端宽度计算列表表格各列宽度（纯函数，便于单测）。
 /// 规则：每列有自然宽度与上限；总宽超出终端时按优先级收缩（DIR → DETAIL → LAST → LAUNCHER →
 /// SESSION → 其余），最少保留表头宽度，保证每行正好一行、不折行。
-pub(crate) fn list_column_widths(headers: &[&str], rows: &[Vec<String>], term_w: usize) -> Vec<usize> {
+pub(crate) fn list_column_widths(
+    headers: &[&str],
+    rows: &[Vec<String>],
+    term_w: usize,
+) -> Vec<usize> {
     let n = headers.len();
     let overhead = n * 3 + 1; // 每列 " " + 内容 + " " + 边界竖线；最后补 1
     let caps: Vec<usize> = {
@@ -805,10 +811,7 @@ pub(crate) fn list_column_widths(headers: &[&str], rows: &[Vec<String>], term_w:
         c.truncate(n);
         c
     };
-    let mut widths: Vec<usize> = headers
-        .iter()
-        .map(|h| util::display_width(h))
-        .collect();
+    let mut widths: Vec<usize> = headers.iter().map(|h| util::display_width(h)).collect();
     for r in rows {
         for (i, v) in r.iter().enumerate().take(n) {
             if i < caps.len() {
@@ -891,8 +894,17 @@ pub(crate) fn format_list_table(rows: &[ListRow], term_w: usize) -> String {
     // 终端太窄时切到紧凑列集（STATE/SESSION/LAUNCHER/MODE/AGE/DIR），
     // 保证每列仍有可读宽度、每个会话独占一行，而不是把 11 列压成 1 个字符宽。
     let full_headers = [
-        "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "IDLE", "UPTIME", "BUSY", "最后活跃",
-        "SESSION", "DIR",
+        "STATE",
+        "DETAIL",
+        "LAUNCHER",
+        "MODE",
+        "ATTACHED",
+        "IDLE",
+        "UPTIME",
+        "BUSY",
+        "最后活跃",
+        "SESSION",
+        "DIR",
     ];
     let compact = term_w < 140;
     let headers: Vec<&str> = if compact {
@@ -1061,12 +1073,7 @@ pub(crate) fn build_rows(ctx: &Ctx, pm: &[PaneInfo]) -> Vec<ListRow> {
                     let delta = (now - rec.last_sample_at).max(0);
                     active += delta;
                 }
-                samples.push((
-                    p.session.clone(),
-                    active,
-                    now,
-                    st.state.label().to_string(),
-                ));
+                samples.push((p.session.clone(), active, now, st.state.label().to_string()));
                 if rec.last_attached_at > last {
                     last = rec.last_attached_at;
                 }
@@ -2017,7 +2024,11 @@ fn attach_session(
             rec.mode = new_mode.clone();
         }
     });
-    events::log("attach.end", name, &format!("detached; mode restored to {new_mode}"));
+    events::log(
+        "attach.end",
+        name,
+        &format!("detached; mode restored to {new_mode}"),
+    );
     Ok(0)
 }
 
@@ -2208,7 +2219,10 @@ fn cmd_detach(ctx: &mut Ctx, args: DetachArgs) -> Result<i32, String> {
     events::log_with(
         "detach",
         &name,
-        &format!("detach-client -s {} (attached={})", name, r.pane.attached_count),
+        &format!(
+            "detach-client -s {} (attached={})",
+            name, r.pane.attached_count
+        ),
         json!({"attached_before": r.pane.attached_count, "mode_before": r.pane.va_mode}),
     );
     let out = ctx.tmux.run(&["detach-client", "-s", &name]);
@@ -2447,7 +2461,10 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
     events::log_with(
         "restart",
         &name,
-        &format!("restart_session {} (attached={} mode={} dead={})", name, p.attached_count, p.va_mode, p.pane_dead),
+        &format!(
+            "restart_session {} (attached={} mode={} dead={})",
+            name, p.attached_count, p.va_mode, p.pane_dead
+        ),
         json!({"attached_before": p.attached_count, "mode_before": p.va_mode}),
     );
     if p.pane_dead {
@@ -2600,7 +2617,12 @@ fn cmd_kill(ctx: &mut Ctx, args: KillArgs) -> Result<i32, String> {
         if !risky.is_empty() {
             let desc: Vec<String> = risky
                 .iter()
-                .map(|r| format!("{}（attached={} mode={}）", r.pane.session, r.pane.attached_count, r.pane.va_mode))
+                .map(|r| {
+                    format!(
+                        "{}（attached={} mode={}）",
+                        r.pane.session, r.pane.attached_count, r.pane.va_mode
+                    )
+                })
                 .collect();
             if std::io::stdin().is_terminal() {
                 // 交互终端：问 y/N（只问一次，列出所有风险会话）
@@ -3124,7 +3146,11 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
             if g.outer.is_empty() { "?" } else { &g.outer },
             if g.tty.is_empty() { "?" } else { &g.tty },
             g.attached,
-            if g.pane_dead { " pane=dead→已主动收尾" } else { "" }
+            if g.pane_dead {
+                " pane=dead→已主动收尾"
+            } else {
+                ""
+            }
         ));
     }
     // 先按 [limits] 清理（dead TTL / idle TTL / 内存 / 数量上限），再拉起缺失会话
@@ -3151,7 +3177,11 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
             events::log_with(
                 "ensure.dead_session",
                 &rec.session,
-                &format!("pane_dead attached={} mode={}", pane.as_ref().map(|p| p.attached_count).unwrap_or(0), pane.as_ref().map(|p| p.va_mode.clone()).unwrap_or_default()),
+                &format!(
+                    "pane_dead attached={} mode={}",
+                    pane.as_ref().map(|p| p.attached_count).unwrap_or(0),
+                    pane.as_ref().map(|p| p.va_mode.clone()).unwrap_or_default()
+                ),
                 json!({"pane_dead": true}),
             );
             if let Some(p) = &pane {
@@ -3439,11 +3469,7 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
             return None;
         }
         let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if s.is_empty() {
-            None
-        } else {
-            Some(s)
-        }
+        if s.is_empty() { None } else { Some(s) }
     });
     if let Some(view) = &my_view {
         ctx.tmux.outer_set_opt(view, tmux::VIEW_PHASE, "starting");
@@ -3453,7 +3479,10 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
     events::log_with(
         "view.start",
         &name,
-        &format!("_view {} outer={} client_tty={:?} view={:?}", name, args.outer_session, args.client_tty, my_view),
+        &format!(
+            "_view {} outer={} client_tty={:?} view={:?}",
+            name, args.outer_session, args.client_tty, my_view
+        ),
         json!({}),
     );
     // 先把本次 attach 预置为 hold（与旧行为一致）；无论 attach 成功/失败/异常，
@@ -3561,7 +3590,11 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
         events::log_with(
             "view.switch_back",
             &name,
-            &format!("switch-client -> {} ok={}", args.outer_session, st.map(|s| s.success()).unwrap_or(false)),
+            &format!(
+                "switch-client -> {} ok={}",
+                args.outer_session,
+                st.map(|s| s.success()).unwrap_or(false)
+            ),
             json!({"outer_session": args.outer_session, "client_tty": args.client_tty}),
         );
     }
@@ -3587,7 +3620,11 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
             }
         }
     } else {
-        events::log("view.end", &name, "inner attach returned (user detached or session ended)");
+        events::log(
+            "view.end",
+            &name,
+            "inner attach returned (user detached or session ended)",
+        );
     }
     // 本 _view 的收尾已经走完（无论正常分离还是 attach 失败——失败分支已经在上面
     // 把客户端切回外层并显示了原因）：标记 ended，随后本 pane 退出触发的
@@ -3646,13 +3683,7 @@ fn cmd_view_cleanup(_ctx: &mut Ctx, args: ViewCleanupArgs) -> Result<i32, String
     let clients = tmux::outer_list_clients().unwrap_or_default();
     let view_clients: Vec<tmux::OuterClient> = clients
         .iter()
-        .filter(|c| {
-            c.session == view
-                && client_tty
-                    .as_deref()
-                    .map(|t| c.tty == t)
-                    .unwrap_or(true)
-        })
+        .filter(|c| c.session == view && client_tty.as_deref().map(|t| c.tty == t).unwrap_or(true))
         .cloned()
         .collect();
     // 收尾目标客户端：优先本次 view 的发起者 tty，其次 view 上还连着的最近活跃客户端。
@@ -3702,7 +3733,9 @@ fn cmd_view_cleanup(_ctx: &mut Ctx, args: ViewCleanupArgs) -> Result<i32, String
         if abnormal {
             // 屏幕上给一句原因：view 消失不该是无声的（用户视角就是「会话自己退出」）。
             let msg = if !view_err.is_empty() {
-                format!("vibe-anchor: 进入会话失败/中断：{view_err}（已切回原窗口，可用 vc l 查看）")
+                format!(
+                    "vibe-anchor: 进入会话失败/中断：{view_err}（已切回原窗口，可用 vc l 查看）"
+                )
             } else if outer_exists {
                 "vibe-anchor: 进入会话的临时窗口异常结束，已切回原窗口（可用 vc l 查看会话 / vc a <会话> 重进）"
                     .to_string()
@@ -3745,9 +3778,7 @@ fn tty_still_on_view(tty: &str, view: &str) -> bool {
         .args(["display-message", "-p", "-c", tty, "#{session_name}"])
         .output();
     match out {
-        Ok(o) if o.status.success() => {
-            String::from_utf8_lossy(&o.stdout).trim() == view
-        }
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim() == view,
         _ => false,
     }
 }
@@ -4392,15 +4423,28 @@ mod list_table_tests {
                 .skip(3) // 顶边框 + 表头 + 分隔
                 .filter(|l| l.starts_with('│'))
                 .collect();
-            assert_eq!(data_rows.len(), 2, "term_w={term_w}：2 个会话应各占 1 行\n{out}");
+            assert_eq!(
+                data_rows.len(),
+                2,
+                "term_w={term_w}：2 个会话应各占 1 行\n{out}"
+            );
             // 宽终端下会话名完整展示、各出现一次；窄终端下每行仍是独立一行（紧凑列集）
             if term_w >= 140 {
-                let s1 = out.lines().filter(|l| l.contains("va-vibe-anchor-2")).count();
-                let s2 = out.lines().filter(|l| l.contains("va-vibe-anchor-3")).count();
+                let s1 = out
+                    .lines()
+                    .filter(|l| l.contains("va-vibe-anchor-2"))
+                    .count();
+                let s2 = out
+                    .lines()
+                    .filter(|l| l.contains("va-vibe-anchor-3"))
+                    .count();
                 assert_eq!(s1, 1, "term_w={term_w}：va-vibe-anchor-2 应独占一行\n{out}");
                 assert_eq!(s2, 1, "term_w={term_w}：va-vibe-anchor-3 应独占一行\n{out}");
             } else {
-                assert!(out.contains("SESSION"), "窄终端用紧凑列集仍含 SESSION\n{out}");
+                assert!(
+                    out.contains("SESSION"),
+                    "窄终端用紧凑列集仍含 SESSION\n{out}"
+                );
             }
             // 会话列不含 `· 短号` 重复展示
             assert!(!out.contains("· vibe-anchor-2"), "不应重复展示短号：{out}");
@@ -4419,12 +4463,29 @@ mod list_table_tests {
     #[test]
     fn column_widths_degrade_gracefully() {
         let headers = [
-            "STATE", "DETAIL", "LAUNCHER", "MODE", "ATTACHED", "IDLE", "UPTIME", "BUSY", "最后活跃",
-            "SESSION", "DIR",
+            "STATE",
+            "DETAIL",
+            "LAUNCHER",
+            "MODE",
+            "ATTACHED",
+            "IDLE",
+            "UPTIME",
+            "BUSY",
+            "最后活跃",
+            "SESSION",
+            "DIR",
         ];
         let body: Vec<Vec<String>> = vec![
-            row_cells(&mk("va-example-app-43e6b1b0", "/home/u/apps/example-app", State::Working)),
-            row_cells(&mk("va-example-app-1", "/home/u/apps/example-app", State::Idle)),
+            row_cells(&mk(
+                "va-example-app-43e6b1b0",
+                "/home/u/apps/example-app",
+                State::Working,
+            )),
+            row_cells(&mk(
+                "va-example-app-1",
+                "/home/u/apps/example-app",
+                State::Idle,
+            )),
         ];
         // 足够宽：session 与 dir 名字都能放下（不被截断）
         let w_full = list_column_widths(&headers, &body, 300);
@@ -4462,11 +4523,7 @@ mod target_tests {
                 "/home/u/vibe-anchor",
                 "c4a49402-fefe-4125-bf6a-8d0eb2812b02",
             ),
-            c(
-                "va-shop-web-8f11b741",
-                "/home/u/shop-web",
-                "",
-            ),
+            c("va-shop-web-8f11b741", "/home/u/shop-web", ""),
             c(
                 "va-example-shop-1c2dcf7a",
                 "/home/u/apps/shop",
@@ -4487,10 +4544,16 @@ mod target_tests {
     #[test]
     fn match_exact_and_short_name() {
         let cs = cands();
-        assert_eq!(one(match_candidates(&cs, "va-vibe-anchor-2", None, None)), 1);
+        assert_eq!(
+            one(match_candidates(&cs, "va-vibe-anchor-2", None, None)),
+            1
+        );
         // 不带 va- 前缀也认
         assert_eq!(one(match_candidates(&cs, "vibe-anchor-2", None, None)), 1);
-        assert_eq!(one(match_candidates(&cs, "shop-web-8f11b741", None, None)), 2);
+        assert_eq!(
+            one(match_candidates(&cs, "shop-web-8f11b741", None, None)),
+            2
+        );
         assert_eq!(one(match_candidates(&cs, "other-session", None, None)), 4);
     }
 
@@ -4498,11 +4561,24 @@ mod target_tests {
     fn match_dir_exact() {
         let cs = cands();
         // 多会话同目录时返回多个候选而不是静默选第一个
-        match match_candidates(&cs, "/home/u/vibe-anchor", Some("/home/u/vibe-anchor"), None) {
+        match match_candidates(
+            &cs,
+            "/home/u/vibe-anchor",
+            Some("/home/u/vibe-anchor"),
+            None,
+        ) {
             MatchResult::Many(v) => assert_eq!(v, vec![0, 1]),
             _ => panic!("expected many"),
         }
-        assert_eq!(one(match_candidates(&cs, "/home/u/other", Some("/home/u/other"), None)), 4);
+        assert_eq!(
+            one(match_candidates(
+                &cs,
+                "/home/u/other",
+                Some("/home/u/other"),
+                None
+            )),
+            4
+        );
     }
 
     #[test]
@@ -4512,7 +4588,10 @@ mod target_tests {
         assert_eq!(one(match_candidates(&cs, "2", None, None)), 1);
         assert_eq!(one(match_candidates(&cs, "1", None, None)), 0);
         // 不存在的序号不误匹配
-        assert!(matches!(match_candidates(&cs, "99", None, None), MatchResult::None));
+        assert!(matches!(
+            match_candidates(&cs, "99", None, None),
+            MatchResult::None
+        ));
         // 两个目录都有序号 2 → 多候选（提示写更精确）
         let mut cs2 = cs.clone();
         cs2.push(c("va-other-2", "/home/u/other2", ""));
@@ -4549,9 +4628,18 @@ mod target_tests {
         // "shop-web" 是唯一子串（session 名 va-shop-web-8f11b741 与目录 /home/u/shop-web 都命中同一候选）
         assert_eq!(one(match_candidates(&cs, "shop-web", None, None)), 2);
         // "shop" 会同时命中 va-shop-web-* 与 va-example-shop-*（多候选）
-        assert!(matches!(match_candidates(&cs, "shop", None, None), MatchResult::Many(_)));
-        assert!(matches!(match_candidates(&cs, "no-such", None, None), MatchResult::None));
-        assert!(matches!(match_candidates(&cs, "", None, None), MatchResult::None));
+        assert!(matches!(
+            match_candidates(&cs, "shop", None, None),
+            MatchResult::Many(_)
+        ));
+        assert!(matches!(
+            match_candidates(&cs, "no-such", None, None),
+            MatchResult::None
+        ));
+        assert!(matches!(
+            match_candidates(&cs, "", None, None),
+            MatchResult::None
+        ));
     }
 
     #[test]
@@ -4587,7 +4675,9 @@ mod target_tests {
 
     #[test]
     fn looks_like_session_id_distinguishes_script_names() {
-        assert!(looks_like_session_id("c4a49402-fefe-4125-bf6a-8d0eb2812b02"));
+        assert!(looks_like_session_id(
+            "c4a49402-fefe-4125-bf6a-8d0eb2812b02"
+        ));
         assert!(looks_like_session_id("c4a49402"));
         assert!(looks_like_session_id("c4a49402-fefe"));
         // 脚本名/短号/普通词不是 session id
@@ -4621,7 +4711,10 @@ mod target_tests {
         assert!(!glob_match("va-[abc", "va-a"));
         // 连续 * 不回溯爆炸
         assert!(glob_match("********************************", "x"));
-        assert!(!glob_match("*a*a*a*a*a*a*b", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        assert!(!glob_match(
+            "*a*a*a*a*a*a*b",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        ));
     }
 
     #[test]
@@ -4678,7 +4771,10 @@ fn cmd_events(_ctx: &mut Ctx, args: EventsArgs) -> Result<i32, String> {
         .rev()
         .collect();
     if filtered.is_empty() {
-        println!("（没有事件记录；events.log 路径：{}）", crate::events::events_path().display());
+        println!(
+            "（没有事件记录；events.log 路径：{}）",
+            crate::events::events_path().display()
+        );
         return Ok(0);
     }
     for l in filtered {
@@ -4822,16 +4918,19 @@ mod view_guard_tests {
     #[test]
     fn parses_legacy_view_start_command() {
         // 老版本 view 只能从 pane_start_command 反解外层会话与 client tty
-        let cmd = "exec /home/u/.local/bin/vibe-anchor _view va-qimeng-1 l1-1798283781-1695 /dev/pts/27";
-        let parsed = crate::tmux::parse_view_start_command(cmd)
-            .expect("legacy view 启动命令应能反解");
+        let cmd =
+            "exec /home/u/.local/bin/vibe-anchor _view va-qimeng-1 l1-1798283781-1695 /dev/pts/27";
+        let parsed =
+            crate::tmux::parse_view_start_command(cmd).expect("legacy view 启动命令应能反解");
         assert_eq!(parsed.0, "l1-1798283781-1695");
         assert_eq!(parsed.1, "/dev/pts/27");
         // 非 view 会话 / 参数不全 → None（不能把普通会话误加固）
         assert!(crate::tmux::parse_view_start_command("exec bash").is_none());
-        assert!(crate::tmux::parse_view_start_command(
-            "exec /home/u/.local/bin/vibe-anchor _view va-1 outer"
-        )
-        .is_none());
+        assert!(
+            crate::tmux::parse_view_start_command(
+                "exec /home/u/.local/bin/vibe-anchor _view va-1 outer"
+            )
+            .is_none()
+        );
     }
 }

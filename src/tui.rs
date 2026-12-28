@@ -983,5 +983,4 @@ mod tests {
             "va-com-example-shop-1c2dcf7a"
         );
     }
-
 }

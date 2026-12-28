@@ -19,8 +19,7 @@ pub fn events_path() -> PathBuf {
 /// 调用者角色：Claude Code / AI 工具子 shell 里调用（CLAUDECODE / VIBE_ANCHOR_SESSION）
 /// 记为 claude，否则 human（用户自己终端或外部脚本）。
 pub fn role() -> &'static str {
-    if std::env::var_os("CLAUDECODE").is_some()
-        || std::env::var_os("VIBE_ANCHOR_SESSION").is_some()
+    if std::env::var_os("CLAUDECODE").is_some() || std::env::var_os("VIBE_ANCHOR_SESSION").is_some()
     {
         "claude"
     } else {
@@ -85,7 +84,11 @@ pub fn log_with(event: &str, session: &str, detail: &str, extra: serde_json::Val
         }
     }
     let line = serde_json::to_string(&obj).unwrap_or_default();
-    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
         let _ = writeln!(f, "{line}");
     }
 }

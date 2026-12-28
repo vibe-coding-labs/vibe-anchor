@@ -1,5 +1,10 @@
 # vibe-anchor
 
+[![License: MIT](https://img.shields.io/github/license/vibe-coding-labs/vibe-anchor.svg)](LICENSE)
+[![CI](https://github.com/vibe-coding-labs/vibe-anchor/actions/workflows/ci.yml/badge.svg)](https://github.com/vibe-coding-labs/vibe-anchor/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vibe-coding-labs/vibe-anchor)](https://github.com/vibe-coding-labs/vibe-anchor/releases/latest)
+[![Rust](https://img.shields.io/badge/rust-1.96%2B-orange)](https://www.rust-lang.org/)
+
 **把 AI 编程会话锚在 tmux 里——SSH 断了，会话照常 7×24 跑；随时列出、人类接管、交还自动。**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
@@ -25,9 +30,44 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 - **为什么需要 vibe-anchor**：AI 编程 CLI 很猛，但「挂在终端里」很难受——SSH 断线回合就没了、终端不敢关、十几个目录会话管不过来、模型 503 重试时被灌消息、长任务上下文撑爆、AI 说「完成了」却没有可复核证据。vibe-anchor 用独立 tmux server 锚定会话 + 状态机 + watchdog + 内置 goal 闭环把这些一一兜住。
 - **还能展现的价值**：多会话并行与一表总览；无人值守闭环（goal + watchdog + systemd timer 三层兜底）；方法论驱动的质量控制（TDD/根因调试/重构/审查模板 + 分级门控）；可追溯交付物（report.md / audit.json / retro.md / handoff.md）；多 AI 工具统一入口（Claude Code / Codex / OpenCode / Gemini / 自定义脚本与 cc-* 包装器）。
 
+## 开源
+
+vibe-anchor 是以 [MIT License](LICENSE) 发布的开源项目。欢迎提 issue、参与讨论和提交 PR——请看
+[CONTRIBUTING.md](CONTRIBUTING.md)、[Code of Conduct](CODE_OF_CONDUCT.md)；安全漏洞请按
+[SECURITY.md](SECURITY.md) 私下报告。用户可见变更记录在 [CHANGELOG.md](CHANGELOG.md)。
+
 ## 安装到本机（已执行）
 
+### 一键复制给 Claude 的安装提示词
+
+把下面这段直接粘贴给 Claude Code，它会下载并校验 release 二进制、执行 `vibe-anchor install`、安装 `/vibe-goal` 斜线命令与 hooks，并回报体检结果：
+
+```text
+帮我把 vibe-anchor 安装到这台机器上：
+1. 执行安装脚本：curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
+   （需要固定版本时加 VIBE_ANCHOR_VERSION=v0.1.0；脚本会自动校验 SHA256SUMS 并运行 `vibe-anchor install --systemd`）。
+2. 执行 `vibe-anchor goal install`，安装 /vibe-goal 斜线命令以及 Stop/SessionStart hooks（幂等）。
+3. 确认 `vibe-anchor --version` 和 `vibe-anchor doctor` 通过，并把输出结果告诉我。
+```
+
+### 从 Release 安装（预编译二进制）
+
 ```bash
+# 最新版（Linux x86_64/aarch64、macOS x86_64/arm64）
+curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
+
+# 固定版本 / 自定义安装目录
+VIBE_ANCHOR_VERSION=v0.1.0 VIBE_ANCHOR_INSTALL_DIR=~/.local/bin \
+  bash -c "$(curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh)"
+```
+
+安装前会用 release 的 `SHA256SUMS` 校验压缩包，再安装到 `~/.local/bin/vibe-anchor`。
+
+### 从源码安装
+
+```bash
+git clone https://github.com/vibe-coding-labs/vibe-anchor.git
+cd vibe-anchor
 ./install.sh
 # = cargo build --release
 #   + 软链 ~/.local/bin/{va,vc,vibe-anchor,vibe-claude,vcl,vck,vca,vcn,vcr,vcd,vcs,vcg,vcp,vcc,vce} -> target/release/vibe-anchor
@@ -35,6 +75,10 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 #   + 安装并启用 ~/.config/systemd/user/vibe-anchor-ensure.timer
 #   + 运行 va doctor 体检
 ```
+
+`install.sh` 自动判断模式（`VIBE_ANCHOR_MODE=auto|source|release`）：在源码树里用 Cargo 构建，否则下载校验过的 release 二进制。
+
+依赖：系统 `tmux`、`python3` + Pillow（仅用于出 PNG 截图）；源码模式另需 Rust 工具链。
 
 ## 日常用法（你要求的三个操作）
 
@@ -426,3 +470,10 @@ rows = 50
 - 完整命令说明、状态判据、配置项、故障排查见本文件其余章节与 GitHub 仓库；English 版见 [README.md](README.md)。
 - 官网：<https://vibe-coding-labs.github.io/vibe-anchor/>
 - 仓库：<https://github.com/vibe-coding-labs/vibe-anchor>
+- Goal 模式：`.vibe-anchor/goal/{state.json,report.md,retro.md,handoff.md,audit.json}`
+- Claude Code 斜线命令与 hooks：`~/.claude/commands/vibe-goal.md`、`~/.claude/settings.json`
+- systemd watchdog（`vibe-anchor goal install` 安装）：`~/.config/systemd/user/vibe-anchor-goal-watchdog.{service,timer}`
+
+## 许可证
+
+[MIT](LICENSE) © vibe-coding-labs

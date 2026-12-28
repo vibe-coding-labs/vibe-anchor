@@ -1,0 +1,43 @@
+name: Feature request
+description: Suggest an idea or improvement for vibe-anchor.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: Describe the workflow pain or limitation you hit.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: How would you like vibe-anchor to behave? Example commands are welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Any workarounds or other tools you've tried.
+  - type: dropdown
+    id: ai-tools
+    attributes:
+      label: Which AI CLI(s) is this about?
+      multiple: true
+      options:
+        - Claude Code
+        - Codex
+        - OpenCode
+        - Gemini CLI
+        - Other / generic
+        - Not tool-specific
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Checklist
+      options:
+        - label: I searched existing issues and discussions first.
+          required: true

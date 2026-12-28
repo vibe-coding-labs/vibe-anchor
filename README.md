@@ -1,5 +1,10 @@
 # vibe-anchor
 
+[![License: MIT](https://img.shields.io/github/license/vibe-coding-labs/vibe-anchor.svg)](LICENSE)
+[![CI](https://github.com/vibe-coding-labs/vibe-anchor/actions/workflows/ci.yml/badge.svg)](https://github.com/vibe-coding-labs/vibe-anchor/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/vibe-coding-labs/vibe-anchor)](https://github.com/vibe-coding-labs/vibe-anchor/releases/latest)
+[![Rust](https://img.shields.io/badge/rust-1.96%2B-orange)](https://www.rust-lang.org/)
+
 **Anchor your AI coding sessions in tmux — survive SSH disconnects, run 24/7, take over and hand back anytime.**
 
 [English](README.md) | [简体中文](README.zh-CN.md)
@@ -25,7 +30,36 @@
 
 ## Install
 
+### One-prompt install for Claude
+
+Copy this prompt into Claude Code; it will download and verify the release binary, run `vibe-anchor install`, wire the `/vibe-goal` slash command and hooks, and report a health check:
+
+```text
+Install vibe-anchor on this machine for me.
+1. Run the release installer: curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
+   (set VIBE_ANCHOR_VERSION=v0.1.0 to pin a version; it runs `vibe-anchor install --systemd` and verifies SHA256SUMS).
+2. Run `vibe-anchor goal install` to add the /vibe-goal slash command plus Stop/SessionStart hooks (idempotent).
+3. Confirm `vibe-anchor --version` and `vibe-anchor doctor` succeed, then report the output.
+```
+
+### From a release (prebuilt binary)
+
 ```bash
+# latest release (Linux x86_64/aarch64, macOS x86_64/arm64)
+curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
+
+# pin a version and/or customize the install directory
+VIBE_ANCHOR_VERSION=v0.1.0 VIBE_ANCHOR_INSTALL_DIR=~/.local/bin \
+  bash -c "$(curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh)"
+```
+
+The release installer verifies the archive against the release `SHA256SUMS` before installing `~/.local/bin/vibe-anchor`.
+
+### From source
+
+```bash
+git clone https://github.com/vibe-coding-labs/vibe-anchor.git
+cd vibe-anchor
 ./install.sh
 # = cargo build --release
 #   + symlink ~/.local/bin/{va,vc,vibe-anchor,vibe-claude,vcl,vck,vca,vcn,vcr,vcd,vcs,vcg,vcp,vcc,vce} -> target/release/vibe-anchor
@@ -34,7 +68,17 @@
 #   + run va doctor
 ```
 
-Requirements: Rust toolchain, system `tmux`, and `python3` + Pillow (only for PNG screenshots). Everything else is in the single static-friendly binary.
+`install.sh` auto-detects the mode (`VIBE_ANCHOR_MODE=auto|source|release`): inside a source tree it builds with Cargo, otherwise it downloads a verified release binary.
+
+Requirements: Rust toolchain (source mode only), system `tmux`, and `python3` + Pillow (only for PNG screenshots). Everything else is in the single static-friendly binary.
+
+## Open source
+
+vibe-anchor is an open-source project released under the [MIT License](LICENSE).
+Issues, discussions and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md),
+the [Code of Conduct](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md) for
+reporting vulnerabilities privately. User-visible changes are tracked in
+[CHANGELOG.md](CHANGELOG.md).
 
 ## Everyday usage
 
@@ -402,3 +446,10 @@ auto_compact_window = 150000   # CLAUDE_CODE_AUTO_COMPACT_WINDOW for claude/cc-*
 - State: `~/.local/state/vibe-anchor/sessions.json`, `run/*.sh`, `outputs/*.png`
 - Config: `~/.config/vibe-anchor/config.toml`
 - systemd: `~/.config/systemd/user/vibe-anchor-ensure.{service,timer}`
+- Goal mode: `.vibe-anchor/goal/{state.json,report.md,retro.md,handoff.md,audit.json}`
+- Claude Code slash command & hooks: `~/.claude/commands/vibe-goal.md`, `~/.claude/settings.json`
+- systemd watchdog (with `vibe-anchor goal install`): `~/.config/systemd/user/vibe-anchor-goal-watchdog.{service,timer}`
+
+## License
+
+[MIT](LICENSE) © vibe-coding-labs

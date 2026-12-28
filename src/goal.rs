@@ -72,9 +72,8 @@ pub fn methodology_names() -> Vec<&'static str> {
 }
 
 /// 默认标准阶段序列（`--phases standard` / `--methodology standard`）。
-pub const STANDARD_PHASES: &[&str] = &[
-    "research", "plan", "implement", "review", "verify", "retro",
-];
+pub const STANDARD_PHASES: &[&str] =
+    &["research", "plan", "implement", "review", "verify", "retro"];
 
 /// TDD：红（先写失败测试并看到红色）→ 绿（最小实现跑绿）→ 重构（仍绿）→ 审查。
 pub const TDD_PHASES: &[&str] = &["red", "green", "refactor", "review"];
@@ -119,11 +118,17 @@ pub fn phase_requirement(name: &str) -> &'static str {
     match name {
         "research" => "调研现状：读相关代码/文档/测试/配置，写清现状、约束与影响面，禁止凭猜动手",
         "plan" => "写清改动方案：要改哪些文件/函数、边界情况、测试计划、风险与回滚点",
-        "tdd" | "red" => "测试先行（RED）：先写会失败的测试并实际运行看到红色输出（把失败输出留作证据），不要先写实现",
+        "tdd" | "red" => {
+            "测试先行（RED）：先写会失败的测试并实际运行看到红色输出（把失败输出留作证据），不要先写实现"
+        }
         "green" => "GREEN：写最小实现让刚写的失败测试变绿；跑通全部测试后记录输出",
-        "tdd-refactor" | "refactor" => "REFACTOR：消除重复/理顺结构，行为不变，每步重构后跑全量测试仍绿",
+        "tdd-refactor" | "refactor" => {
+            "REFACTOR：消除重复/理顺结构，行为不变，每步重构后跑全量测试仍绿"
+        }
         "implement" => "实现：把改动真正写完整（含错误处理、边界、必要测试），跑通构建/测试",
-        "review" => "自审：逐条对照验收标准检查漏改/回归/边界/TODO，核对证据可复核（`vibe-anchor goal review` 生成 review-<task>.md）",
+        "review" => {
+            "自审：逐条对照验收标准检查漏改/回归/边界/TODO，核对证据可复核（`vibe-anchor goal review` 生成 review-<task>.md）"
+        }
         "verify" => "验证：运行 validate 命令看到真实通过输出，并确认每条标准都有对应证据",
         "retro" => "回顾：记录本次遇到的坑、偏离与改进点；用 `vibe-anchor goal retro` 沉淀",
         "reproduce" => "复现：构造最小可复现步骤/失败用例并实际跑出来，记录原命令与输出",
@@ -133,7 +138,9 @@ pub fn phase_requirement(name: &str) -> &'static str {
         "baseline" => "基线：先跑全量测试确认是绿的，并列出本次重构要保护的行为清单",
         "step" => "小步重构：一次只做一类等价变换，每步后跑全量测试保持绿，不改变外部行为",
         "checklist" => "逐条审查：按审查清单（正确性/边界/回归/测试覆盖/证据对应）检查当前改动",
-        "findings" => "问题清单：把发现的问题按严重级列出（含文件:行号与复现/证据），没有问题也要写明检查范围",
+        "findings" => {
+            "问题清单：把发现的问题按严重级列出（含文件:行号与复现/证据），没有问题也要写明检查范围"
+        }
         _ => "完成本阶段工作并给出可复核的结果，然后用 `vibe-anchor goal phase next` 通过",
     }
 }
@@ -234,19 +241,11 @@ impl GateTier {
 /// 任务有效 kind（空视为 feat）与 risk（空视为 medium），大小写不敏感。
 pub fn task_kind(t: &Task) -> String {
     let k = t.kind.trim().to_lowercase();
-    if k.is_empty() {
-        "feat".into()
-    } else {
-        k
-    }
+    if k.is_empty() { "feat".into() } else { k }
 }
 pub fn task_risk(t: &Task) -> String {
     let r = t.risk.trim().to_lowercase();
-    if r.is_empty() {
-        "medium".into()
-    } else {
-        r
-    }
+    if r.is_empty() { "medium".into() } else { r }
 }
 
 /// 按任务 kind/risk 推导门控强度：
@@ -411,14 +410,17 @@ pub fn evidence_quality(note: &str) -> Result<(), String> {
         if core.is_empty() {
             return false;
         }
-        if PERFUNCTORY.contains(&core.as_str()) || core == "测试通过" || core == "全部做完" {
+        if PERFUNCTORY.contains(&core.as_str()) || core == "测试通过" || core == "全部做完"
+        {
             return true;
         }
-        ["测试", "工作", "任务", "代码", "事情", "东西"].iter().any(|pre| {
-            core.strip_prefix(pre)
-                .map(|r| PERFUNCTORY.contains(&r))
-                .unwrap_or(false)
-        })
+        ["测试", "工作", "任务", "代码", "事情", "东西"]
+            .iter()
+            .any(|pre| {
+                core.strip_prefix(pre)
+                    .map(|r| PERFUNCTORY.contains(&r))
+                    .unwrap_or(false)
+            })
     };
     if !words.is_empty() && words.len() >= 2 && words.iter().all(|w| filler(w)) {
         return Err(format!(
@@ -454,7 +456,11 @@ pub fn evidence_quality(note: &str) -> Result<(), String> {
 /// 归一化证据文本用于查重：去空白/标点/大小写，剔除虚词与常见前缀差异。
 pub fn evidence_fingerprint(note: &str) -> String {
     note.chars()
-        .filter(|c| !c.is_whitespace() && !c.is_ascii_punctuation() && !"，。、；：！？`'\"()（）【】[]{}<>".contains(*c))
+        .filter(|c| {
+            !c.is_whitespace()
+                && !c.is_ascii_punctuation()
+                && !"，。、；：！？`'\"()（）【】[]{}<>".contains(*c)
+        })
         .flat_map(|c| c.to_lowercase())
         .collect()
 }
@@ -488,9 +494,9 @@ pub fn duplicate_evidence(t: &Task, criterion: usize, note: &str) -> Option<Stri
 /// - 或命令/输出线索：`exit 0` / `passed` / `failed` / 数字+命令词 / 反引号内容 / 冒号行号
 /// 无锚点的长句也拒绝（「全做完了并仔细检查过」这类没有可查证内容）。
 pub fn evidence_has_anchor(note: &str, dir: &Path) -> bool {
-    let existing = extract_paths(note).iter().any(|p| {
-        PathBuf::from(p).exists() || dir.join(p).exists()
-    });
+    let existing = extract_paths(note)
+        .iter()
+        .any(|p| PathBuf::from(p).exists() || dir.join(p).exists());
     if existing {
         return true;
     }
@@ -504,13 +510,22 @@ pub fn evidence_has_anchor(note: &str, dir: &Path) -> bool {
         || t.contains('`')
         || (t.contains(':') && t.chars().any(|c| c.is_ascii_digit()))
         || (t.chars().any(|c| c.is_ascii_digit())
-            && (low.contains("test") || low.contains("单测") || low.contains("实测") || low.contains("输出") || low.contains("命令")));
+            && (low.contains("test")
+                || low.contains("单测")
+                || low.contains("实测")
+                || low.contains("输出")
+                || low.contains("命令")));
     cmdish
 }
 
 /// 综合证据校验（写入/achieve 门禁共用）：
 /// 1) evidence_quality 格式/敷衍词；2) 查重；3) 锚点存在/可复核。
-pub fn validate_evidence_entry(t: &Task, criterion: usize, note: &str, dir: &Path) -> Result<(), String> {
+pub fn validate_evidence_entry(
+    t: &Task,
+    criterion: usize,
+    note: &str,
+    dir: &Path,
+) -> Result<(), String> {
     evidence_quality(note)?;
     if let Some(d) = duplicate_evidence(t, criterion, note) {
         return Err(format!("证据被拒：{d}；请写新的、独立的验证内容"));
@@ -1060,9 +1075,8 @@ fn goal_lock_path(dir: &Path) -> PathBuf {
 
 /// 进程内可重入的 goal state 锁：flock 只对跨进程生效，同进程嵌套加锁会自锁，
 /// 所以这里按锁文件记录重入深度；最外层才真正 flock，最外层释放才 unlock。
-fn goal_locks() -> &'static std::sync::Mutex<
-    std::collections::HashMap<(PathBuf, std::thread::ThreadId), usize>,
-> {
+fn goal_locks()
+-> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, std::thread::ThreadId), usize>> {
     static LOCKS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<(PathBuf, std::thread::ThreadId), usize>>,
     > = std::sync::OnceLock::new();
@@ -1087,7 +1101,12 @@ fn flock_goal(dir: &Path) -> Result<GoalLockGuard, String> {
         let mut m = goal_locks().lock().unwrap();
         if let Some(c) = m.get_mut(&key) {
             *c += 1;
-            return Ok(GoalLockGuard { key, outer: false, file: None, path: canon });
+            return Ok(GoalLockGuard {
+                key,
+                outer: false,
+                file: None,
+                path: canon,
+            });
         }
     }
     use std::os::unix::io::AsRawFd;
@@ -1108,7 +1127,12 @@ fn flock_goal(dir: &Path) -> Result<GoalLockGuard, String> {
         }
     }
     goal_locks().lock().unwrap().insert(key.clone(), 1);
-    Ok(GoalLockGuard { key, outer: true, file: Some(file), path: canon })
+    Ok(GoalLockGuard {
+        key,
+        outer: true,
+        file: Some(file),
+        path: canon,
+    })
 }
 
 impl Drop for GoalLockGuard {
@@ -1155,7 +1179,8 @@ pub(crate) fn write_atomic(path: &Path, content: &str) -> Result<(), String> {
     }
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tid = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_alphanumeric(), "");
+    let tid =
+        format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_alphanumeric(), "");
     let tmp = path.with_extension(format!("tmp.{}.{}.{seq}", std::process::id(), tid));
     std::fs::write(&tmp, content).map_err(|e| format!("写 {} 失败：{e}", path.display()))?;
     std::fs::rename(&tmp, path).map_err(|e| format!("更新 {} 失败：{e}", path.display()))?;
@@ -1179,7 +1204,10 @@ pub fn save_state(dir: &Path, st: &GoalState) -> Result<(), String> {
 
 /// 整个命令期间持有项目 goal 锁（跨进程互斥 + 进程内可重入），
 /// 从而保证命令里「load → 多步改 → save」期间别的进程无法插队覆盖。
-pub fn with_project_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+pub fn with_project_lock<T>(
+    dir: &Path,
+    f: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
     let _lock = flock_goal(dir)?;
     f()
 }
@@ -1382,7 +1410,10 @@ pub fn budget_pct(st: &GoalState, now: i64) -> (Option<u64>, Option<u64>, Option
     (
         p(b.turns_used, b.turns_max),
         p(b.tokens_used, b.tokens_max),
-        p(elapsed_secs(st, now).max(0) as u64, b.minutes_max.saturating_mul(60)),
+        p(
+            elapsed_secs(st, now).max(0) as u64,
+            b.minutes_max.saturating_mul(60),
+        ),
     )
 }
 
@@ -1484,15 +1515,38 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     // 质量摘要：证据合格率/重复/auto-human/有效覆盖
     {
         let ev_total: usize = st.tasks.iter().map(|t| t.evidence.len()).sum();
-        let ev_ok: usize = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| evidence_quality(&e.note).is_ok()).count();
-        let auto_ev = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| e.auto).count();
+        let ev_ok: usize = st
+            .tasks
+            .iter()
+            .flat_map(|t| t.evidence.iter())
+            .filter(|e| evidence_quality(&e.note).is_ok())
+            .count();
+        let auto_ev = st
+            .tasks
+            .iter()
+            .flat_map(|t| t.evidence.iter())
+            .filter(|e| e.auto)
+            .count();
         let mut fps = std::collections::HashSet::new();
-        let dup = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| {
-            let fp = evidence_fingerprint(&e.note);
-            !fp.is_empty() && !fps.insert(fp)
-        }).count();
-        let pct = if ev_total == 0 { 100 } else { ev_ok * 100 / ev_total };
-        let cov = st.tasks.iter().map(|t| covered_criteria(t).len()).sum::<usize>();
+        let dup = st
+            .tasks
+            .iter()
+            .flat_map(|t| t.evidence.iter())
+            .filter(|e| {
+                let fp = evidence_fingerprint(&e.note);
+                !fp.is_empty() && !fps.insert(fp)
+            })
+            .count();
+        let pct = if ev_total == 0 {
+            100
+        } else {
+            ev_ok * 100 / ev_total
+        };
+        let cov = st
+            .tasks
+            .iter()
+            .map(|t| covered_criteria(t).len())
+            .sum::<usize>();
         let crit: usize = st.tasks.iter().map(|t| t.criteria.len()).sum();
         out.push_str("## 质量摘要（真实产出）\n\n");
         out.push_str(&format!(
@@ -1510,7 +1564,12 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             t.title.chars().take(30).collect::<String>(),
             items
                 .iter()
-                .map(|it| format!("{} {} {}", if it.pass { "✓" } else { "✗" }, it.name, if it.pass { "" } else { "—" }))
+                .map(|it| format!(
+                    "{} {} {}",
+                    if it.pass { "✓" } else { "✗" },
+                    it.name,
+                    if it.pass { "" } else { "—" }
+                ))
                 .collect::<Vec<_>>()
                 .join(" | ")
                 .trim_end_matches(" —")
@@ -1519,7 +1578,9 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     out.push('\n');
     // 方法论与阶段：每任务的方法论/分级/阶段完成情况 + 审查/复盘产物状态
     out.push_str("## 方法论与阶段\n\n");
-    out.push_str("| 任务 | kind/risk | gate | 方法论 | 阶段 | 审查产物 |\n|---|---|---|---|---|---|\n");
+    out.push_str(
+        "| 任务 | kind/risk | gate | 方法论 | 阶段 | 审查产物 |\n|---|---|---|---|---|---|\n",
+    );
     for t in &st.tasks {
         let phases = if t.phases.is_empty() {
             "（无阶段）".to_string()
@@ -1534,7 +1595,11 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
             task_kind(t),
             task_risk(t),
             gate_for(t).label(),
-            if t.methodology.is_empty() { "—" } else { &t.methodology },
+            if t.methodology.is_empty() {
+                "—"
+            } else {
+                &t.methodology
+            },
             phases,
             rv
         ));
@@ -1552,21 +1617,41 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     out.push_str("## 预算与运行审计\n\n");
     {
         let (pt, pk, pm) = budget_pct(st, now);
-        let big = |max: u64| if max == 0 { "∞".to_string() } else { max.to_string() };
+        let big = |max: u64| {
+            if max == 0 {
+                "∞".to_string()
+            } else {
+                max.to_string()
+            }
+        };
         let pct = |x: Option<u64>| x.map(|v| format!("{v}%")).unwrap_or_else(|| "不限".into());
         out.push_str(&format!(
             "- turns：{}/{}（{}）\n- tokens：{}/{}（{}）\n- minutes：{}/{}（{}）\n",
-            st.budget.turns_used, big(st.budget.turns_max), pct(pt),
-            st.budget.tokens_used, big(st.budget.tokens_max), pct(pk),
-            elapsed_secs(st, now) / 60, big(st.budget.minutes_max), pct(pm),
+            st.budget.turns_used,
+            big(st.budget.turns_max),
+            pct(pt),
+            st.budget.tokens_used,
+            big(st.budget.tokens_max),
+            pct(pk),
+            elapsed_secs(st, now) / 60,
+            big(st.budget.minutes_max),
+            pct(pm),
         ));
         let mut cnt: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
         for h in &st.history {
             *cnt.entry(h.event.as_str()).or_insert(0) += 1;
         }
         let g = |k: &str| cnt.get(k).copied().unwrap_or(0);
-        let auto_ah = st.tasks.iter().filter(|t| t.status == "achieved" && t.auto_achieved).count();
-        let human_ah = st.tasks.iter().filter(|t| t.status == "achieved" && !t.auto_achieved).count();
+        let auto_ah = st
+            .tasks
+            .iter()
+            .filter(|t| t.status == "achieved" && t.auto_achieved)
+            .count();
+        let human_ah = st
+            .tasks
+            .iter()
+            .filter(|t| t.status == "achieved" && !t.auto_achieved)
+            .count();
         out.push_str(&format!(
             "- 事件：evidence {}；validate 失败 {}；rotate {}；auto-achieved {}；人工 achieve {}；blocked {}\n\n",
             g("evidence") + g("evidence(tag)"),
@@ -1589,7 +1674,9 @@ pub fn render_report(st: &GoalState, now: i64) -> String {
     }
     // 质量摘要：每任务标准覆盖、validate 轮数、证据条数、人工/自动完成
     out.push_str("## 质量摘要\n\n");
-    out.push_str("| 任务 | 状态 | 验收覆盖 | 证据条 | validate | 完成方式 |\n|---|---|---|---|---|---|\n");
+    out.push_str(
+        "| 任务 | 状态 | 验收覆盖 | 证据条 | validate | 完成方式 |\n|---|---|---|---|---|---|\n",
+    );
     for (i, t) in st.tasks.iter().enumerate() {
         let cov = if t.criteria.is_empty() {
             "（无标准）".to_string()
@@ -1670,7 +1757,9 @@ pub fn write_report(dir: &Path, st: &GoalState, now: i64) -> Result<PathBuf, Str
 /// rotate 交接记录（Markdown）：新会话读它就能接上，不再靠 --continue 复灌几十 MiB 旧历史。
 pub fn render_handoff(st: &GoalState, now: i64) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# vibe-goal 交接记录（rotate 后新会话先读我）\n\n"));
+    out.push_str(&format!(
+        "# vibe-goal 交接记录（rotate 后新会话先读我）\n\n"
+    ));
     out.push_str(&format!("- goal：{}（{}）\n", st.goal_id, st.lifecycle));
     out.push_str(&format!("- 目标：{}\n", st.mission));
     let done = st.tasks.iter().filter(|t| t.status == "achieved").count();
@@ -1685,13 +1774,20 @@ pub fn render_handoff(st: &GoalState, now: i64) -> String {
     match active_task_index(st) {
         Some(i) => {
             let t = &st.tasks[i];
-            out.push_str(&format!("- **{} — {}**（状态：{}）\n", t.id, t.title, t.status));
+            out.push_str(&format!(
+                "- **{} — {}**（状态：{}）\n",
+                t.id, t.title, t.status
+            ));
             if !t.description.is_empty() {
                 out.push_str(&format!("- 描述：{}\n", t.description));
             }
             out.push_str(&format!(
                 "- 方法论/分级：{} · kind={} risk={} → gate={}{}\n",
-                if t.methodology.is_empty() { "未指定" } else { &t.methodology },
+                if t.methodology.is_empty() {
+                    "未指定"
+                } else {
+                    &t.methodology
+                },
                 task_kind(t),
                 task_risk(t),
                 gate_for(t).label(),
@@ -1752,7 +1848,10 @@ pub fn render_handoff(st: &GoalState, now: i64) -> String {
                         c
                     ));
                     for e in evs {
-                        out.push_str(&format!("    - 证据：{}\n", e.chars().take(400).collect::<String>()));
+                        out.push_str(&format!(
+                            "    - 证据：{}\n",
+                            e.chars().take(400).collect::<String>()
+                        ));
                     }
                 }
             }
@@ -1765,7 +1864,10 @@ pub fn render_handoff(st: &GoalState, now: i64) -> String {
             if !extra.is_empty() {
                 out.push_str("- 其他证据：\n");
                 for e in extra {
-                    out.push_str(&format!("  - {}\n", e.note.chars().take(400).collect::<String>()));
+                    out.push_str(&format!(
+                        "  - {}\n",
+                        e.note.chars().take(400).collect::<String>()
+                    ));
                 }
             }
             out.push_str(&format!(
@@ -1782,7 +1884,11 @@ pub fn render_handoff(st: &GoalState, now: i64) -> String {
             any = true;
             out.push_str(&format!("- ✓ {} {}\n", t.id, t.title));
             for e in t.evidence.iter().rev().take(2) {
-                out.push_str(&format!("  - c{}：{}\n", e.criterion, e.note.chars().take(240).collect::<String>()));
+                out.push_str(&format!(
+                    "  - c{}：{}\n",
+                    e.criterion,
+                    e.note.chars().take(240).collect::<String>()
+                ));
             }
         } else if t.status == "blocked" {
             any = true;
@@ -1798,7 +1904,12 @@ pub fn render_handoff(st: &GoalState, now: i64) -> String {
         out.push_str("（无）\n");
     } else {
         for t in rest {
-            out.push_str(&format!("- · {} {}（criteria {} 条）\n", t.id, t.title, t.criteria.len()));
+            out.push_str(&format!(
+                "- · {} {}（criteria {} 条）\n",
+                t.id,
+                t.title,
+                t.criteria.len()
+            ));
         }
     }
     out.push_str("\n## 最近过程记录\n\n");
@@ -1856,17 +1967,40 @@ pub fn render_status(st: &GoalState, now: i64) -> String {
     ));
     // 质量健康行：证据合格、重复证据、自动/人工占比（让 status 一眼看到真实产出质量）
     let ev_total: usize = st.tasks.iter().map(|t| t.evidence.len()).sum();
-    let ev_ok: usize = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| evidence_quality(&e.note).is_ok()).count();
+    let ev_ok: usize = st
+        .tasks
+        .iter()
+        .flat_map(|t| t.evidence.iter())
+        .filter(|e| evidence_quality(&e.note).is_ok())
+        .count();
     let mut fps: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let dup: usize = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| {
-        let fp = evidence_fingerprint(&e.note);
-        !fp.is_empty() && !fps.insert(fp)
-    }).count();
-    let auto_ev: usize = st.tasks.iter().flat_map(|t| t.evidence.iter()).filter(|e| e.auto).count();
-    let q_pct = if ev_total == 0 { 100 } else { (ev_ok * 100) / ev_total };
+    let dup: usize = st
+        .tasks
+        .iter()
+        .flat_map(|t| t.evidence.iter())
+        .filter(|e| {
+            let fp = evidence_fingerprint(&e.note);
+            !fp.is_empty() && !fps.insert(fp)
+        })
+        .count();
+    let auto_ev: usize = st
+        .tasks
+        .iter()
+        .flat_map(|t| t.evidence.iter())
+        .filter(|e| e.auto)
+        .count();
+    let q_pct = if ev_total == 0 {
+        100
+    } else {
+        (ev_ok * 100) / ev_total
+    };
     out.push_str(&format!(
         "质量：证据合格率 {}%（{} 条，auto {} / human {}）；重复证据 {} 条\n",
-        q_pct, ev_total, auto_ev, ev_total - auto_ev, dup
+        q_pct,
+        ev_total,
+        auto_ev,
+        ev_total - auto_ev,
+        dup
     ));
     if st.action_fail_count > 0 {
         out.push_str(&format!(
@@ -2002,7 +2136,11 @@ pub fn render_cursor(st: &GoalState, now: i64) -> String {
     if !t.phases.is_empty() {
         out.push_str(&format!(
             "methodology: {}\nphases: {}\n",
-            if t.methodology.is_empty() { "未命名" } else { &t.methodology },
+            if t.methodology.is_empty() {
+                "未命名"
+            } else {
+                &t.methodology
+            },
             render_phases_line(t)
         ));
         if let Some(i) = current_phase_index(t) {
@@ -2069,7 +2207,10 @@ pub(crate) fn truncate_chars(s: &str, max: usize) -> String {
 /// 纯函数：本轮续跑提示用紧凑版还是完整版。
 /// GOAL_PROMPT=full 强制完整版；GOAL_PROMPT=compact 强制紧凑版；否则按 state.compact_prompt。
 pub fn prompt_is_compact(state_compact: bool, env_goal_prompt: Option<&str>) -> bool {
-    match env_goal_prompt.map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+    match env_goal_prompt
+        .map(|v| v.trim().to_ascii_lowercase())
+        .as_deref()
+    {
         Some("full") => false,
         Some("compact") | Some("brief") => true,
         _ => state_compact,
@@ -2093,7 +2234,9 @@ pub(crate) fn continuation_prompt_for(st: &GoalState, now: i64) -> String {
 pub(crate) fn compact_prompt(st: &GoalState, now: i64) -> String {
     let t = match active_task_index(st) {
         Some(i) => &st.tasks[i],
-        None => return "【vibe-goal】没有可执行的任务，运行 `vibe-anchor goal status` 查看。".into(),
+        None => {
+            return "【vibe-goal】没有可执行的任务，运行 `vibe-anchor goal status` 查看。".into();
+        }
     };
     let mut p = String::new();
     p.push_str("【vibe-goal 续跑】");
@@ -2187,7 +2330,9 @@ pub(crate) fn compact_prompt(st: &GoalState, now: i64) -> String {
         p.push_str(&format!("；预算将尽({axis})"));
     }
     p.push('\n');
-    let transcript_bytes = std::fs::metadata(&st.transcript_path).map(|m| m.len()).unwrap_or(0);
+    let transcript_bytes = std::fs::metadata(&st.transcript_path)
+        .map(|m| m.len())
+        .unwrap_or(0);
     if rotate_needed(transcript_bytes, st.context_tokens) {
         p.push_str("【上下文将满】先落证据/achieve 当前任务，再 `vibe-anchor goal rotate`（被拒=有人连接/hold，不要重试，继续当前任务）；新会话先读 handoff.md。\n");
     }
@@ -2251,7 +2396,10 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
     p.push_str(&format!("总目标：{}\n", st.mission));
     p.push_str(&format!("当前任务 {}：{}\n", t.id, t.title));
     if !t.description.is_empty() {
-        p.push_str(&format!("任务描述：{}\n", truncate_chars(&t.description, 600)));
+        p.push_str(&format!(
+            "任务描述：{}\n",
+            truncate_chars(&t.description, 600)
+        ));
     }
     if t.criteria.is_empty() {
         p.push_str("验收标准：（无显式标准，请自行确保任务真正完成）\n");
@@ -2259,11 +2407,7 @@ fn continuation_prompt(st: &GoalState, now: i64) -> String {
         // 每条标准只标 [x]/[ ] 与标准文本：证据全文不再塞进这里（否则每轮重复几千字）
         p.push_str("验收标准（每条都必须有证据；已完成的标 x，最近证据摘要见下）：\n");
         for (i, c) in t.criteria.iter().enumerate() {
-            let ev: Vec<&Evidence> = t
-                .evidence
-                .iter()
-                .filter(|e| e.criterion == i + 1)
-                .collect();
+            let ev: Vec<&Evidence> = t.evidence.iter().filter(|e| e.criterion == i + 1).collect();
             p.push_str(&format!(
                 "  [{}] #{} {}（证据 {} 条）\n",
                 if ev.is_empty() { " " } else { "x" },
@@ -2477,7 +2621,10 @@ fn cmd_plan(dir: &Path, rest: &[String], force: bool) -> Result<i32, String> {
     };
     let dir: &Path = resolved.as_path();
     if effective_dir.is_some() {
-        println!("检测到祖先目录已有本项目 goal state，使用项目根：{}", dir.display());
+        println!(
+            "检测到祖先目录已有本项目 goal state，使用项目根：{}",
+            dir.display()
+        );
     }
     if let Some(st) = load_state(dir) {
         if !force
@@ -2617,11 +2764,21 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
             }
             "--kind" | "--type" => {
                 i += 1;
-                kind = rest.get(i).cloned().unwrap_or_default().trim().to_lowercase();
+                kind = rest
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_lowercase();
             }
             "--risk" => {
                 i += 1;
-                risk = rest.get(i).cloned().unwrap_or_default().trim().to_lowercase();
+                risk = rest
+                    .get(i)
+                    .cloned()
+                    .unwrap_or_default()
+                    .trim()
+                    .to_lowercase();
             }
             other => {
                 if title.is_empty() {
@@ -2638,7 +2795,9 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if st.tasks.iter().any(|t| t.id == tid) {
         return Err(format!("任务 ID 已存在：{tid}"));
     }
-    const KINDS: &[&str] = &["feat", "fix", "refactor", "docs", "chore", "test", "perf", "security"];
+    const KINDS: &[&str] = &[
+        "feat", "fix", "refactor", "docs", "chore", "test", "perf", "security",
+    ];
     const RISKS: &[&str] = &["low", "medium", "high"];
     if !kind.is_empty() && !KINDS.contains(&kind.as_str()) {
         return Err(format!("未知 kind `{kind}`；可用：{}", KINDS.join(" / ")));
@@ -2646,8 +2805,16 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if !risk.is_empty() && !RISKS.contains(&risk.as_str()) {
         return Err(format!("未知 risk `{risk}`；可用：{}", RISKS.join(" / ")));
     }
-    let kind_eff = if kind.is_empty() { "feat".to_string() } else { kind.clone() };
-    let risk_eff = if risk.is_empty() { "medium".to_string() } else { risk.clone() };
+    let kind_eff = if kind.is_empty() {
+        "feat".to_string()
+    } else {
+        kind.clone()
+    };
+    let risk_eff = if risk.is_empty() {
+        "medium".to_string()
+    } else {
+        risk.clone()
+    };
     // 分级建议（未显式给 methodology/phases 时按 gate 自动选模板）
     let tier_preview = {
         let probe = Task {
@@ -2693,7 +2860,11 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
     for (k, name) in phases_names.iter().enumerate() {
         phases_vec.push(Phase {
             name: name.clone(),
-            status: if k == 0 { "active".into() } else { "pending".into() },
+            status: if k == 0 {
+                "active".into()
+            } else {
+                "pending".into()
+            },
             note: String::new(),
             ts: now_secs(),
         });
@@ -2737,13 +2908,25 @@ fn cmd_task_add(dir: &Path, rest: &[String]) -> Result<i32, String> {
         risk_eff,
         tier_preview.label(),
         tier_preview.default_validate_rounds(),
-        if tier_preview == GateTier::Strict { "，全部阶段不可跳过" } else { "" }
+        if tier_preview == GateTier::Strict {
+            "，全部阶段不可跳过"
+        } else {
+            ""
+        }
     );
     if !phases_vec.is_empty() {
         println!(
             "阶段（{}）：{}",
-            if methodology.is_empty() { "未命名" } else { &methodology },
-            phases_vec.iter().map(|p| p.name.as_str()).collect::<Vec<_>>().join(" → ")
+            if methodology.is_empty() {
+                "未命名"
+            } else {
+                &methodology
+            },
+            phases_vec
+                .iter()
+                .map(|p| p.name.as_str())
+                .collect::<Vec<_>>()
+                .join(" → ")
         );
         let d = methodology_desc(&methodology);
         if !d.is_empty() {
@@ -2869,7 +3052,11 @@ fn cmd_start(dir: &Path, rest: &[String]) -> Result<i32, String> {
         t.last_validate_error.clear();
         if !t.phases.is_empty() {
             for (k, p) in t.phases.iter_mut().enumerate() {
-                p.status = if k == 0 { "active".into() } else { "pending".into() };
+                p.status = if k == 0 {
+                    "active".into()
+                } else {
+                    "pending".into()
+                };
                 p.note.clear();
                 p.ts = now;
             }
@@ -2990,13 +3177,18 @@ pub fn start_context_warning(context: Option<u64>, threshold: u64) -> String {
         Some(c) if c >= threshold => format!(
             "⚠ 上下文体检：当前会话上下文约 {c} tokens，已超 rotate 阈值 {threshold} tokens——每轮 cache_read 会按这么大上下文反复计费；建议先 `vibe-anchor goal rotate`（写 handoff + 换干净会话）或新开会话再 start。"
         ),
-        Some(c) => format!("上下文体检：当前会话上下文约 {c} tokens（rotate 阈值 {threshold}），正常。"),
+        Some(c) => {
+            format!("上下文体检：当前会话上下文约 {c} tokens（rotate 阈值 {threshold}），正常。")
+        }
     }
 }
 
 fn newest_transcript_for(dir: &Path) -> Option<PathBuf> {
     let slug = dir.to_string_lossy().replace('/', "-");
-    let pd = PathBuf::from(home_dir()).join(".claude").join("projects").join(slug);
+    let pd = PathBuf::from(home_dir())
+        .join(".claude")
+        .join("projects")
+        .join(slug);
     let rd = std::fs::read_dir(&pd).ok()?;
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for e in rd.flatten() {
@@ -3029,7 +3221,9 @@ fn transcript_path_for(dir: &Path, session_id: &str) -> Option<PathBuf> {
 /// 只做启发式：含 `/` 且带扩展名（或前缀 ./）的 token；去掉首尾标点。
 pub fn extract_paths(note: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for raw in note.split(|c: char| c.is_whitespace() || "，。、；：！？（）()「」【】`\"'".contains(c)) {
+    for raw in
+        note.split(|c: char| c.is_whitespace() || "，。、；：！？（）()「」【】`\"'".contains(c))
+    {
         // 先去掉包裹标点（保留开头的 ./ 与结尾的 .ext）
         let mut t = raw.trim_matches(|c: char| ",;!?()[]{}<>".contains(c));
         // 去掉行号后缀 `path:123` / `path:12-34`
@@ -3048,7 +3242,9 @@ pub fn extract_paths(note: &str) -> Vec<String> {
         }
         let last = t.rsplit('/').next().unwrap_or("");
         let has_ext = last.contains('.') && !last.starts_with('.') && last.len() > 2;
-        let all_digits = t.chars().all(|c| c.is_ascii_digit() || c == '/' || c == ':');
+        let all_digits = t
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '/' || c == ':');
         if has_ext && !all_digits && !out.iter().any(|x| x == t) {
             out.push(t.to_string());
         }
@@ -3113,7 +3309,10 @@ fn cmd_evidence(dir: &Path, rest: &[String]) -> Result<i32, String> {
     for (criterion, parts) in &groups {
         let note = parts.join(" ").trim().to_string();
         if note.is_empty() {
-            return Err("用法：vibe-anchor goal evidence --criterion N \"证据说明\"（每组必须带说明）".into());
+            return Err(
+                "用法：vibe-anchor goal evidence --criterion N \"证据说明\"（每组必须带说明）"
+                    .into(),
+            );
         }
         if *criterion > st.tasks[idx].criteria.len() && !st.tasks[idx].criteria.is_empty() {
             return Err(format!(
@@ -3187,15 +3386,12 @@ pub fn task_evidence_errors(t: &Task, dir: &Path) -> Vec<String> {
     }
     if !t.criteria.is_empty() {
         for n in 1..=t.criteria.len() {
-            let ok = t
-                .evidence
-                .iter()
-                .filter(|e| e.criterion == n)
-                .any(|e| evidence_quality(&e.note).is_ok() && evidence_has_anchor(&e.note, dir));
+            let ok =
+                t.evidence.iter().filter(|e| e.criterion == n).any(|e| {
+                    evidence_quality(&e.note).is_ok() && evidence_has_anchor(&e.note, dir)
+                });
             if !ok {
-                errs.push(format!(
-                    "c{n} 没有通过质量/锚点/去重校验的有效证据"
-                ));
+                errs.push(format!("c{n} 没有通过质量/锚点/去重校验的有效证据"));
             }
         }
     }
@@ -3280,7 +3476,9 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
     // 阶段门控：有 phases 的任务必须全部 passed/skipped 才能 achieve
     if !phases_done(&st.tasks[idx]) {
         let t = &st.tasks[idx];
-        let cur = current_phase_index(t).map(|i| t.phases[i].name.clone()).unwrap_or_default();
+        let cur = current_phase_index(t)
+            .map(|i| t.phases[i].name.clone())
+            .unwrap_or_default();
         return Err(format!(
             "任务 {} 不能标记完成：阶段还没走完（{}）。当前阶段：{} — {}；完成后 `vibe-anchor goal phase next`。",
             t.id,
@@ -3319,7 +3517,9 @@ fn cmd_achieve(dir: &Path, rest: &[String]) -> Result<i32, String> {
         };
         let strict_note = if gate_for(t) == GateTier::Strict
             && (t.phases.iter().any(|p| p.status_eff() == "skipped")
-                || t.phases.iter().any(|p| p.name == "regression" && p.status_eff() != "passed"))
+                || t.phases
+                    .iter()
+                    .any(|p| p.name == "regression" && p.status_eff() != "passed"))
         {
             "\n另外该任务处于 strict 门控（kind/risk）：所有阶段必须真正 passed、不许 skipped，regression 阶段必须通过。".to_string()
         } else {
@@ -3414,9 +3614,12 @@ fn cmd_finish(dir: &Path, rest: &[String]) -> Result<i32, String> {
         while st.tasks[idx].validate_passes < need {
             guard += 1;
             if guard > 16 {
-                return Err(format!("finish：validate 连续通过轮数异常（>{guard}），已中止"));
+                return Err(format!(
+                    "finish：validate 连续通过轮数异常（>{guard}），已中止"
+                ));
             }
-            let (outcome, summary) = apply_validate_run(&mut st.tasks[idx], dir, &validate, now_secs());
+            let (outcome, summary) =
+                apply_validate_run(&mut st.tasks[idx], dir, &validate, now_secs());
             let passes_now = st.tasks[idx].validate_passes;
             match outcome {
                 "recorded-c1" => push_history(
@@ -3437,7 +3640,11 @@ fn cmd_finish(dir: &Path, rest: &[String]) -> Result<i32, String> {
             // 每跑一轮都落盘，避免中途崩溃丢计数
             save_state(dir, &st)?;
         }
-        println!("validate 连续通过 {}/{} 轮 ✓", st.tasks[idx].validate_passes.min(need * 10), need);
+        println!(
+            "validate 连续通过 {}/{} 轮 ✓",
+            st.tasks[idx].validate_passes.min(need * 10),
+            need
+        );
     }
 
     // ② 剩余阶段自动通过（保持每阶段门控；review 缺产物时自动生成）
@@ -3458,7 +3665,11 @@ fn cmd_finish(dir: &Path, rest: &[String]) -> Result<i32, String> {
                 let content = render_review(&st, &cur_clone, dir, &note, now);
                 write_atomic(&rp, &content)?;
                 auto_review = true;
-                push_history(&mut st, "review", &format!("{tid}: （auto）goal finish 自动生成审查产物"));
+                push_history(
+                    &mut st,
+                    "review",
+                    &format!("{tid}: （auto）goal finish 自动生成审查产物"),
+                );
             }
         }
         if let Some(msg) = phase_gate_check(&st.tasks[idx], &cur_name, &tid, dir, &note) {
@@ -3475,7 +3686,10 @@ fn cmd_finish(dir: &Path, rest: &[String]) -> Result<i32, String> {
         push_history(
             &mut st,
             "phase-passed",
-            &format!("{tid} {cur_name} -> {}", next.clone().unwrap_or_else(|| "done".into())),
+            &format!(
+                "{tid} {cur_name} -> {}",
+                next.clone().unwrap_or_else(|| "done".into())
+            ),
         );
         phase_done.push(cur_name);
     }
@@ -3502,7 +3716,11 @@ fn cmd_finish(dir: &Path, rest: &[String]) -> Result<i32, String> {
         return Err(format!(
             "finish：任务 {} 还不能完成，缺少验收标准证据：{}",
             t.id,
-            if missing.is_empty() { "需要至少一条证据".to_string() } else { missing.join("；") }
+            if missing.is_empty() {
+                "需要至少一条证据".to_string()
+            } else {
+                missing.join("；")
+            }
         ));
     }
     let done_id = st.tasks[idx].id.clone();
@@ -3511,7 +3729,11 @@ fn cmd_finish(dir: &Path, rest: &[String]) -> Result<i32, String> {
     println!(
         "阶段全部通过（{}）{}；任务 {} 已完成 ✓",
         phase_done.join(" → "),
-        if auto_review { "，review 产物已自动生成" } else { "" },
+        if auto_review {
+            "，review 产物已自动生成"
+        } else {
+            ""
+        },
         done_id
     );
     let next = advance_cursor(&mut st);
@@ -3598,7 +3820,9 @@ pub fn pause_for_human(dir: &Path, session: &str) -> Option<String> {
 
 /// 最后一个客户端离开：若 goal 是「因为人类接管」而暂停的，自动恢复 pursuing。
 pub fn resume_if_human(dir: &Path) -> bool {
-    let Ok(lock) = flock_goal(dir) else { return false };
+    let Ok(lock) = flock_goal(dir) else {
+        return false;
+    };
     let mut st = match load_state(dir) {
         Some(s) => s,
         None => return false,
@@ -3635,14 +3859,14 @@ fn cmd_rotate(dir: &Path, rest: &[String]) -> Result<i32, String> {
         tmux.list_panes()
             .into_iter()
             .find(|p| crate::commands::dir_of(p) == dir_s && p.is_managed() && !p.pane_dead)
-            .ok_or(
-                "找不到该目录的托管会话；用 `vibe-anchor new` 先建一个，或 --session 指定。",
-            )?
+            .ok_or("找不到该目录的托管会话；用 `vibe-anchor new` 先建一个，或 --session 指定。")?
     } else {
         let name = session.unwrap();
         // 指定了 --session：必须校验该会话确实属于目标目录（@va_dir），
         // 否则一个项目里敲的 rotate 会把另一个项目的会话 kill 重建掉（跨项目串台）。
-        let p = tmux.find_session(&name).ok_or(format!("找不到会话 {name}"))?;
+        let p = tmux
+            .find_session(&name)
+            .ok_or(format!("找不到会话 {name}"))?;
         if !p.va_dir.is_empty() && crate::commands::dir_of(&p) != dir_s {
             return Err(format!(
                 "会话 {name} 属于目录 {}，与当前 goal 目录 {dir_s} 不一致；拒绝 rotate（跨项目保护）",
@@ -3655,7 +3879,10 @@ fn cmd_rotate(dir: &Path, rest: &[String]) -> Result<i32, String> {
         crate::events::log_with(
             "goal.rotate_blocked",
             &target.session,
-            &format!("rotate 被拒：attached={} mode={}", target.attached_count, target.va_mode),
+            &format!(
+                "rotate 被拒：attached={} mode={}",
+                target.attached_count, target.va_mode
+            ),
             serde_json::json!({"attached": target.attached_count, "mode": target.va_mode}),
         );
         return Err(format!(
@@ -3758,8 +3985,16 @@ fn rebuild_session_mode(
                     p.va_launcher_cmd.clone()
                 },
                 args: vec![],
-                mode: if p.va_mode.is_empty() { "auto".into() } else { p.va_mode.clone() },
-                created_at: if p.va_created > 0 { p.va_created } else { p.created },
+                mode: if p.va_mode.is_empty() {
+                    "auto".into()
+                } else {
+                    p.va_mode.clone()
+                },
+                created_at: if p.va_created > 0 {
+                    p.va_created
+                } else {
+                    p.created
+                },
                 last_activity: String::new(),
                 last_attached_at: 0,
                 active_secs: 0,
@@ -3792,7 +4027,10 @@ fn rebuild_from_rec(
     crate::events::log_with(
         "session.rebuild_kill",
         session,
-        &format!("kill_session for rebuild session={} fresh={} dir={}", session, fresh, rec.dir),
+        &format!(
+            "kill_session for rebuild session={} fresh={} dir={}",
+            session, fresh, rec.dir
+        ),
         serde_json::json!({"fresh": fresh, "dir": rec.dir}),
     );
     tmux.kill_session(session).ok();
@@ -3854,7 +4092,9 @@ fn rotate_session_quiet(
     quiet: bool,
 ) -> Result<i32, String> {
     // 整段 rotate 锁住项目 state：写 handoff/归档/清基线/重建间隙别的进程不能改 state。
-    with_project_lock(dir, || rotate_session_quiet_locked(dir, st, session, cfg, quiet))
+    with_project_lock(dir, || {
+        rotate_session_quiet_locked(dir, st, session, cfg, quiet)
+    })
 }
 
 fn rotate_session_quiet_locked(
@@ -3885,7 +4125,10 @@ fn rotate_session_quiet_locked(
         "rotate session {session}（handoff.md；旧 transcript {}；新会话不带 --continue）",
         archived
             .as_ref()
-            .map(|p| p.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_default())
+            .map(|p| p
+                .file_name()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default())
             .unwrap_or_else(|| "无".into())
     );
     push_history(st, "rotate", &note);
@@ -3907,7 +4150,11 @@ fn rotate_session_quiet_locked(
     crate::events::log_with(
         "goal.rotate",
         session,
-        &format!("rotate goal dir={} handoff={}", dir.display(), handoff.display()),
+        &format!(
+            "rotate goal dir={} handoff={}",
+            dir.display(),
+            handoff.display()
+        ),
         serde_json::json!({"dir": dir.to_string_lossy()}),
     );
     rebuild_session_mode(session, cfg, true).map_err(|e| {
@@ -4084,11 +4331,14 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                                     let _ = update_state(dir_p, |s| record_action_success(s));
                                     (
                                         "rebuilt",
-                                        "会话已死：已自动重建（同 key，--continue 续跑）".to_string(),
+                                        "会话已死：已自动重建（同 key，--continue 续跑）"
+                                            .to_string(),
                                     )
                                 }
                                 Err(e) => {
-                                    let _ = update_state(dir_p, |s| { record_action_failure(s, &e, now); });
+                                    let _ = update_state(dir_p, |s| {
+                                        record_action_failure(s, &e, now);
+                                    });
                                     ("dead", format!("会话已死且自动重建失败：{e}"))
                                 }
                             }
@@ -4122,41 +4372,47 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                         // 人类正接管（hold）或正连着终端：不自动 rotate 重建（会 kill 掉
                         // 用户正在聊的会话）、也不往终端里灌续跑指令抢输入。
                         ("ok", format!("{}（人工接管中，不打扰）", st.state.label()))
-                    } else if matches!(st.state, crate::status::State::Idle) && need_rotate && auto {
-                            if action_in_backoff(&g, now) {
-                                (
-                                    "ok",
-                                    format!(
-                                        "rotate 失败重试退避中（失败 {} 次，剩余 {}s）：{}",
-                                        g.action_fail_count,
-                                        (g.action_retry_after - now).max(0),
-                                        g.last_action_error
-                                    ),
-                                )
-                            } else {
+                    } else if matches!(st.state, crate::status::State::Idle) && need_rotate && auto
+                    {
+                        if action_in_backoff(&g, now) {
+                            (
+                                "ok",
+                                format!(
+                                    "rotate 失败重试退避中（失败 {} 次，剩余 {}s）：{}",
+                                    g.action_fail_count,
+                                    (g.action_retry_after - now).max(0),
+                                    g.last_action_error
+                                ),
+                            )
+                        } else {
                             // 上下文超阈值且会话空闲：自动 rotate（换新会话继续同一 goal）
                             let mut g2 = g.clone();
                             match rotate_session_quiet(dir_p, &mut g2, &rec.session, &cfg, true) {
                                 Ok(_) => {
                                     let _ = update_state(dir_p, |s| record_action_success(s));
-                                    ("rotated",
-                                    format!(
-                                        "transcript {} MiB 超阈值且 idle {age}s：已自动 rotate",
-                                        transcript_bytes / (1024 * 1024)
-                                    ))
+                                    (
+                                        "rotated",
+                                        format!(
+                                            "transcript {} MiB 超阈值且 idle {age}s：已自动 rotate",
+                                            transcript_bytes / (1024 * 1024)
+                                        ),
+                                    )
                                 }
                                 Err(e) => {
-                                    let _ = update_state(dir_p, |s| { record_action_failure(s, &e, now); });
+                                    let _ = update_state(dir_p, |s| {
+                                        record_action_failure(s, &e, now);
+                                    });
                                     ("rotate-failed", format!("自动 rotate 失败：{e}"))
                                 }
                             }
-                            }
+                        }
                     } else if matches!(st.state, crate::status::State::Idle) && age >= stall {
                         if let Some(prompt) = watchdog_prompt(dir_p) {
                             // 去重/退避：同一 (kind,digest) 窗口内不重复投递；nudge 间隔随
                             // 停滞轮数拉长（turns_since_progress 越大，灌得越稀），避免刷屏。
                             let digest = delivery_digest(&prompt);
-                            let eff_stall = stall.saturating_add(nudge_backoff_extra_secs(g.turns_since_progress));
+                            let eff_stall = stall
+                                .saturating_add(nudge_backoff_extra_secs(g.turns_since_progress));
                             if !delivery_allowed(&g, "nudge", &digest, now) {
                                 (
                                     "ok",
@@ -4175,12 +4431,16 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                                     push_history(
                                         g3,
                                         "auto-paused",
-                                        &format!("watchdog: 连续 {cnt} 次无进展 nudge（上限 {limit}），自动暂停"),
+                                        &format!(
+                                            "watchdog: 连续 {cnt} 次无进展 nudge（上限 {limit}），自动暂停"
+                                        ),
                                     );
                                 });
                                 (
                                     "auto-paused",
-                                    format!("连续 {cnt} 次无进展 nudge（上限 {limit}），已自动暂停（paused_by=nudge-stalled）"),
+                                    format!(
+                                        "连续 {cnt} 次无进展 nudge（上限 {limit}），已自动暂停（paused_by=nudge-stalled）"
+                                    ),
                                 )
                             } else if age < eff_stall {
                                 (
@@ -4196,7 +4456,8 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                                 let _ = tmux.send_enter(&rec.session);
                                 let _ = update_state(dir_p, |g3| {
                                     record_delivery(g3, "nudge", &digest, now);
-                                    g3.nudge_no_progress_count = g3.nudge_no_progress_count.saturating_add(1);
+                                    g3.nudge_no_progress_count =
+                                        g3.nudge_no_progress_count.saturating_add(1);
                                 });
                                 (
                                     "nudged",
@@ -4237,7 +4498,9 @@ fn cmd_watchdog(dir: &Path, rest: &[String]) -> Result<i32, String> {
                                     )
                                 }
                                 Err(e) => {
-                                    let _ = update_state(dir_p, |s| { record_action_failure(s, &e, now); });
+                                    let _ = update_state(dir_p, |s| {
+                                        record_action_failure(s, &e, now);
+                                    });
                                     ("missing", format!("会话缺失且自动重建失败：{e}"))
                                 }
                             }
@@ -4327,7 +4590,11 @@ fn cmd_phase(dir: &Path, rest: &[String]) -> Result<i32, String> {
             for (k, name) in template.iter().enumerate() {
                 st.tasks[idx].phases.push(Phase {
                     name: (*name).to_string(),
-                    status: if k == 0 { "active".into() } else { "pending".into() },
+                    status: if k == 0 {
+                        "active".into()
+                    } else {
+                        "pending".into()
+                    },
                     note: String::new(),
                     ts: now,
                 });
@@ -4343,13 +4610,22 @@ fn cmd_phase(dir: &Path, rest: &[String]) -> Result<i32, String> {
             );
             return Ok(0);
         }
-        println!("任务 {tid} 没有阶段（老任务/未指定 --phases/--methodology）。用 `goal phase next` 补一套标准阶段。");
+        println!(
+            "任务 {tid} 没有阶段（老任务/未指定 --phases/--methodology）。用 `goal phase next` 补一套标准阶段。"
+        );
         return Ok(0);
     }
     match sub {
         "list" => {
             let t = &st.tasks[idx];
-            println!("任务 {tid}（{}）阶段：", if t.methodology.is_empty() { "未命名" } else { &t.methodology });
+            println!(
+                "任务 {tid}（{}）阶段：",
+                if t.methodology.is_empty() {
+                    "未命名"
+                } else {
+                    &t.methodology
+                }
+            );
             for (i, p) in t.phases.iter().enumerate() {
                 let mark = match p.status_eff() {
                     "passed" => "✓",
@@ -4370,7 +4646,13 @@ fn cmd_phase(dir: &Path, rest: &[String]) -> Result<i32, String> {
                 );
             }
             if let Some(i) = current_phase_index(t) {
-                println!("当前阶段 {}/{}：{} — {}", i + 1, t.phases.len(), t.phases[i].name, phase_requirement(&t.phases[i].name));
+                println!(
+                    "当前阶段 {}/{}：{} — {}",
+                    i + 1,
+                    t.phases.len(),
+                    t.phases[i].name,
+                    phase_requirement(&t.phases[i].name)
+                );
             } else {
                 println!("所有阶段已完成（可以 `goal achieve`）");
             }
@@ -4410,10 +4692,15 @@ fn cmd_phase(dir: &Path, rest: &[String]) -> Result<i32, String> {
                             let content = render_review(&st, &cur_clone, dir, &note, now);
                             write_atomic(&rp, &content)?;
                             auto_review = true;
-                            push_history(&mut st, "review", &format!("{tid}: （auto）phase next --all 自动生成审查产物"));
+                            push_history(
+                                &mut st,
+                                "review",
+                                &format!("{tid}: （auto）phase next --all 自动生成审查产物"),
+                            );
                         }
                     }
-                    if let Some(msg) = phase_gate_check(&st.tasks[idx], &cur_name, &tid, dir, &note) {
+                    if let Some(msg) = phase_gate_check(&st.tasks[idx], &cur_name, &tid, dir, &note)
+                    {
                         return Err(format!("阶段 {cur_name} 门控未通过：{msg}"));
                     }
                     let note_final = if note.is_empty() {
@@ -4426,7 +4713,10 @@ fn cmd_phase(dir: &Path, rest: &[String]) -> Result<i32, String> {
                     push_history(
                         &mut st,
                         "phase-passed",
-                        &format!("{tid} {cur_name} -> {}", next.clone().unwrap_or_else(|| "done".into())),
+                        &format!(
+                            "{tid} {cur_name} -> {}",
+                            next.clone().unwrap_or_else(|| "done".into())
+                        ),
                     );
                     done.push(cur_name.clone());
                 }
@@ -4434,9 +4724,15 @@ fn cmd_phase(dir: &Path, rest: &[String]) -> Result<i32, String> {
                 println!(
                     "任务 {tid} 阶段全部通过 ✓（{}）；{}",
                     done.join(" → "),
-                    if auto_review { "review 产物已自动生成；" } else { "" }
+                    if auto_review {
+                        "review 产物已自动生成；"
+                    } else {
+                        ""
+                    }
                 );
-                println!("全部阶段完成，可以 `vibe-anchor goal achieve`（或 `vibe-anchor goal finish` 一站式收尾）。");
+                println!(
+                    "全部阶段完成，可以 `vibe-anchor goal achieve`（或 `vibe-anchor goal finish` 一站式收尾）。"
+                );
                 return Ok(0);
             }
             let cur = current_phase_index(&st.tasks[idx]).ok_or("所有阶段已完成")?;
@@ -4454,14 +4750,23 @@ fn cmd_phase(dir: &Path, rest: &[String]) -> Result<i32, String> {
             };
             let next = phase_advance(&mut st.tasks[idx], &note_final, now);
             mark_progress(&mut st);
-            push_history(&mut st, "phase-passed", &format!("{tid} {cur_name} -> {}", next.clone().unwrap_or_else(|| "done".into())));
+            push_history(
+                &mut st,
+                "phase-passed",
+                &format!(
+                    "{tid} {cur_name} -> {}",
+                    next.clone().unwrap_or_else(|| "done".into())
+                ),
+            );
             save_state(dir, &st)?;
             match next {
                 Some(n) => println!(
                     "阶段 {cur_name} 已通过 ✓；下一阶段：{n} — {}（`vibe-anchor goal phase next` 通过）",
                     phase_requirement(&n)
                 ),
-                None => println!("阶段 {cur_name} 已通过 ✓；全部阶段完成，可以 `vibe-anchor goal achieve`。"),
+                None => println!(
+                    "阶段 {cur_name} 已通过 ✓；全部阶段完成，可以 `vibe-anchor goal achieve`。"
+                ),
             }
             Ok(0)
         }
@@ -4499,17 +4804,28 @@ fn cmd_phase(dir: &Path, rest: &[String]) -> Result<i32, String> {
             }
             let next = phase_skip(&mut st.tasks[idx], &reason, now)?;
             mark_progress(&mut st);
-            push_history(&mut st, "phase-skipped", &format!("{tid} {cur_name}: {reason}"));
+            push_history(
+                &mut st,
+                "phase-skipped",
+                &format!("{tid} {cur_name}: {reason}"),
+            );
             save_state(dir, &st)?;
             match next {
-                Some(n) => println!("阶段 {cur_name} 已跳过（{reason}）；下一阶段：{n} — {}", phase_requirement(&n)),
+                Some(n) => println!(
+                    "阶段 {cur_name} 已跳过（{reason}）；下一阶段：{n} — {}",
+                    phase_requirement(&n)
+                ),
                 None => println!("阶段 {cur_name} 已跳过；全部阶段完成（可以 `goal achieve`）。"),
             }
             Ok(0)
         }
         "reset" => {
             for (k, p) in st.tasks[idx].phases.iter_mut().enumerate() {
-                p.status = if k == 0 { "active".into() } else { "pending".into() };
+                p.status = if k == 0 {
+                    "active".into()
+                } else {
+                    "pending".into()
+                };
                 p.note.clear();
                 p.ts = now;
             }
@@ -4534,7 +4850,13 @@ fn phase_may_skip(t: &Task, phase: &str) -> bool {
 /// - `review`：必须有审查产物 `.vibe-anchor/goal/review-<task>.md`（由 `goal review` 生成），
 ///   或在 `phase next` 时给出非空说明（说明查了什么）；
 /// - `verify`：该任务必须有 validate 且最近连续通过 ≥1 轮（没有 validate 的任务不设此门）。
-fn phase_gate_check(t: &Task, phase: &str, task_id: &str, dir: &Path, note: &str) -> Option<String> {
+fn phase_gate_check(
+    t: &Task,
+    phase: &str,
+    task_id: &str,
+    dir: &Path,
+    note: &str,
+) -> Option<String> {
     match phase {
         "review" => {
             let p = goal_dir(dir).join(format!("review-{task_id}.md"));
@@ -4593,7 +4915,11 @@ pub(crate) fn worktree_fingerprint(dir: &Path) -> Option<String> {
         }
         Some(String::from_utf8_lossy(&out.stdout).to_string())
     };
-    if run(&["rev-parse", "--is-inside-work-tree"]).as_deref().map(str::trim) != Some("true") {
+    if run(&["rev-parse", "--is-inside-work-tree"])
+        .as_deref()
+        .map(str::trim)
+        != Some("true")
+    {
         return None;
     }
     let mut buf = String::new();
@@ -4749,10 +5075,30 @@ fn git_diff_summary(dir: &Path) -> String {
 /// 审查清单（正确性/边界/回归/测试/证据），与任务验收标准绑定。
 pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64) -> String {
     let mut out = String::new();
-    out.push_str(&format!("# 审查记录：{} {}（{}）\n\n", t.id, t.title, crate::util::fmt_time(now)));
-    out.push_str(&format!("- 方法论：{}；kind={} risk={} → gate={}\n", if t.methodology.is_empty() { "未命名" } else { &t.methodology }, task_kind(t), task_risk(t), gate_for(t).label()));
+    out.push_str(&format!(
+        "# 审查记录：{} {}（{}）\n\n",
+        t.id,
+        t.title,
+        crate::util::fmt_time(now)
+    ));
+    out.push_str(&format!(
+        "- 方法论：{}；kind={} risk={} → gate={}\n",
+        if t.methodology.is_empty() {
+            "未命名"
+        } else {
+            &t.methodology
+        },
+        task_kind(t),
+        task_risk(t),
+        gate_for(t).label()
+    ));
     if let Some(i) = current_phase_index(t) {
-        out.push_str(&format!("- 当前阶段：{}（{}/{}）\n", t.phases[i].name, i + 1, t.phases.len()));
+        out.push_str(&format!(
+            "- 当前阶段：{}（{}/{}）\n",
+            t.phases[i].name,
+            i + 1,
+            t.phases.len()
+        ));
     }
     if !note.trim().is_empty() {
         out.push_str(&format!("- 审查结论：{}\n", note.trim()));
@@ -4781,10 +5127,23 @@ pub fn render_review(st: &GoalState, t: &Task, dir: &Path, note: &str, now: i64)
     } else {
         for (i, c) in t.criteria.iter().enumerate() {
             let n = i + 1;
-            let evs: Vec<&str> = t.evidence.iter().filter(|e| e.criterion == n).map(|e| e.note.as_str()).collect();
-            out.push_str(&format!("- [{}] #{} {}\n", if evs.is_empty() { " " } else { "x" }, n, c));
+            let evs: Vec<&str> = t
+                .evidence
+                .iter()
+                .filter(|e| e.criterion == n)
+                .map(|e| e.note.as_str())
+                .collect();
+            out.push_str(&format!(
+                "- [{}] #{} {}\n",
+                if evs.is_empty() { " " } else { "x" },
+                n,
+                c
+            ));
             for e in evs {
-                out.push_str(&format!("  - 证据：{}\n", e.chars().take(300).collect::<String>()));
+                out.push_str(&format!(
+                    "  - 证据：{}\n",
+                    e.chars().take(300).collect::<String>()
+                ));
             }
         }
     }
@@ -4798,7 +5157,9 @@ fn cmd_review(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let mut st = load_state(dir).ok_or("当前目录没有 goal")?;
     let idx = active_task_index(&st).ok_or("没有正在执行的任务")?;
     let tid = st.tasks[idx].id.clone();
-    let note = arg_value(rest, "--note").or_else(|| arg_value(rest, "-n")).unwrap_or_default();
+    let note = arg_value(rest, "--note")
+        .or_else(|| arg_value(rest, "-n"))
+        .unwrap_or_default();
     let now = now_secs();
     let text = render_review(&st, &st.tasks[idx], dir, &note, now);
     let p = goal_dir(dir).join(format!("review-{tid}.md"));
@@ -4829,16 +5190,40 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
     let mut out = String::new();
     out.push_str(&format!("# vibe-goal 复盘（retro）：{}\n\n", st.goal_id));
     out.push_str(&format!("- 目标：{}\n", st.mission));
-    out.push_str(&format!("- 状态：{}；耗时 {:.1} 分钟；turns {}/{}\n\n", st.lifecycle, elapsed_secs(st, now) as f64 / 60.0, st.budget.turns_used, if st.budget.turns_max == 0 { "∞".into() } else { st.budget.turns_max.to_string() }));
+    out.push_str(&format!(
+        "- 状态：{}；耗时 {:.1} 分钟；turns {}/{}\n\n",
+        st.lifecycle,
+        elapsed_secs(st, now) as f64 / 60.0,
+        st.budget.turns_used,
+        if st.budget.turns_max == 0 {
+            "∞".into()
+        } else {
+            st.budget.turns_max.to_string()
+        }
+    ));
     let done: Vec<&Task> = st.tasks.iter().filter(|t| t.status == "achieved").collect();
     out.push_str("## 做了什么\n\n");
     if done.is_empty() {
         out.push_str("（还没有完成的任务）\n");
     } else {
         for t in &done {
-            out.push_str(&format!("- {} {}（{}；gate={}；阶段 {}）\n", t.id, t.title, if t.methodology.is_empty() { "未指定方法论" } else { &t.methodology }, gate_for(t).label(), render_phases_line(t)));
+            out.push_str(&format!(
+                "- {} {}（{}；gate={}；阶段 {}）\n",
+                t.id,
+                t.title,
+                if t.methodology.is_empty() {
+                    "未指定方法论"
+                } else {
+                    &t.methodology
+                },
+                gate_for(t).label(),
+                render_phases_line(t)
+            ));
             for e in t.evidence.iter().rev().take(1) {
-                out.push_str(&format!("  - 关键证据：{}\n", e.note.chars().take(240).collect::<String>()));
+                out.push_str(&format!(
+                    "  - 关键证据：{}\n",
+                    e.note.chars().take(240).collect::<String>()
+                ));
             }
         }
     }
@@ -4851,7 +5236,11 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
     }
     for h in &st.history {
         match h.event.as_str() {
-            "validate-failed" => stuck.push(format!("- validate 失败过：{}（{}）", h.note, crate::util::fmt_time(h.ts))),
+            "validate-failed" => stuck.push(format!(
+                "- validate 失败过：{}（{}）",
+                h.note,
+                crate::util::fmt_time(h.ts)
+            )),
             "auto-paused" => stuck.push(format!("- 自动暂停（长时间无进展）：{}", h.note)),
             "rotate" => stuck.push(format!("- 上下文溢出触发 rotate：{}", h.note)),
             "task-blocked" | "task-blocked(tag)" => stuck.push(format!("- 任务阻塞：{}", h.note)),
@@ -4888,12 +5277,23 @@ pub fn render_retro(st: &GoalState, now: i64) -> String {
         out.push_str(&format!("- {}\n", t));
     }
     out.push_str("\n## 方法论是否有效\n\n");
-    let with_method: Vec<&Task> = st.tasks.iter().filter(|t| !t.methodology.is_empty()).collect();
+    let with_method: Vec<&Task> = st
+        .tasks
+        .iter()
+        .filter(|t| !t.methodology.is_empty())
+        .collect();
     if with_method.is_empty() {
         out.push_str("- 本 goal 没有指定方法论；下次可给任务加 `--methodology tdd|debug|refactor|review` 让阶段门控自动引导\n");
     } else {
         for t in with_method.iter().take(10) {
-            out.push_str(&format!("- {} 用 {}（gate={}）：阶段 {}，证据 {} 条\n", t.id, t.methodology, gate_for(t).label(), render_phases_line(t), t.evidence.len()));
+            out.push_str(&format!(
+                "- {} 用 {}（gate={}）：阶段 {}，证据 {} 条\n",
+                t.id,
+                t.methodology,
+                gate_for(t).label(),
+                render_phases_line(t),
+                t.evidence.len()
+            ));
         }
     }
     out.push_str("\n## 过程统计\n\n");
@@ -4924,20 +5324,50 @@ pub fn static_verify_checks(st: &GoalState, idx: usize) -> Vec<CheckItem> {
     let t = &st.tasks[idx];
     let mut items = Vec::new();
     let push = |items: &mut Vec<CheckItem>, name: &str, pass: bool, detail: String| {
-        items.push(CheckItem { name: name.to_string(), pass, detail });
+        items.push(CheckItem {
+            name: name.to_string(),
+            pass,
+            detail,
+        });
     };
-    push(&mut items, "阶段", phases_done(t), if t.phases.is_empty() { "无阶段".into() } else { render_phases_line(t) });
+    push(
+        &mut items,
+        "阶段",
+        phases_done(t),
+        if t.phases.is_empty() {
+            "无阶段".into()
+        } else {
+            render_phases_line(t)
+        },
+    );
     let missing: Vec<usize> = (1..=t.criteria.len())
         .filter(|n| !t.evidence.iter().any(|e| e.criterion == *n))
         .collect();
-    let has_ev = t.criteria.is_empty() || (missing.is_empty() && t.evidence.iter().any(|e| e.criterion >= 1));
-    push(&mut items, "证据", has_ev, if t.criteria.is_empty() { "无标准".into() } else if missing.is_empty() { format!("{}/{}", t.criteria.len(), t.criteria.len()) } else { format!("缺 {:?}", missing) });
+    let has_ev = t.criteria.is_empty()
+        || (missing.is_empty() && t.evidence.iter().any(|e| e.criterion >= 1));
+    push(
+        &mut items,
+        "证据",
+        has_ev,
+        if t.criteria.is_empty() {
+            "无标准".into()
+        } else if missing.is_empty() {
+            format!("{}/{}", t.criteria.len(), t.criteria.len())
+        } else {
+            format!("缺 {:?}", missing)
+        },
+    );
     if t.validate.is_empty() {
         push(&mut items, "validate", false, "无 validate".into());
     } else if let Some(msg) = validate_rounds_gate(t) {
         push(&mut items, "validate", false, msg);
     } else {
-        push(&mut items, "validate", true, format!("{}/{} 轮", t.validate_passes, t.min_validate_rounds_eff()));
+        push(
+            &mut items,
+            "validate",
+            true,
+            format!("{}/{} 轮", t.validate_passes, t.min_validate_rounds_eff()),
+        );
     }
     if t.phases.iter().any(|p| p.name == "review") {
         let passed = t.phases.iter().any(|p| p.name == "review" && p.satisfied());
@@ -4945,8 +5375,16 @@ pub fn static_verify_checks(st: &GoalState, idx: usize) -> Vec<CheckItem> {
     }
     if gate_for(t) == GateTier::Strict {
         let skipped = t.phases.iter().any(|p| p.status_eff() == "skipped");
-        let reg_bad = t.phases.iter().any(|p| p.name == "regression" && p.status_eff() != "passed");
-        push(&mut items, "strict", !skipped && !reg_bad, "阶段全过+regression".into());
+        let reg_bad = t
+            .phases
+            .iter()
+            .any(|p| p.name == "regression" && p.status_eff() != "passed");
+        push(
+            &mut items,
+            "strict",
+            !skipped && !reg_bad,
+            "阶段全过+regression".into(),
+        );
     }
     items
 }
@@ -4984,7 +5422,12 @@ pub fn verify_checks(st: &GoalState, idx: usize, dir: &Path) -> Vec<CheckItem> {
     }
     // 2) 验收标准证据
     if t.criteria.is_empty() {
-        push(&mut items, "验收证据", false, "没有验收标准（无法核对）".into());
+        push(
+            &mut items,
+            "验收证据",
+            false,
+            "没有验收标准（无法核对）".into(),
+        );
     } else {
         let missing: Vec<usize> = (1..=t.criteria.len())
             .filter(|n| !t.evidence.iter().any(|e| e.criterion == *n))
@@ -4995,9 +5438,15 @@ pub fn verify_checks(st: &GoalState, idx: usize, dir: &Path) -> Vec<CheckItem> {
             .filter(|e| e.criterion >= 1)
             .filter_map(|e| evidence_quality(&e.note).err())
             .collect();
-        let pass = missing.is_empty() && t.evidence.iter().any(|e| e.criterion >= 1) && bad.is_empty();
+        let pass =
+            missing.is_empty() && t.evidence.iter().any(|e| e.criterion >= 1) && bad.is_empty();
         let detail = if pass {
-            format!("{}/{} 条标准都有证据（共 {} 条，质量校验通过）", t.criteria.len(), t.criteria.len(), t.evidence.len())
+            format!(
+                "{}/{} 条标准都有证据（共 {} 条，质量校验通过）",
+                t.criteria.len(),
+                t.criteria.len(),
+                t.evidence.len()
+            )
         } else {
             let mut parts = Vec::new();
             if !missing.is_empty() {
@@ -5013,10 +5462,24 @@ pub fn verify_checks(st: &GoalState, idx: usize, dir: &Path) -> Vec<CheckItem> {
         };
         push(&mut items, "验收证据", pass, detail);
         let qerrs = task_evidence_errors(t, dir);
-        let qbad = t.evidence.iter().filter(|e| e.criterion >= 1 && evidence_quality(&e.note).is_err()).count();
-        let dup = t.evidence.iter().enumerate().filter(|(i, e)| {
-            t.evidence.iter().enumerate().any(|(j, o)| j != *i && e.criterion >= 1 && evidence_fingerprint(&o.note) == evidence_fingerprint(&e.note) && !evidence_fingerprint(&e.note).is_empty())
-        }).count();
+        let qbad = t
+            .evidence
+            .iter()
+            .filter(|e| e.criterion >= 1 && evidence_quality(&e.note).is_err())
+            .count();
+        let dup = t
+            .evidence
+            .iter()
+            .enumerate()
+            .filter(|(i, e)| {
+                t.evidence.iter().enumerate().any(|(j, o)| {
+                    j != *i
+                        && e.criterion >= 1
+                        && evidence_fingerprint(&o.note) == evidence_fingerprint(&e.note)
+                        && !evidence_fingerprint(&e.note).is_empty()
+                })
+            })
+            .count();
         push(
             &mut items,
             "证据质量/去重",
@@ -5024,7 +5487,12 @@ pub fn verify_checks(st: &GoalState, idx: usize, dir: &Path) -> Vec<CheckItem> {
             if qerrs.is_empty() {
                 format!("{} 条证据锚点/质量/去重均通过", t.evidence.len())
             } else {
-                format!("质量不合格 {} 条，疑似重复 {} 条：{}", qbad, dup, qerrs.join("；"))
+                format!(
+                    "质量不合格 {} 条，疑似重复 {} 条：{}",
+                    qbad,
+                    dup,
+                    qerrs.join("；")
+                )
             },
         );
     }
@@ -5040,8 +5508,18 @@ pub fn verify_checks(st: &GoalState, idx: usize, dir: &Path) -> Vec<CheckItem> {
             true,
             format!(
                 "`{}` 连续通过 {}/{} 轮{}",
-                t.validate, t.validate_passes, t.min_validate_rounds_eff(),
-                if t.validate_fail_count > 0 { format!("（失败重试 {} 次，退避剩余 {}s）", t.validate_fail_count, validate_backoff_remaining(t, now_secs())) } else { String::new() }
+                t.validate,
+                t.validate_passes,
+                t.min_validate_rounds_eff(),
+                if t.validate_fail_count > 0 {
+                    format!(
+                        "（失败重试 {} 次，退避剩余 {}s）",
+                        t.validate_fail_count,
+                        validate_backoff_remaining(t, now_secs())
+                    )
+                } else {
+                    String::new()
+                }
             ),
         );
     }
@@ -5051,9 +5529,18 @@ pub fn verify_checks(st: &GoalState, idx: usize, dir: &Path) -> Vec<CheckItem> {
         let rs = review_state_for(dir, t, &t.id);
         let (pass, detail) = match rs {
             ReviewState::Fresh => (true, "review 产物存在且新鲜".to_string()),
-            ReviewState::Missing => (false, "缺少 review-<task>.md（跑 `goal review`）".to_string()),
-            ReviewState::Stale => (false, "review 产物已过期（review 后工作区又改过，需重新 review）".to_string()),
-            ReviewState::Legacy => (true, "review 产物存在（非 git 目录，无法比对指纹）".to_string()),
+            ReviewState::Missing => (
+                false,
+                "缺少 review-<task>.md（跑 `goal review`）".to_string(),
+            ),
+            ReviewState::Stale => (
+                false,
+                "review 产物已过期（review 后工作区又改过，需重新 review）".to_string(),
+            ),
+            ReviewState::Legacy => (
+                true,
+                "review 产物存在（非 git 目录，无法比对指纹）".to_string(),
+            ),
         };
         push(&mut items, "审查产物", pass, detail);
     }
@@ -5171,7 +5658,11 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
             kind: task_kind(t),
             risk: task_risk(t),
             gate: gate_for(t).label().to_string(),
-            methodology: if t.methodology.is_empty() { "—".into() } else { t.methodology.clone() },
+            methodology: if t.methodology.is_empty() {
+                "—".into()
+            } else {
+                t.methodology.clone()
+            },
             phases_passed: t.phases.iter().filter(|p| p.satisfied()).count(),
             phases_total: t.phases.len(),
             evidence: t.evidence.len(),
@@ -5182,8 +5673,18 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
             block_reason: t.block_reason.clone(),
         })
         .collect();
-    let auto_ah: Vec<String> = st.tasks.iter().filter(|t| t.status == "achieved" && t.auto_achieved).map(|t| t.id.clone()).collect();
-    let human_ah: Vec<String> = st.tasks.iter().filter(|t| t.status == "achieved" && !t.auto_achieved).map(|t| t.id.clone()).collect();
+    let auto_ah: Vec<String> = st
+        .tasks
+        .iter()
+        .filter(|t| t.status == "achieved" && t.auto_achieved)
+        .map(|t| t.id.clone())
+        .collect();
+    let human_ah: Vec<String> = st
+        .tasks
+        .iter()
+        .filter(|t| t.status == "achieved" && !t.auto_achieved)
+        .map(|t| t.id.clone())
+        .collect();
     let evidence_total = st.tasks.iter().map(|t| t.evidence.len()).sum();
     let validate_failed_total = counts.get("validate-failed").copied().unwrap_or(0);
     let rotate_total = counts.get("rotate").copied().unwrap_or(0);
@@ -5202,22 +5703,41 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
             if evidence_quality(&e.note).is_ok() {
                 q_ok += 1;
             }
-            if e.auto { auto_ev += 1; } else { human_ev += 1; }
+            if e.auto {
+                auto_ev += 1;
+            } else {
+                human_ev += 1;
+            }
             let fp = evidence_fingerprint(&e.note);
             if !fp.is_empty() && !fps.insert(fp) {
                 dup_total += 1;
             }
         }
         for n in 1..=t.criteria.len() {
-            if t.evidence.iter().any(|e| e.criterion == n && evidence_quality(&e.note).is_ok()) {
+            if t.evidence
+                .iter()
+                .any(|e| e.criterion == n && evidence_quality(&e.note).is_ok())
+            {
                 valid_cov += 1;
             }
         }
     }
-    let evidence_quality_pct = if evidence_total == 0 { 100 } else { (q_ok as u64 * 100) / evidence_total as u64 };
+    let evidence_quality_pct = if evidence_total == 0 {
+        100
+    } else {
+        (q_ok as u64 * 100) / evidence_total as u64
+    };
     let achieved_tasks = st.tasks.iter().filter(|t| t.status == "achieved").count();
-    let tokens_per_evidence = if evidence_total == 0 { 0 } else { b.tokens_used / evidence_total as u64 };
-    let tokens_per_task = if achieved_tasks == 0 { 0 } else { b.tokens_used / achieved_tasks as u64 };
+    let tokens_per_evidence = if evidence_total == 0 {
+        0
+    } else {
+        b.tokens_used / evidence_total as u64
+    };
+    let tokens_per_task = if achieved_tasks == 0 {
+        0
+    } else {
+        b.tokens_used / achieved_tasks as u64
+    };
     GoalAudit {
         tokens_per_evidence,
         tokens_per_task,
@@ -5235,9 +5755,21 @@ pub fn build_audit(st: &GoalState, now: i64) -> GoalAudit {
         goal_id: st.goal_id.clone(),
         lifecycle: st.lifecycle.clone(),
         generated_at: now,
-        turns: AxisAudit { used: b.turns_used, max: b.turns_max, pct: pt },
-        tokens: AxisAudit { used: b.tokens_used, max: b.tokens_max, pct: pk },
-        minutes: AxisAudit { used: elapsed_secs(st, now).max(0) as u64 / 60, max: b.minutes_max, pct: pm },
+        turns: AxisAudit {
+            used: b.turns_used,
+            max: b.turns_max,
+            pct: pt,
+        },
+        tokens: AxisAudit {
+            used: b.tokens_used,
+            max: b.tokens_max,
+            pct: pk,
+        },
+        minutes: AxisAudit {
+            used: elapsed_secs(st, now).max(0) as u64 / 60,
+            max: b.minutes_max,
+            pct: pm,
+        },
         tasks,
         counts,
         auto_achieved_tasks: auto_ah,
@@ -5254,13 +5786,24 @@ pub fn render_audit(a: &GoalAudit) -> String {
         format!(
             "{name}: {}/{}（{}）",
             x.used,
-            if x.max == 0 { "∞".to_string() } else { x.max.to_string() },
-            x.pct.map(|p| format!("{p}%")).unwrap_or_else(|| "不限".into())
+            if x.max == 0 {
+                "∞".to_string()
+            } else {
+                x.max.to_string()
+            },
+            x.pct
+                .map(|p| format!("{p}%"))
+                .unwrap_or_else(|| "不限".into())
         )
     };
     let mut out = String::new();
     out.push_str(&format!("goal audit：{}（{}）\n", a.goal_id, a.lifecycle));
-    out.push_str(&format!("  {}\n  {}\n  {}\n", axis("turns", &a.turns), axis("tokens", &a.tokens), axis("minutes", &a.minutes)));
+    out.push_str(&format!(
+        "  {}\n  {}\n  {}\n",
+        axis("turns", &a.turns),
+        axis("tokens", &a.tokens),
+        axis("minutes", &a.minutes)
+    ));
     out.push_str(&format!(
         "  统计：evidence {} 条；validate 失败 {} 次；rotate {} 次；连续无进展 {} 轮；auto-achieved {:?}；人工 achieve {:?}\n",
         a.evidence_total, a.validate_failed_total, a.rotate_total, a.stall_warn_total, a.auto_achieved_tasks, a.human_achieved_tasks
@@ -5278,11 +5821,34 @@ pub fn render_audit(a: &GoalAudit) -> String {
     for t in &a.tasks {
         out.push_str(&format!(
             "  - {} {} [{}] {}/{}[{}] {} 阶段 {}/{} 证据 {} validate {}/{}{} {}\n",
-            t.id, t.title, t.status, t.kind, t.risk, t.gate,
-            if t.methodology == "—" { "" } else { &t.methodology },
-            t.phases_passed, t.phases_total, t.evidence, t.validate_passes, t.min_validate_rounds,
-            if t.validate_fail_count > 0 { format!("({} 次失败)", t.validate_fail_count) } else { String::new() },
-            if t.auto_achieved { "auto" } else if t.status == "achieved" { "human" } else { "" }
+            t.id,
+            t.title,
+            t.status,
+            t.kind,
+            t.risk,
+            t.gate,
+            if t.methodology == "—" {
+                ""
+            } else {
+                &t.methodology
+            },
+            t.phases_passed,
+            t.phases_total,
+            t.evidence,
+            t.validate_passes,
+            t.min_validate_rounds,
+            if t.validate_fail_count > 0 {
+                format!("({} 次失败)", t.validate_fail_count)
+            } else {
+                String::new()
+            },
+            if t.auto_achieved {
+                "auto"
+            } else if t.status == "achieved" {
+                "human"
+            } else {
+                ""
+            }
         ));
     }
     out
@@ -5360,7 +5926,11 @@ fn insight_from_state(dir: &Path, st: &GoalState, now: i64) -> InsightGoal {
         .collect();
     let note_chars: Vec<usize> = ev_notes.iter().map(|n| n.chars().count()).collect();
     let max_note = note_chars.iter().copied().max().unwrap_or(0);
-    let avg_note = if note_chars.is_empty() { 0 } else { note_chars.iter().sum::<usize>() / note_chars.len() };
+    let avg_note = if note_chars.is_empty() {
+        0
+    } else {
+        note_chars.iter().sum::<usize>() / note_chars.len()
+    };
     let last_ev = st
         .tasks
         .iter()
@@ -5423,13 +5993,23 @@ pub(crate) fn build_insights(
         }
         goals.push(g);
     }
-    out.avg_note_chars = if out.evidence == 0 { 0 } else {
+    out.avg_note_chars = if out.evidence == 0 {
+        0
+    } else {
         let sum: usize = goals.iter().map(|g| g.avg_note_chars * g.evidence).sum();
         sum / out.evidence
     };
-    goals.sort_by(|a, b| b.tokens_used.cmp(&a.tokens_used).then_with(|| a.name.cmp(&b.name)));
+    goals.sort_by(|a, b| {
+        b.tokens_used
+            .cmp(&a.tokens_used)
+            .then_with(|| a.name.cmp(&b.name))
+    });
     out.token_top = goals.into_iter().take(top).collect();
-    out.stale_pursuing.sort_by(|a, b| b.stale_days.partial_cmp(&a.stale_days).unwrap_or(std::cmp::Ordering::Equal));
+    out.stale_pursuing.sort_by(|a, b| {
+        b.stale_days
+            .partial_cmp(&a.stale_days)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
     // watchdog 日志统计
     let mut nudged: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     let mut rotated: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
@@ -5485,9 +6065,18 @@ pub(crate) fn build_insights(
 
 fn render_insights(ins: &Insights) -> String {
     let mut out = String::new();
-    out.push_str(&format!("vibe-anchor goal insights（{} 个 goal）\n", ins.goal_count));
+    out.push_str(&format!(
+        "vibe-anchor goal insights（{} 个 goal）\n",
+        ins.goal_count
+    ));
     out.push_str("生命周期：");
-    out.push_str(&ins.lifecycles.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" · "));
+    out.push_str(
+        &ins.lifecycles
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join(" · "),
+    );
     out.push('\n');
     out.push_str(&format!(
         "token 合计：{}；证据 {} 条 / 标准 {} 条；证据平均 {} 字 / 最长 {} 字；无 token 统计 {} 个\n",
@@ -5502,23 +6091,44 @@ fn render_insights(ins: &Insights) -> String {
     }
     if !ins.nudge_actions.is_empty() {
         out.push_str("watchdog 动作：");
-        out.push_str(&ins.nudge_actions.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" · "));
+        out.push_str(
+            &ins.nudge_actions
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" · "),
+        );
         out.push('\n');
         if !ins.nudged_sessions_top.is_empty() {
             out.push_str("nudge 热点：");
-            out.push_str(&ins.nudged_sessions_top.iter().map(|(s, n)| format!("{s}×{n}")).collect::<Vec<_>>().join(" · "));
+            out.push_str(
+                &ins.nudged_sessions_top
+                    .iter()
+                    .map(|(s, n)| format!("{s}×{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            );
             out.push('\n');
         }
         if !ins.rotated_sessions_top.is_empty() {
             out.push_str("rotate 热点：");
-            out.push_str(&ins.rotated_sessions_top.iter().map(|(s, n)| format!("{s}×{n}")).collect::<Vec<_>>().join(" · "));
+            out.push_str(
+                &ins.rotated_sessions_top
+                    .iter()
+                    .map(|(s, n)| format!("{s}×{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" · "),
+            );
             out.push('\n');
         }
     }
     if !ins.stale_pursuing.is_empty() {
         out.push_str("长期停滞 pursuing：\n");
         for g in &ins.stale_pursuing {
-            out.push_str(&format!("  {:.1} 天  tasks={}/{}  {}（{}）\n", g.stale_days, g.achieved_tasks, g.tasks, g.name, g.dir));
+            out.push_str(&format!(
+                "  {:.1} 天  tasks={}/{}  {}（{}）\n",
+                g.stale_days, g.achieved_tasks, g.tasks, g.name, g.dir
+            ));
         }
     }
     if !ins.suggestions.is_empty() {
@@ -5558,7 +6168,9 @@ fn scan_goal_states(cwd: &Path) -> Vec<(PathBuf, GoalState)> {
 
 fn cmd_insights(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let json = rest.iter().any(|a| a == "--json");
-    let top = arg_value(rest, "--top").and_then(|v| v.parse::<usize>().ok()).unwrap_or(10);
+    let top = arg_value(rest, "--top")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(10);
     let now = now_secs();
     let states = scan_goal_states(dir);
     let log_path = crate::launch::state_dir().join("goal-watchdog.log");
@@ -5586,7 +6198,8 @@ fn cmd_audit(dir: &Path, rest: &[String]) -> Result<i32, String> {
     if let Some(parent) = p.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("创建 goal 目录失败：{e}"))?;
     }
-    write_atomic(&p, &serde_json::to_string_pretty(&a).unwrap()).map_err(|e| format!("写 audit.json 失败：{e}"))?;
+    write_atomic(&p, &serde_json::to_string_pretty(&a).unwrap())
+        .map_err(|e| format!("写 audit.json 失败：{e}"))?;
     if rest.iter().any(|x| x == "--json") {
         println!("{}", serde_json::to_string_pretty(&a).unwrap());
     } else {
@@ -5609,7 +6222,16 @@ fn cmd_verify(dir: &Path, rest: &[String]) -> Result<i32, String> {
     let t = &st.tasks[idx];
     let items = verify_checks(&st, idx, dir);
     let all_ok = items.iter().all(|i| i.pass);
-    println!("goal verify：{} {}（{}）", t.id, t.title, if all_ok { "全部通过 ✓" } else { "存在未通过项 ✗" });
+    println!(
+        "goal verify：{} {}（{}）",
+        t.id,
+        t.title,
+        if all_ok {
+            "全部通过 ✓"
+        } else {
+            "存在未通过项 ✗"
+        }
+    );
     for it in &items {
         println!(
             "  [{}] {} — {}",
@@ -5834,10 +6456,14 @@ pub(crate) struct TallyDelta {
 
 /// 一次模型请求的上下文 token 数：input + cache_creation + cache_read（不含 output）。
 pub(crate) fn context_tokens_of(u: &serde_json::Value) -> u64 {
-    ["input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens"]
-        .iter()
-        .map(|k| u.get(*k).and_then(|x| x.as_u64()).unwrap_or(0))
-        .sum()
+    [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .map(|k| u.get(*k).and_then(|x| x.as_u64()).unwrap_or(0))
+    .sum()
 }
 
 /// 增量读取 transcript 统计 token。
@@ -6229,7 +6855,12 @@ fn cmd_hook_locked(
     // 自动重绑并记 session-rebound；不同 tmux 会话在上面已被拒绝。
     if st.session_id.is_empty() {
         st.session_id = input.session_id.clone();
-    } else if hook_may_rebind_session(&st.bound_tmux_session, &env_tmux, &st.session_id, &input.session_id) {
+    } else if hook_may_rebind_session(
+        &st.bound_tmux_session,
+        &env_tmux,
+        &st.session_id,
+        &input.session_id,
+    ) {
         let old = st.session_id.clone();
         let new_id = input.session_id.clone();
         st.session_id = new_id.clone();
@@ -6276,7 +6907,12 @@ fn cmd_hook_locked(
         let tid = st.tasks[idx].id.clone();
         // <evidence criterion="N" note="..." [file="..." line="N"]/> 标签 → 自动记录证据
         for (crit, note) in parse_evidence_tags(&msg) {
-            if let Err(e) = validate_evidence_entry(&st.tasks[idx], crit.min(st.tasks[idx].criteria.len().max(crit)), &note, &dir) {
+            if let Err(e) = validate_evidence_entry(
+                &st.tasks[idx],
+                crit.min(st.tasks[idx].criteria.len().max(crit)),
+                &note,
+                &dir,
+            ) {
                 notes.push(format!("<evidence> 标签被拒绝：{e}"));
                 continue;
             }
@@ -6301,13 +6937,21 @@ fn cmd_hook_locked(
                 "validate 失败 {} 次，退避中，{}s 后再重试（上次失败：{}）",
                 st.tasks[idx].validate_fail_count,
                 validate_backoff_remaining(&st.tasks[idx], now),
-                if st.tasks[idx].last_validate_error.is_empty() { "无摘要" } else { &st.tasks[idx].last_validate_error }
+                if st.tasks[idx].last_validate_error.is_empty() {
+                    "无摘要"
+                } else {
+                    &st.tasks[idx].last_validate_error
+                }
             ));
         }
         if let Some((kind, summary)) = pre_validate.clone() {
             let outcome = apply_validate(
                 &mut st.tasks[idx],
-                if kind == "ok" { Some(summary.clone()) } else { None },
+                if kind == "ok" {
+                    Some(summary.clone())
+                } else {
+                    None
+                },
                 now,
             );
             let passes = st.tasks[idx].validate_passes;
@@ -6317,11 +6961,7 @@ fn cmd_hook_locked(
                     "validate-passed",
                     &format!("{tid}（连续 {passes} 轮）自动记 c1：{summary}"),
                 ),
-                "failed" => push_history(
-                    &mut st,
-                    "validate-failed",
-                    &format!("{tid}: {summary}"),
-                ),
+                "failed" => push_history(&mut st, "validate-failed", &format!("{tid}: {summary}")),
                 _ => {}
             }
         }
@@ -6364,12 +7004,16 @@ fn cmd_hook_locked(
             if low.contains("achiev") || low.contains("done") {
                 if !phases_done(&st.tasks[idx]) {
                     let t = &st.tasks[idx];
-                    let cur = current_phase_index(t).map(|i| t.phases[i].name.clone()).unwrap_or_default();
+                    let cur = current_phase_index(t)
+                        .map(|i| t.phases[i].name.clone())
+                        .unwrap_or_default();
                     notes.push(format!(
                         "任务 {tid} 声称已完成，但阶段还没走完（{}）；当前阶段：{cur} — 先 `goal phase next` 走完阶段再 achieve。",
                         render_phases_line(t)
                     ));
-                } else if task_evidence_errors(&st.tasks[idx], &dir).is_empty() && task_achieved(&mut st, idx) {
+                } else if task_evidence_errors(&st.tasks[idx], &dir).is_empty()
+                    && task_achieved(&mut st, idx)
+                {
                     st.tasks[idx].auto_achieved = true;
                     push_history(&mut st, "task-achieved(tag)", &tid);
                     let next = advance_cursor(&mut st);
@@ -6379,7 +7023,8 @@ fn cmd_hook_locked(
                         st.ended_reason = Some("all tasks achieved".into());
                         push_history(&mut st, "achieved", "");
                         let _ = write_report(&dir, &st, now);
-                        let _ = write_atomic(&goal_dir(&dir).join("retro.md"), &render_retro(&st, now));
+                        let _ =
+                            write_atomic(&goal_dir(&dir).join("retro.md"), &render_retro(&st, now));
                     }
                 } else {
                     notes.push(format!("任务 {tid} 声称已完成，但验收标准还没有逐条证据，未通过；请用 `vibe-anchor goal evidence --criterion N` 补证据。"));
@@ -6952,11 +7597,15 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
     // 与 plan 的防分裂一致；hook/session-start/watchdog/human-detach/install 走各自入口。
     let resolved_storage;
     let dir: &Path = match sub {
-        "hook" | "session-start" | "watchdog" | "human-detach" | "install" | "uninstall" | "help" | "--help" | "-h" => dir,
+        "hook" | "session-start" | "watchdog" | "human-detach" | "install" | "uninstall"
+        | "help" | "--help" | "-h" => dir,
         _ => {
             resolved_storage = resolve_project_dir(dir);
             if resolved_storage != dir {
-                println!("检测到同项目已有 goal state，使用项目根：{}", resolved_storage.display());
+                println!(
+                    "检测到同项目已有 goal state，使用项目根：{}",
+                    resolved_storage.display()
+                );
             }
             resolved_storage.as_path()
         }
@@ -6965,9 +7614,30 @@ pub fn run(dir: &Path, args: &[String]) -> Result<i32, String> {
     // 避免同项目并发命令/会话用旧快照互相覆盖（锁可重入，save_state 内层再加锁无害）。
     let mutating = matches!(
         sub,
-        "plan" | "task-add" | "task" | "task-rm" | "task-remove" | "approve" | "start"
-            | "evidence" | "ev" | "achieve" | "finish" | "block" | "pause" | "resume" | "phase" | "ph"
-            | "review" | "rv" | "retro" | "ret" | "extend" | "abandon" | "clear" | "rotate"
+        "plan"
+            | "task-add"
+            | "task"
+            | "task-rm"
+            | "task-remove"
+            | "approve"
+            | "start"
+            | "evidence"
+            | "ev"
+            | "achieve"
+            | "finish"
+            | "block"
+            | "pause"
+            | "resume"
+            | "phase"
+            | "ph"
+            | "review"
+            | "rv"
+            | "retro"
+            | "ret"
+            | "extend"
+            | "abandon"
+            | "clear"
+            | "rotate"
     );
     if mutating {
         return with_project_lock(dir, || run_locked(dir, sub, rest));
@@ -7008,7 +7678,12 @@ fn run_locked(dir: &Path, sub: &str, rest: &[String]) -> Result<i32, String> {
         "block" => cmd_block(dir, rest),
         "pause" => {
             let d = take_dir_arg(rest)?;
-            if !d.join(".vibe-anchor").join("goal").join("state.json").is_file() {
+            if !d
+                .join(".vibe-anchor")
+                .join("goal")
+                .join("state.json")
+                .is_file()
+            {
                 return Err(format!(
                     "--dir {} 没有 goal state（拒绝跨项目 pause）",
                     d.display()
@@ -7018,7 +7693,12 @@ fn run_locked(dir: &Path, sub: &str, rest: &[String]) -> Result<i32, String> {
         }
         "resume" => {
             let d = take_dir_arg(rest)?;
-            if !d.join(".vibe-anchor").join("goal").join("state.json").is_file() {
+            if !d
+                .join(".vibe-anchor")
+                .join("goal")
+                .join("state.json")
+                .is_file()
+            {
                 return Err(format!(
                     "--dir {} 没有 goal state（拒绝跨项目 resume）",
                     d.display()
@@ -7381,7 +8061,10 @@ mod tests {
         st3.tasks[0].status = "achieved".into();
         st3.lifecycle = L_ACHIEVED.into();
         let stxt = render_status(&st3, 100);
-        assert!(stxt.contains("[achieved/auto]"), "status 应标出自动验收：{stxt}");
+        assert!(
+            stxt.contains("[achieved/auto]"),
+            "status 应标出自动验收：{stxt}"
+        );
         let r = render_report(&st3, 100);
         assert!(r.contains("## 质量摘要"), "报告应有质量摘要段");
         assert!(r.contains("自动验收（tag/hook）"));
@@ -7396,7 +8079,10 @@ mod tests {
         // 4) 老 state（无 auto_achieved 字段）可反序列化
         let json = serde_json::to_string(&st2).unwrap();
         let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
-        v["tasks"][0].as_object_mut().unwrap().remove("auto_achieved");
+        v["tasks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("auto_achieved");
         let old: GoalState = serde_json::from_str(&v.to_string()).unwrap();
         assert!(!old.tasks[0].auto_achieved);
     }
@@ -7407,18 +8093,47 @@ mod tests {
         let mut t = task_with_criteria(2, 2);
         // 同一条证据复贴到 c1 和 c2：c2 重复报错
         let note = "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0";
-        t.evidence.push(Evidence { ts: 1, criterion: 1, note: note.into(), auto: false });
-        t.evidence.push(Evidence { ts: 2, criterion: 2, note: note.into(), auto: false });
+        t.evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: note.into(),
+            auto: false,
+        });
+        t.evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: note.into(),
+            auto: false,
+        });
         let errs = task_evidence_errors(&t, dir);
         assert!(errs.iter().any(|e| e.contains("重复")), "{errs:?}");
         // 各自独立有效证据：通过
         let mut t2 = task_with_criteria(2, 2);
-        t2.evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(), auto: false });
-        t2.evidence.push(Evidence { ts: 2, criterion: 2, note: "实测 cargo test --release 输出 75 passed 0 failed".into(), auto: false });
-        assert!(task_evidence_errors(&t2, dir).is_empty(), "{:?}", task_evidence_errors(&t2, dir));
+        t2.evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(),
+            auto: false,
+        });
+        t2.evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "实测 cargo test --release 输出 75 passed 0 failed".into(),
+            auto: false,
+        });
+        assert!(
+            task_evidence_errors(&t2, dir).is_empty(),
+            "{:?}",
+            task_evidence_errors(&t2, dir)
+        );
         // 缺一条标准的有效证据：报错
         let mut t3 = task_with_criteria(2, 2);
-        t3.evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(), auto: false });
+        t3.evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(),
+            auto: false,
+        });
         let errs3 = task_evidence_errors(&t3, dir);
         assert!(errs3.iter().any(|e| e.contains("c2")), "{errs3:?}");
     }
@@ -7428,20 +8143,76 @@ mod tests {
         let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut t = task_with_criteria(2, 2);
         // 无真实锚点的长句被拒
-        assert!(validate_evidence_entry(&t, 1, "全部仔细检查和验证过并且没有发现问题", dir).is_err());
+        assert!(
+            validate_evidence_entry(&t, 1, "全部仔细检查和验证过并且没有发现问题", dir).is_err()
+        );
         // 真实锚点：引用存在的文件
-        assert!(validate_evidence_entry(&t, 1, "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0", dir).is_ok());
+        assert!(
+            validate_evidence_entry(
+                &t,
+                1,
+                "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0",
+                dir
+            )
+            .is_ok()
+        );
         // 写入后同句重复被拒（同 criterion 与跨 criterion）
-        t.evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0".into(), auto: false });
-        assert!(validate_evidence_entry(&t, 1, "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0", dir).is_err());
-        assert!(validate_evidence_entry(&t, 2, "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0", dir).is_err());
+        t.evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0"
+                .into(),
+            auto: false,
+        });
+        assert!(
+            validate_evidence_entry(
+                &t,
+                1,
+                "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0",
+                dir
+            )
+            .is_err()
+        );
+        assert!(
+            validate_evidence_entry(
+                &t,
+                2,
+                "src/goal.rs:276 evidence_quality 拒绝敷衍词，cargo test --release 通过 exit 0",
+                dir
+            )
+            .is_err()
+        );
         // 标点/空白不同的近重复也拒
-        assert!(validate_evidence_entry(&t, 1, "src/goal.rs:276 evidence_quality 拒绝敷衍词 cargo test --release 通过 exit 0", dir).is_err());
+        assert!(
+            validate_evidence_entry(
+                &t,
+                1,
+                "src/goal.rs:276 evidence_quality 拒绝敷衍词 cargo test --release 通过 exit 0",
+                dir
+            )
+            .is_err()
+        );
         // 新内容且命令锚点被接受
-        assert!(validate_evidence_entry(&t, 2, "实测 cargo test --release 输出 74 passed 0 failed", dir).is_ok());
+        assert!(
+            validate_evidence_entry(
+                &t,
+                2,
+                "实测 cargo test --release 输出 74 passed 0 failed",
+                dir
+            )
+            .is_ok()
+        );
         // 命令/输出类锚点（无路径）也可接受
         let mut t2 = task_with_criteria(1, 2);
-        assert!(validate_evidence_entry(&t2, 1, "实测 cargo test --release 输出 74 passed 0 failed exit 0", dir).is_ok());
+        assert!(
+            validate_evidence_entry(
+                &t2,
+                1,
+                "实测 cargo test --release 输出 74 passed 0 failed exit 0",
+                dir
+            )
+            .is_ok()
+        );
     }
 
     #[test]
@@ -7462,8 +8233,14 @@ mod tests {
         let d = delivery_digest("same prompt");
         assert!(delivery_allowed(&st, "nudge", &d, 1000), "首次应允许");
         record_delivery(&mut st, "nudge", &d, 1000);
-        assert!(!delivery_allowed(&st, "nudge", &d, 1000 + DELIVERY_DEDUP_SECS - 1), "窗口内同 digest 应去重");
-        assert!(delivery_allowed(&st, "nudge", &d, 1000 + DELIVERY_DEDUP_SECS), "窗口过期后恢复");
+        assert!(
+            !delivery_allowed(&st, "nudge", &d, 1000 + DELIVERY_DEDUP_SECS - 1),
+            "窗口内同 digest 应去重"
+        );
+        assert!(
+            delivery_allowed(&st, "nudge", &d, 1000 + DELIVERY_DEDUP_SECS),
+            "窗口过期后恢复"
+        );
         // 不同 kind 或不同 digest 互不影响
         assert!(delivery_allowed(&st, "rotate", &d, 1000));
         let other = delivery_digest("another prompt");
@@ -7472,10 +8249,18 @@ mod tests {
         assert_ne!(d, other);
         // 保留上限
         for i in 0..100 {
-            record_delivery(&mut st, "nudge", &delivery_digest(&format!("p{i}")), 2000 + i);
+            record_delivery(
+                &mut st,
+                "nudge",
+                &delivery_digest(&format!("p{i}")),
+                2000 + i,
+            );
         }
         assert_eq!(st.recent_deliveries.len(), MAX_DELIVERIES);
-        assert_eq!(st.recent_deliveries.last().unwrap().digest, delivery_digest("p99"));
+        assert_eq!(
+            st.recent_deliveries.last().unwrap().digest,
+            delivery_digest("p99")
+        );
         // nudge 退避增量：0 轮不额外等；每 3 轮加一份，封顶 2 份
         assert_eq!(nudge_backoff_extra_secs(0), 0);
         assert_eq!(nudge_backoff_extra_secs(2), 0);
@@ -7489,7 +8274,10 @@ mod tests {
         let mut v: serde_json::Value = serde_json::from_str(&json).unwrap();
         v.as_object_mut().unwrap().remove("recent_deliveries");
         let old: GoalState = serde_json::from_str(&v.to_string()).unwrap();
-        assert!(old.recent_deliveries.is_empty(), "老 state 无 recent_deliveries 应默认空");
+        assert!(
+            old.recent_deliveries.is_empty(),
+            "老 state 无 recent_deliveries 应默认空"
+        );
     }
 
     #[test]
@@ -7525,7 +8313,8 @@ mod tests {
         let p = continuation_prompt(&st, 1000);
         assert!(p.contains("【先读交接记录】"), "{}", p);
         assert!(p.contains("handoff.md"));
-        assert!(p.contains("Goal") == false || true);
+        // 续跑提示必须保留原始目标文本（"把交接做对"），而不是只给交接文件的路径
+        assert!(p.contains("把交接做对"), "{}", p);
         // 没有 pending 时不再提先读交接
         st.handoff_pending = false;
         let p2 = continuation_prompt(&st, 1000);
@@ -7551,10 +8340,16 @@ mod tests {
             "/bin/true",
             &args_fresh,
         );
-        assert!(!script_fresh.contains("--continue"), "fresh 脚本不应带 --continue：{script_fresh}");
+        assert!(
+            !script_fresh.contains("--continue"),
+            "fresh 脚本不应带 --continue：{script_fresh}"
+        );
         assert!(!script_fresh.contains("--resume"));
         assert!(script_fresh.contains("--dangerously-skip-permissions"));
-        assert!(!script_fresh.contains("--va-fresh"), "--va-fresh 是内部标记，不能传给启动器");
+        assert!(
+            !script_fresh.contains("--va-fresh"),
+            "--va-fresh 是内部标记，不能传给启动器"
+        );
         // 普通脚本（无 --va-fresh）在目录有历史时会自动加 --continue——证明 fresh 标记确实生效
         assert!(script_fresh.contains("/bin/true"));
     }
@@ -7571,7 +8366,11 @@ mod tests {
                 .enumerate()
                 .map(|(i, n)| Phase {
                     name: n.to_string(),
-                    status: if i == 0 { "active".into() } else { "pending".into() },
+                    status: if i == 0 {
+                        "active".into()
+                    } else {
+                        "pending".into()
+                    },
                     ..Default::default()
                 })
                 .collect(),
@@ -7582,20 +8381,31 @@ mod tests {
 
     #[test]
     fn phase_state_machine() {
-        let mut t = task_with_phases(&["research", "plan", "implement", "review", "verify", "retro"]);
+        let mut t =
+            task_with_phases(&["research", "plan", "implement", "review", "verify", "retro"]);
         // 初始：research active
         assert_eq!(current_phase_index(&t), Some(0));
         assert!(!phases_done(&t));
-        assert_eq!(render_phases_line(&t), "▶research → ·plan → ·implement → ·review → ·verify → ·retro");
+        assert_eq!(
+            render_phases_line(&t),
+            "▶research → ·plan → ·implement → ·review → ·verify → ·retro"
+        );
         // 依次通过
-        assert_eq!(phase_advance(&mut t, "读了 src/", 1).as_deref(), Some("plan"));
+        assert_eq!(
+            phase_advance(&mut t, "读了 src/", 1).as_deref(),
+            Some("plan")
+        );
         assert_eq!(t.phases[0].status, "passed");
         assert_eq!(t.phases[0].note, "读了 src/");
         assert_eq!(t.phases[1].status, "active");
         for _ in 0..4 {
             assert!(phase_advance(&mut t, "ok note 123", 2).is_some());
         }
-        assert_eq!(current_phase_index(&t), Some(5), "最后一个阶段 retro active");
+        assert_eq!(
+            current_phase_index(&t),
+            Some(5),
+            "最后一个阶段 retro active"
+        );
         assert!(!phases_done(&t), "还有 retro 没完成");
         assert_eq!(phase_advance(&mut t, "复盘", 3), None);
         assert!(phases_done(&t), "全部阶段完成");
@@ -7610,7 +8420,10 @@ mod tests {
         assert_eq!(name, "plan");
         assert_eq!(t2.phases[1].note, "先改 A 再改 B");
         // 无阶段老任务：done 恒为 true，不阻断 achieve
-        let old = Task { id: "T9".into(), ..Default::default() };
+        let old = Task {
+            id: "T9".into(),
+            ..Default::default()
+        };
         assert!(phases_done(&old));
         assert_eq!(current_phase_index(&old), None);
         // 激活首个 pending（幂等）
@@ -7635,16 +8448,34 @@ mod tests {
         }
         assert!(!phase_requirement("unknown-phase").is_empty());
         // T2：内置方法论模板齐全且各有具体阶段要求
-        assert_eq!(methodology_phases("tdd").unwrap(), vec!["red", "green", "refactor", "review"]);
-        assert_eq!(methodology_phases("debug").unwrap(), vec!["reproduce", "hypothesis", "fix", "regression", "verify"]);
-        assert_eq!(methodology_phases("refactor").unwrap(), vec!["baseline", "step", "verify"]);
-        assert_eq!(methodology_phases("review").unwrap(), vec!["checklist", "findings", "fix", "verify"]);
-        assert_eq!(methodology_phases("light").unwrap(), vec!["implement", "verify"]);
+        assert_eq!(
+            methodology_phases("tdd").unwrap(),
+            vec!["red", "green", "refactor", "review"]
+        );
+        assert_eq!(
+            methodology_phases("debug").unwrap(),
+            vec!["reproduce", "hypothesis", "fix", "regression", "verify"]
+        );
+        assert_eq!(
+            methodology_phases("refactor").unwrap(),
+            vec!["baseline", "step", "verify"]
+        );
+        assert_eq!(
+            methodology_phases("review").unwrap(),
+            vec!["checklist", "findings", "fix", "verify"]
+        );
+        assert_eq!(
+            methodology_phases("light").unwrap(),
+            vec!["implement", "verify"]
+        );
         for n in methodology_names() {
             assert!(!methodology_desc(n).is_empty(), "方法论 {n} 缺简介");
             for ph in methodology_phases(n).unwrap() {
                 let r = phase_requirement(ph);
-                assert!(!r.contains("完成本阶段工作并给出可复核的结果"), "阶段 {ph} 应有专属要求：{r}");
+                assert!(
+                    !r.contains("完成本阶段工作并给出可复核的结果"),
+                    "阶段 {ph} 应有专属要求：{r}"
+                );
             }
         }
         // 未知方法论 desc 为空
@@ -7662,7 +8493,13 @@ mod tests {
         assert!(p2.contains("【当前阶段 2/4：green】"));
         assert!(p2.contains("最小实现"));
         // debug 模板提示根因导向
-        let mut st2 = state_with(task_with_phases(&["reproduce", "hypothesis", "fix", "regression", "verify"]));
+        let mut st2 = state_with(task_with_phases(&[
+            "reproduce",
+            "hypothesis",
+            "fix",
+            "regression",
+            "verify",
+        ]));
         st2.tasks[0].methodology = "debug".into();
         let p3 = continuation_prompt(&st2, 1000);
         assert!(p3.contains("【当前阶段 1/5：reproduce】"));
@@ -7681,14 +8518,34 @@ mod tests {
         assert!(p.contains("goal phase next"));
         // 证据齐了但阶段没走完 → task_achieved 仍 true（阶段检查在 cmd_achieve 门控），
         // 但 phases_done=false 表示门控会拒绝
-        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 实际改动".into(), auto: false });
-        st.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/x.rs:2 实测输出".into(), auto: false });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/x.rs:1 实际改动".into(),
+            auto: false,
+        });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "src/x.rs:2 实测输出".into(),
+            auto: false,
+        });
         assert!(!phases_done(&st.tasks[0]));
         assert!(task_achieved(&mut st, 0));
         // 阶段全部通过后才放行
         let mut st2 = state_with(task_with_phases(&["research", "plan"]));
-        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 实际改动".into(), auto: false });
-        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/x.rs:2 实测输出".into(), auto: false });
+        st2.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/x.rs:1 实际改动".into(),
+            auto: false,
+        });
+        st2.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "src/x.rs:2 实测输出".into(),
+            auto: false,
+        });
         let t = &mut st2.tasks[0];
         phase_advance(t, "r", 1);
         phase_advance(t, "p", 2);
@@ -7705,11 +8562,19 @@ mod tests {
         };
         // strict：high risk 或 fix/security
         assert_eq!(gate_for(&mk("feat", "high")), GateTier::Strict);
-        assert_eq!(gate_for(&mk("fix", "low")), GateTier::Strict, "fix 即使 low 也 strict");
+        assert_eq!(
+            gate_for(&mk("fix", "low")),
+            GateTier::Strict,
+            "fix 即使 low 也 strict"
+        );
         assert_eq!(gate_for(&mk("security", "medium")), GateTier::Strict);
         // light：low risk 或 docs/chore（非 fix）
         assert_eq!(gate_for(&mk("docs", "medium")), GateTier::Light);
-        assert_eq!(gate_for(&mk("chore", "high")), GateTier::Strict, "high 覆盖 chore");
+        assert_eq!(
+            gate_for(&mk("chore", "high")),
+            GateTier::Strict,
+            "high 覆盖 chore"
+        );
         assert_eq!(gate_for(&mk("feat", "low")), GateTier::Light);
         // standard：默认
         assert_eq!(gate_for(&mk("feat", "medium")), GateTier::Standard);
@@ -7741,13 +8606,29 @@ mod tests {
             kind: "fix".into(),
             risk: "low".into(),
             phases: vec![
-                Phase { name: "reproduce".into(), status: "passed".into(), ..Default::default() },
-                Phase { name: "regression".into(), status: "skipped".into(), ..Default::default() },
+                Phase {
+                    name: "reproduce".into(),
+                    status: "passed".into(),
+                    ..Default::default()
+                },
+                Phase {
+                    name: "regression".into(),
+                    status: "skipped".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         });
-        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 修复并加回归测试".into(), auto: false });
-        assert!(!task_achieved(&mut st, 0), "strict 下 skipped 阶段不能 achieve");
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/a.rs:1 修复并加回归测试".into(),
+            auto: false,
+        });
+        assert!(
+            !task_achieved(&mut st, 0),
+            "strict 下 skipped 阶段不能 achieve"
+        );
         st.tasks[0].phases[1].status = "passed".into();
         assert!(task_achieved(&mut st, 0));
         // standard 下 skipped review 不阻断 achieve
@@ -7760,12 +8641,25 @@ mod tests {
             kind: "feat".into(),
             risk: "medium".into(),
             phases: vec![
-                Phase { name: "research".into(), status: "skipped".into(), ..Default::default() },
-                Phase { name: "review".into(), status: "passed".into(), ..Default::default() },
+                Phase {
+                    name: "research".into(),
+                    status: "skipped".into(),
+                    ..Default::default()
+                },
+                Phase {
+                    name: "review".into(),
+                    status: "passed".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         });
-        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 实现并加测试".into(), auto: false });
+        st2.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/a.rs:1 实现并加测试".into(),
+            auto: false,
+        });
         assert!(task_achieved(&mut st2, 0));
         // continuation prompt 按 gate 变化
         let p_light = continuation_prompt(&state_with(mk("docs", "low")), 1000);
@@ -7797,16 +8691,44 @@ mod tests {
             kind: "fix".into(),
             risk: "high".into(),
             phases: vec![
-                Phase { name: "red".into(), status: "passed".into(), note: "失败输出：assert left!=right".into(), ts: 1 },
-                Phase { name: "green".into(), status: "passed".into(), note: String::new(), ts: 2 },
-                Phase { name: "review".into(), status: "active".into(), note: String::new(), ts: 3 },
+                Phase {
+                    name: "red".into(),
+                    status: "passed".into(),
+                    note: "失败输出：assert left!=right".into(),
+                    ts: 1,
+                },
+                Phase {
+                    name: "green".into(),
+                    status: "passed".into(),
+                    note: String::new(),
+                    ts: 2,
+                },
+                Phase {
+                    name: "review".into(),
+                    status: "active".into(),
+                    note: String::new(),
+                    ts: 3,
+                },
             ],
             ..Default::default()
         });
         st.mission = "把门控做对".into();
-        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:1 red 测试先失败".into(), auto: false });
-        st.history.push(HistoryEntry { ts: 1, event: "validate-failed".into(), note: "T1".into() });
-        st.history.push(HistoryEntry { ts: 2, event: "rotate".into(), note: "rotate session va-x".into() });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/goal.rs:1 red 测试先失败".into(),
+            auto: false,
+        });
+        st.history.push(HistoryEntry {
+            ts: 1,
+            event: "validate-failed".into(),
+            note: "T1".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 2,
+            event: "rotate".into(),
+            note: "rotate session va-x".into(),
+        });
         // review 渲染：含 git 摘要、审查清单、方法论/分级、验收标准与证据
         let dir = std::path::Path::new("/nonexistent-dir-for-unit-test");
         let rv = render_review(&st, &st.tasks[0], dir, "approve：查了边界与回归", 100);
@@ -7814,7 +8736,13 @@ mod tests {
         assert!(rv.contains("审查结论：approve：查了边界与回归"));
         assert!(rv.contains("改动摘要（git）"));
         assert!(rv.contains("审查清单"));
-        assert!(rv.contains("正确性") && rv.contains("边界与错误处理") && rv.contains("回归") && rv.contains("测试覆盖") && rv.contains("证据对应"));
+        assert!(
+            rv.contains("正确性")
+                && rv.contains("边界与错误处理")
+                && rv.contains("回归")
+                && rv.contains("测试覆盖")
+                && rv.contains("证据对应")
+        );
         assert!(rv.contains("方法论：tdd；kind=fix risk=high → gate=strict"));
         assert!(rv.contains("当前阶段：review（3/3）"));
         assert!(rv.contains("[x] #1 c1") && rv.contains("[ ] #2 c2"));
@@ -7838,14 +8766,24 @@ mod tests {
         st.tasks[0].status = "achieved".into();
         st.tasks[0].phases[2].status = "passed".into();
         st.lifecycle = L_ACHIEVED.into();
-        st.history.push(HistoryEntry { ts: 3, event: "retro".into(), note: "retro.md".into() });
+        st.history.push(HistoryEntry {
+            ts: 3,
+            event: "retro".into(),
+            note: "retro.md".into(),
+        });
         let rp = render_report(&st, 300);
         assert!(rp.contains("## 方法论与阶段"), "{}", rp);
-        assert!(rp.contains("| T1 实现阶段门控 | fix/high | strict | tdd | ✓red → ✓green → ✓review | 有 |"));
+        assert!(rp.contains(
+            "| T1 实现阶段门控 | fix/high | strict | tdd | ✓red → ✓green → ✓review | 有 |"
+        ));
         assert!(rp.contains("复盘（retro）：已记录"));
         // handoff 带入方法论与阶段
         let h = render_handoff(&st, 300);
-        assert!(h.contains("方法论/分级：tdd · kind=fix risk=high → gate=strict"), "{}", h);
+        assert!(
+            h.contains("方法论/分级：tdd · kind=fix risk=high → gate=strict"),
+            "{}",
+            h
+        );
         assert!(h.contains("阶段 1. red [passed] — 失败输出：assert left!=right"));
         assert!(h.contains("阶段 3. review [passed]"));
     }
@@ -7877,7 +8815,10 @@ mod tests {
         let mut off = 0u64;
         // 第一遍：前 3 行完整读完（10 + 5 + 0），半行不消费
         let n1 = tally_new_tokens(&f, &mut off);
-        assert_eq!(n1, 15, "完整行应计入 input+output+cache_creation+cache_read");
+        assert_eq!(
+            n1, 15,
+            "完整行应计入 input+output+cache_creation+cache_read"
+        );
         let first_sz = {
             let lines: Vec<&str> = content.lines().collect();
             // 3 个完整行 + 换行
@@ -7895,9 +8836,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         // budget_pct：上限 0 视为不限(None)；正常算百分比
         let mut st = state_with(task_with_criteria(1, 2));
-        st.budget = Budget { turns_used: 4, turns_max: 5, tokens_used: 50, tokens_max: 100, minutes_max: 10, started_at: 1000, ..Default::default() };
+        st.budget = Budget {
+            turns_used: 4,
+            turns_max: 5,
+            tokens_used: 50,
+            tokens_max: 100,
+            minutes_max: 10,
+            started_at: 1000,
+            ..Default::default()
+        };
         assert_eq!(budget_pct(&st, 1000), (Some(80), Some(50), Some(0)));
-        assert_eq!(budget_nearing_limit(&st, 1000), Some("turns"), "turns 80% 命中");
+        assert_eq!(
+            budget_nearing_limit(&st, 1000),
+            Some("turns"),
+            "turns 80% 命中"
+        );
         st.budget.turns_max = 0;
         assert_eq!(budget_pct(&st, 1000).0, None);
         assert_eq!(budget_nearing_limit(&st, 1000), None, "tokens 50% 不该告警");
@@ -7907,7 +8860,15 @@ mod tests {
         st.budget.tokens_max = 0;
         assert_eq!(budget_nearing_limit(&st, 1000), None, "无有限上限不告警");
         // continuation prompt 显示百分比与【预算将尽】
-        st.budget = Budget { turns_used: 9, turns_max: 10, tokens_used: 900, tokens_max: 1000, minutes_max: 0, started_at: 0, ..Default::default() };
+        st.budget = Budget {
+            turns_used: 9,
+            turns_max: 10,
+            tokens_used: 900,
+            tokens_max: 1000,
+            minutes_max: 0,
+            started_at: 0,
+            ..Default::default()
+        };
         let p = continuation_prompt(&st, 1000);
         assert!(p.contains("turns 9/10（已用 90%）"), "{}", p);
         assert!(p.contains("tokens 900/1000（已用 90%）"));
@@ -7942,9 +8903,13 @@ mod tests {
         assert_eq!(last, "m2");
         // 上下文：最后一条带 usage 的记录（无 id 那条 input=7）→ 7；但如果最后一条没有上下文则保留上一条
         assert_eq!(d.context_tokens, 7);
-        assert_eq!(context_tokens_of(&serde_json::json!({
-            "input_tokens": 10, "output_tokens": 99, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 100
-        })), 130, "上下文不含 output");
+        assert_eq!(
+            context_tokens_of(&serde_json::json!({
+                "input_tokens": 10, "output_tokens": 99, "cache_creation_input_tokens": 20, "cache_read_input_tokens": 100
+            })),
+            130,
+            "上下文不含 output"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7980,17 +8945,29 @@ mod tests {
     #[test]
     fn hook_session_binding_blocks_other_tmux_session() {
         // 多会话同目录：只有绑定的 tmux 会话能驱动 goal
-        assert!(!hook_session_matches("va-snapsnap-21a9741c", "va-snapsnap-1"), "旧大会话不能抢绑定");
-        assert!(hook_session_matches("va-snapsnap-21a9741c", "va-snapsnap-21a9741c"));
+        assert!(
+            !hook_session_matches("va-snapsnap-21a9741c", "va-snapsnap-1"),
+            "旧大会话不能抢绑定"
+        );
+        assert!(hook_session_matches(
+            "va-snapsnap-21a9741c",
+            "va-snapsnap-21a9741c"
+        ));
         // 旧 state（未绑定）/无 env（手动调用）放行
         assert!(hook_session_matches("", "va-snapsnap-1"));
         assert!(hook_session_matches("va-snapsnap-21a9741c", ""));
         // 同 tmux 会话内 session_id 变化仍允许重绑（重启/--resume）
-        assert!(hook_may_rebind_session("va-x-1", "va-x-1", "s-old", "s-new"));
+        assert!(hook_may_rebind_session(
+            "va-x-1", "va-x-1", "s-old", "s-new"
+        ));
         // 不同 tmux 会话即使 session_id 不同也拒绝
-        assert!(!hook_may_rebind_session("va-x-1", "va-x-2", "s-old", "s-new"));
+        assert!(!hook_may_rebind_session(
+            "va-x-1", "va-x-2", "s-old", "s-new"
+        ));
         // 同 id 无需重绑
-        assert!(!hook_may_rebind_session("va-x-1", "va-x-1", "s-old", "s-old"));
+        assert!(!hook_may_rebind_session(
+            "va-x-1", "va-x-1", "s-old", "s-old"
+        ));
         // 空新 id 不重绑
         assert!(!hook_may_rebind_session("va-x-1", "va-x-1", "s-old", ""));
         // 旧 state 反序列化：缺 bound_tmux_session 字段 → 空串（兼容）
@@ -8016,7 +8993,10 @@ mod tests {
         }
         let p = continuation_prompt(&st, 1000);
         // 任务描述已截断到 600 字符以内（含省略号）
-        assert!(p.contains(&format!("任务描述：{}…", "D".repeat(599))), "描述应截断为 599+…");
+        assert!(
+            p.contains(&format!("任务描述：{}…", "D".repeat(599))),
+            "描述应截断为 599+…"
+        );
         assert!(!p.contains(&"D".repeat(601)));
         // criterion 行不再贴证据全文，只标条数；已有证据按 criterion 汇总条数 + 截断摘要
         assert!(p.contains("（证据 10 条）"), "{p}");
@@ -8030,7 +9010,12 @@ mod tests {
         // 关键信息（哪条未完成、validate 状态）不丢
         let mut st2 = st.clone();
         st2.tasks[0].evidence.clear();
-        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 完成并 cargo test 通过".into(), auto: false });
+        st2.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/a.rs:1 完成并 cargo test 通过".into(),
+            auto: false,
+        });
         let p2 = continuation_prompt(&st2, 1000);
         assert!(p2.contains("[x] #1"), "{p2}");
         assert!(p2.contains("[ ] #2"), "未完成标准必须可辨认：{p2}");
@@ -8099,7 +9084,10 @@ mod tests {
         std::fs::write(&f, format!("{l1}{l2}")).unwrap();
         assert_eq!(current_context_from_transcript(&f), Some(49050));
         // 缺失/空文件返回 None
-        assert_eq!(current_context_from_transcript(&dir.join("nope.jsonl")), None);
+        assert_eq!(
+            current_context_from_transcript(&dir.join("nope.jsonl")),
+            None
+        );
         std::fs::write(&f, "").unwrap();
         assert_eq!(current_context_from_transcript(&f), None);
         // start_context_warning：超阈值给 ⚠ 与建议；未超给当前值；None 空串
@@ -8108,7 +9096,10 @@ mod tests {
         assert!(warn.contains("500000 tokens"), "{warn}");
         assert!(warn.contains("vibe-anchor goal rotate"), "{warn}");
         let ok = start_context_warning(Some(12_000), 150_000);
-        assert!(ok.contains("上下文体检") && ok.contains("12000 tokens") && !ok.contains("⚠"), "{ok}");
+        assert!(
+            ok.contains("上下文体检") && ok.contains("12000 tokens") && !ok.contains("⚠"),
+            "{ok}"
+        );
         assert_eq!(start_context_warning(None, 150_000), "");
         // rotate 被拒文案：明确不要重试
         let err = "会话 va-x-1 有客户端连接或处于人工接管（attached=1 mode=hold），拒绝 rotate。被拒不要重试（每次重试都白烧一轮上下文）：先继续当前任务，等分离/交还自动后再 rotate。";
@@ -8120,7 +9111,10 @@ mod tests {
         assert!(full.contains("【上下文将满】"), "{full}");
         assert!(full.contains("被拒") && full.contains("不要重试"), "{full}");
         let compact = compact_prompt(&st, 1000);
-        assert!(compact.contains("被拒=有人连接/hold，不要重试"), "{compact}");
+        assert!(
+            compact.contains("被拒=有人连接/hold，不要重试"),
+            "{compact}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -8132,7 +9126,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let git = |args: &[&str]| {
-            let _ = std::process::Command::new("git").args(args).current_dir(&dir).output();
+            let _ = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output();
         };
         git(&["init", "-q", "."]);
         git(&["config", "user.email", "t@t"]);
@@ -8145,13 +9142,27 @@ mod tests {
         // 用独立子目录承接 state，避免修改上面 git 目录的文件指纹（a.txt 保持干净）
         std::fs::create_dir_all(pre.join(".vibe-anchor")).unwrap();
         let v = |items: &[&str]| -> Vec<String> { items.iter().map(|s| s.to_string()).collect() };
-        assert_eq!(run(&dir, &v(&["plan", "finish e2e", "--force"])).unwrap(), 0);
+        assert_eq!(
+            run(&dir, &v(&["plan", "finish e2e", "--force"])).unwrap(),
+            0
+        );
         assert_eq!(
             run(
                 &dir,
                 &v(&[
-                    "task-add", "--title", "实现 X", "--criteria", "标准一;;标准二",
-                    "--validate", "true", "--methodology", "standard", "--kind", "feat", "--risk", "low",
+                    "task-add",
+                    "--title",
+                    "实现 X",
+                    "--criteria",
+                    "标准一;;标准二",
+                    "--validate",
+                    "true",
+                    "--methodology",
+                    "standard",
+                    "--kind",
+                    "feat",
+                    "--risk",
+                    "low",
                 ])
             )
             .unwrap(),
@@ -8163,8 +9174,13 @@ mod tests {
             run(
                 &dir,
                 &v(&[
-                    "evidence", "--criterion", "1", "src/a.rs:1 实现并 cargo test 通过",
-                    "--criterion", "2", "src/a.txt:1 实测 exit 0",
+                    "evidence",
+                    "--criterion",
+                    "1",
+                    "src/a.rs:1 实现并 cargo test 通过",
+                    "--criterion",
+                    "2",
+                    "src/a.txt:1 实测 exit 0",
                 ])
             )
             .unwrap(),
@@ -8175,16 +9191,37 @@ mod tests {
         assert_eq!(st.tasks[0].evidence[0].criterion, 1);
         assert_eq!(st.tasks[0].evidence[1].criterion, 2);
         // 批量里含重复证据：整批拒绝（原子语义，不写任何一条）
-        let dup = run(&dir, &v(&["evidence", "--criterion", "1", "src/a.rs:1 实现并 cargo test 通过"]));
+        let dup = run(
+            &dir,
+            &v(&[
+                "evidence",
+                "--criterion",
+                "1",
+                "src/a.rs:1 实现并 cargo test 通过",
+            ]),
+        );
         assert!(dup.is_err(), "重复证据应被拒: {dup:?}");
         assert_eq!(load_state(&dir).unwrap().tasks[0].evidence.len(), 2);
         // finish：阶段未走完、validate 0/1 → 自动跑 validate、自动推进阶段（含 review 自动产物）、achieve
-        assert_eq!(run(&dir, &v(&["finish", "--note", "approve：验收通过"])).unwrap(), 0);
+        assert_eq!(
+            run(&dir, &v(&["finish", "--note", "approve：验收通过"])).unwrap(),
+            0
+        );
         let st = load_state(&dir).unwrap();
         assert_eq!(st.lifecycle, L_ACHIEVED, "finish 后 goal 应达成");
-        assert!(st.tasks[0].phases.iter().all(|p| p.status_eff() == "passed"), "阶段应全部通过: {}", render_phases_line(&st.tasks[0]));
+        assert!(
+            st.tasks[0]
+                .phases
+                .iter()
+                .all(|p| p.status_eff() == "passed"),
+            "阶段应全部通过: {}",
+            render_phases_line(&st.tasks[0])
+        );
         assert!(st.tasks[0].validate_passes >= 1, "validate 应自动跑满轮数");
-        assert!(goal_dir(&dir).join("review-T1.md").exists(), "review 产物应自动生成");
+        assert!(
+            goal_dir(&dir).join("review-T1.md").exists(),
+            "review 产物应自动生成"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&pre);
     }
@@ -8201,8 +9238,19 @@ mod tests {
             run(
                 &dir,
                 &v(&[
-                    "task-add", "--title", "t", "--criteria", "c1", "--validate", "true",
-                    "--methodology", "light", "--kind", "feat", "--risk", "low",
+                    "task-add",
+                    "--title",
+                    "t",
+                    "--criteria",
+                    "c1",
+                    "--validate",
+                    "true",
+                    "--methodology",
+                    "light",
+                    "--kind",
+                    "feat",
+                    "--risk",
+                    "low",
                 ])
             )
             .unwrap(),
@@ -8211,7 +9259,10 @@ mod tests {
         assert_eq!(run(&dir, &v(&["start"])).unwrap(), 0);
         // light 模板：implement → verify；validate 未通过前 verify 应该被门控拦住
         let blocked = run(&dir, &v(&["phase", "next", "--all"]));
-        assert!(blocked.is_err(), "verify 门控应拦住（validate 尚未通过）: {blocked:?}");
+        assert!(
+            blocked.is_err(),
+            "verify 门控应拦住（validate 尚未通过）: {blocked:?}"
+        );
         // 跑一次 validate（apply_validate_run 通过 true）后再 --all 应成功
         let mut st = load_state(&dir).unwrap();
         let idx = active_task_index(&st).unwrap();
@@ -8220,17 +9271,29 @@ mod tests {
         save_state(&dir, &st).unwrap();
         assert_eq!(run(&dir, &v(&["phase", "next", "--all"])).unwrap(), 0);
         let st = load_state(&dir).unwrap();
-        assert!(phases_done(&st.tasks[0]), "全部阶段应通过: {}", render_phases_line(&st.tasks[0]));
+        assert!(
+            phases_done(&st.tasks[0]),
+            "全部阶段应通过: {}",
+            render_phases_line(&st.tasks[0])
+        );
         // 全部完成后再 --all 报错
         let again = run(&dir, &v(&["phase", "next", "--all"]));
         assert!(again.is_err(), "无可推进阶段应报错: {again:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-        // 空备注时使用阶段要求作为备注
+    // 空备注时使用阶段要求作为备注
     #[test]
     fn slash_command_template_mentions_new_goal_commands() {
-        for k in ["goal finish", "phase", "--all", "insights", "auto-compact", "批量", "<evidence criterion="] {
+        for k in [
+            "goal finish",
+            "phase",
+            "--all",
+            "insights",
+            "auto-compact",
+            "批量",
+            "<evidence criterion=",
+        ] {
             assert!(SLASH_COMMAND.contains(k), "斜线命令模板缺少 `{k}`");
         }
     }
@@ -8240,8 +9303,14 @@ mod tests {
         let st = state_with(task_with_criteria(2, 2));
         let cp = compact_prompt(&st, 1000);
         assert!(cp.contains("goal finish"), "{cp}");
-        assert!(cp.contains("<evidence criterion="), "紧凑提示应引导标签证据：{cp}");
-        assert!(cp.contains("--criterion 2"), "紧凑提示应提示批量 evidence：{cp}");
+        assert!(
+            cp.contains("<evidence criterion="),
+            "紧凑提示应引导标签证据：{cp}"
+        );
+        assert!(
+            cp.contains("--criterion 2"),
+            "紧凑提示应提示批量 evidence：{cp}"
+        );
         assert!(cp.contains("goal achieve"), "{cp}");
         let full = continuation_prompt(&st, 1000);
         assert!(full.contains("goal finish"), "{full}");
@@ -8252,10 +9321,16 @@ mod tests {
         assert!(h.contains("phase next --all"), "help 应含 phase next --all");
         assert!(h.contains("管理命令批量收尾"), "help 应说明第四层节流");
         let zh = include_str!("../README.zh-CN.md");
-        assert!(zh.contains("管理命令批量收尾"), "中文 README 应含第四层说明");
+        assert!(
+            zh.contains("管理命令批量收尾"),
+            "中文 README 应含第四层说明"
+        );
         assert!(zh.contains("goal finish"), "中文 README 应含 finish");
         let en = include_str!("../README.md");
-        assert!(en.contains("Batched management commands"), "English README 应含第四层说明");
+        assert!(
+            en.contains("Batched management commands"),
+            "English README 应含第四层说明"
+        );
         assert!(en.contains("goal finish"), "English README 应含 finish");
     }
 
@@ -8264,11 +9339,26 @@ mod tests {
         let en = include_str!("../README.md");
         let zh = include_str!("../README.zh-CN.md");
         // 默认 README 是 English，首屏就带语言切换；中文版互相链接
-        assert!(en.contains("[简体中文](README.zh-CN.md)"), "English README 应链接到中文版");
-        assert!(en.contains("Anchor your AI coding sessions in tmux"), "README.md 应为 English");
-        assert!(!en.contains("管理命令批量收尾"), "README.md 不应残留大段中文");
-        assert!(zh.contains("[English](README.md)"), "中文 README 应链接回 English");
-        assert!(zh.contains("把 AI 编程会话锚在 tmux 里"), "README.zh-CN.md 应为简体中文");
+        assert!(
+            en.contains("[简体中文](README.zh-CN.md)"),
+            "English README 应链接到中文版"
+        );
+        assert!(
+            en.contains("Anchor your AI coding sessions in tmux"),
+            "README.md 应为 English"
+        );
+        assert!(
+            !en.contains("管理命令批量收尾"),
+            "README.md 不应残留大段中文"
+        );
+        assert!(
+            zh.contains("[English](README.md)"),
+            "中文 README 应链接回 English"
+        );
+        assert!(
+            zh.contains("把 AI 编程会话锚在 tmux 里"),
+            "README.zh-CN.md 应为简体中文"
+        );
         // 两份文件章节与关键命令对齐（English 片段, 中文片段）
         let pairs = [
             ("install.sh", "install.sh"),
@@ -8277,7 +9367,10 @@ mod tests {
             ("vc k <session>", "vc k <会话名>"),
             ("tmux -L va", "tmux -L va"),
             ("auto_compact_window", "auto_compact_window"),
-            ("https://vibe-coding-labs.github.io/vibe-anchor/", "https://vibe-coding-labs.github.io/vibe-anchor/"),
+            (
+                "https://vibe-coding-labs.github.io/vibe-anchor/",
+                "https://vibe-coding-labs.github.io/vibe-anchor/",
+            ),
         ];
         for (en_needle, zh_needle) in pairs {
             assert!(en.contains(en_needle), "English README 缺: {en_needle}");
@@ -8302,7 +9395,12 @@ mod tests {
         // 紧凑版：<900 字符；保留阶段/任务/待补标准/validate/预算/上下文/操作指令
         let mut st = state_with(task_with_phases(&["research", "implement", "review"]));
         st.tasks[0].validate = "cargo test".into();
-        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 完成 cargo test 通过".into(), auto: false });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/x.rs:1 完成 cargo test 通过".into(),
+            auto: false,
+        });
         st.tasks[0].validate_passes = 3;
         st.context_tokens = 1234;
         st.context_peak_tokens = 5000;
@@ -8336,7 +9434,12 @@ mod tests {
         let mut st3 = state_with(task_with_criteria(2, 2));
         st3.tasks[0].description = "D".repeat(2000);
         for i in 0..20 {
-            st3.tasks[0].evidence.push(Evidence { ts: i, criterion: 1, note: format!("e{i} ").repeat(500), auto: false });
+            st3.tasks[0].evidence.push(Evidence {
+                ts: i,
+                criterion: 1,
+                note: format!("e{i} ").repeat(500),
+                auto: false,
+            });
         }
         let p3 = compact_prompt(&st3, 1000);
         assert!(p3.chars().count() < 900, "{} 字符", p3.chars().count());
@@ -8345,13 +9448,20 @@ mod tests {
         assert!(full.contains("【自审清单】"), "{full}");
         assert!(full.contains("【省 token 规则】"), "{full}");
         // 完整版 > 紧凑版（默认省一半以上）
-        assert!(full.chars().count() > n * 2, "full={} compact={n}", full.chars().count());
+        assert!(
+            full.chars().count() > n * 2,
+            "full={} compact={n}",
+            full.chars().count()
+        );
     }
 
     #[test]
     fn insights_aggregate_and_watchdog_parse() {
         // watchdog 日志行解析（纯函数）
-        let (sess, act, _) = parse_watchdog_line("[2026-12-27 22:49:56] /home/u/proj va-proj-1 nudged T7 — idle 673s，已投递续跑指令").unwrap();
+        let (sess, act, _) = parse_watchdog_line(
+            "[2026-12-27 22:49:56] /home/u/proj va-proj-1 nudged T7 — idle 673s，已投递续跑指令",
+        )
+        .unwrap();
         assert_eq!(sess, "va-proj-1");
         assert_eq!(act, "nudged");
         assert!(parse_watchdog_line("not a log line").is_none());
@@ -8368,7 +9478,12 @@ mod tests {
                 criteria: vec!["c1".into(), "c2".into()],
                 validate: "true".into(),
                 status: "active".into(),
-                evidence: vec![Evidence { ts: ev_ts, criterion: 1, note: note.into(), auto: false }],
+                evidence: vec![Evidence {
+                    ts: ev_ts,
+                    criterion: 1,
+                    note: note.into(),
+                    auto: false,
+                }],
                 ..Default::default()
             });
             st.lifecycle = lc.into();
@@ -8379,8 +9494,20 @@ mod tests {
         };
         let now = 2_000_000_000i64;
         let states = vec![
-            (dir.join("a"), mk(3_000_000_000, "achieved", &"长".repeat(1500), now - 3600, 0)),
-            (dir.join("b"), mk(100_000, "pursuing", "src/x.rs:1 完成 cargo test 通过", now - 3 * 86400, 2)),
+            (
+                dir.join("a"),
+                mk(3_000_000_000, "achieved", &"长".repeat(1500), now - 3600, 0),
+            ),
+            (
+                dir.join("b"),
+                mk(
+                    100_000,
+                    "pursuing",
+                    "src/x.rs:1 完成 cargo test 通过",
+                    now - 3 * 86400,
+                    2,
+                ),
+            ),
             (dir.join("c"), mk(0, "achieved", "done", now - 100, 0)),
         ];
         let wd = vec![
@@ -8418,8 +9545,12 @@ mod tests {
         assert!(txt.contains("建议："), "{txt}");
         // nudge 热点 / rotate 热点建议在阈值触发时出现
         let mut wd2: Vec<String> = Vec::new();
-        for _ in 0..12 { wd2.push("[2026-12-27 10:00:00] /d va-hot-1 nudged T1 — idle".to_string()); }
-        for _ in 0..4 { wd2.push("[2026-12-27 10:00:00] /d va-rot-1 rotated T1 — 超阈值".to_string()); }
+        for _ in 0..12 {
+            wd2.push("[2026-12-27 10:00:00] /d va-hot-1 nudged T1 — idle".to_string());
+        }
+        for _ in 0..4 {
+            wd2.push("[2026-12-27 10:00:00] /d va-rot-1 rotated T1 — 超阈值".to_string());
+        }
         let ins2 = build_insights(&states, &wd2, now, 5);
         let j2 = ins2.suggestions.join("\n");
         assert!(j2.contains("nudge 热点"), "{j2}");
@@ -8431,8 +9562,14 @@ mod tests {
     fn rotate_threshold_env_override_and_watchdog_condition() {
         // 纯解析：缺省/非法 → 默认 150k；<=0 关闭；正数生效
         assert_eq!(parse_rotate_context_threshold(None), ROTATE_CONTEXT_TOKENS);
-        assert_eq!(parse_rotate_context_threshold(Some("")), ROTATE_CONTEXT_TOKENS);
-        assert_eq!(parse_rotate_context_threshold(Some("abc")), ROTATE_CONTEXT_TOKENS);
+        assert_eq!(
+            parse_rotate_context_threshold(Some("")),
+            ROTATE_CONTEXT_TOKENS
+        );
+        assert_eq!(
+            parse_rotate_context_threshold(Some("abc")),
+            ROTATE_CONTEXT_TOKENS
+        );
         assert_eq!(parse_rotate_context_threshold(Some("200000")), 200_000);
         assert_eq!(parse_rotate_context_threshold(Some(" 80000 ")), 80_000);
         assert_eq!(parse_rotate_context_threshold(Some("0")), u64::MAX);
@@ -8440,9 +9577,15 @@ mod tests {
         // rotate_needed 双条件互相独立：只有字节超 / 只有上下文超 都触发
         assert!(rotate_needed(ROTATE_BYTES, 0));
         assert!(rotate_needed(0, rotate_context_threshold()));
-        assert!(!rotate_needed(ROTATE_BYTES - 1, rotate_context_threshold() - 1));
+        assert!(!rotate_needed(
+            ROTATE_BYTES - 1,
+            rotate_context_threshold() - 1
+        ));
         // 旧阈值下被放过的高上下文（324k tokens、34MiB transcript）现在必须触发 rotate
-        assert!(rotate_needed(34 * 1024 * 1024, 324_266), "上轮 goal 的 324k 上下文应触发 rotate");
+        assert!(
+            rotate_needed(34 * 1024 * 1024, 324_266),
+            "上轮 goal 的 324k 上下文应触发 rotate"
+        );
         // 150k 阈值边界
         assert!(!rotate_needed(0, 149_999));
         assert!(rotate_needed(0, 150_000));
@@ -8454,7 +9597,10 @@ mod tests {
         assert!(!rotate_needed(0, 0));
         assert!(!rotate_needed(ROTATE_BYTES - 1, 1000));
         assert!(rotate_needed(ROTATE_BYTES, 0), "transcript 字节超阈值");
-        assert!(rotate_needed(0, rotate_context_threshold()), "上下文 token 超阈值");
+        assert!(
+            rotate_needed(0, rotate_context_threshold()),
+            "上下文 token 超阈值"
+        );
         assert!(!rotate_needed(0, rotate_context_threshold() - 1));
         // continuation_prompt：显示 tokens/峰值；达到阈值给【上下文将满】；未达到不给
         let mut st = state_with(task_with_criteria(2, 2));
@@ -8474,8 +9620,18 @@ mod tests {
         // audit 效率字段
         st.budget.tokens_used = 1000;
         st.tasks[0].status = "achieved".into();
-        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/x.rs:1 完成并 cargo test 通过".into(), auto: false });
-        st.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/x.rs:2 实测 exit 0".into(), auto: false });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/x.rs:1 完成并 cargo test 通过".into(),
+            auto: false,
+        });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "src/x.rs:2 实测 exit 0".into(),
+            auto: false,
+        });
         st.deduped_records = 7;
         let a = build_audit(&st, 1000);
         assert_eq!(a.tokens_per_evidence, 500);
@@ -8484,7 +9640,10 @@ mod tests {
         assert_eq!(a.context_tokens, rotate_context_threshold());
         assert_eq!(a.deduped_records, 7);
         let txt = render_audit(&a);
-        assert!(txt.contains("效率：每证据 500 tokens；每完成任务 1000 tokens"), "{txt}");
+        assert!(
+            txt.contains("效率：每证据 500 tokens；每完成任务 1000 tokens"),
+            "{txt}"
+        );
         assert!(txt.contains("已去重 7 条重复记录"), "{txt}");
         let rp = render_report(&st, 1000);
         assert!(rp.contains("- 上下文："), "{rp}");
@@ -8499,7 +9658,15 @@ mod tests {
     #[test]
     fn budget_exhausted_detail_and_extend_semantics() {
         let mut st = state_with(task_with_criteria(1, 2));
-        st.budget = Budget { turns_used: 5, turns_max: 5, tokens_used: 10, tokens_max: 0, minutes_max: 0, started_at: 0, ..Default::default() };
+        st.budget = Budget {
+            turns_used: 5,
+            turns_max: 5,
+            tokens_used: 10,
+            tokens_max: 0,
+            minutes_max: 0,
+            started_at: 0,
+            ..Default::default()
+        };
         let (axis, detail) = budget_exhausted_detail(&st, 1000).unwrap();
         assert_eq!(axis, "turns");
         assert!(detail.contains("turns 5/5"));
@@ -8537,16 +9704,25 @@ mod tests {
         let mut t = task_with_criteria(2, 2);
         assert_eq!(apply_validate(&mut t, None, 1000), "failed");
         assert_eq!(t.validate_fail_count, 1);
-        assert_eq!(t.validate_retry_after, 1000 + validate_retry_backoff_secs(1));
+        assert_eq!(
+            t.validate_retry_after,
+            1000 + validate_retry_backoff_secs(1)
+        );
         assert!(validate_in_backoff(&t, 1000));
-        assert_eq!(validate_backoff_remaining(&t, 1000), validate_retry_backoff_secs(1));
+        assert_eq!(
+            validate_backoff_remaining(&t, 1000),
+            validate_retry_backoff_secs(1)
+        );
         assert!(!validate_in_backoff(&t, t.validate_retry_after + 1));
         // 连续失败累加、退避加大
         assert_eq!(apply_validate(&mut t, None, 2000), "failed");
         assert_eq!(t.validate_fail_count, 2);
         assert!(t.validate_retry_after > 2000 + validate_retry_backoff_secs(1));
         // 成功清零
-        assert_eq!(apply_validate(&mut t, Some("exit 0".into()), 2010), "passed");
+        assert_eq!(
+            apply_validate(&mut t, Some("exit 0".into()), 2010),
+            "passed"
+        );
         assert_eq!(t.validate_fail_count, 0);
         assert_eq!(t.validate_retry_after, 0);
         assert_eq!(t.validate_passes, 1);
@@ -8590,19 +9766,34 @@ mod tests {
         let t0 = std::time::Instant::now();
         let to = run_validate_with_timeout(&dir, "sleep 30", 1).unwrap_err();
         assert!(to.contains("超时"), "{to}");
-        assert!(t0.elapsed() < std::time::Duration::from_secs(10), "超时应尽快返回");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(10),
+            "超时应尽快返回"
+        );
         let _ = std::fs::remove_dir_all(&dir);
         // 4) apply_validate_run 失败时记录 last_validate_error，成功时清空
         let mut t = task_with_criteria(2, 2);
         t.validate = "exit 2".into();
-        let (out, summary) = apply_validate_run(&mut t, std::path::Path::new("/tmp"), "echo oops >&2; exit 2", 1);
+        let (out, summary) = apply_validate_run(
+            &mut t,
+            std::path::Path::new("/tmp"),
+            "echo oops >&2; exit 2",
+            1,
+        );
         assert_eq!(out, "failed");
         assert!(summary.contains("oops"));
-        assert!(t.last_validate_error.contains("oops"), "失败摘要应落到 last_validate_error");
+        assert!(
+            t.last_validate_error.contains("oops"),
+            "失败摘要应落到 last_validate_error"
+        );
         assert_eq!(t.validate_passes, 0);
-        let (out2, _) = apply_validate_run(&mut t, std::path::Path::new("/tmp"), "echo ok-passed", 2);
+        let (out2, _) =
+            apply_validate_run(&mut t, std::path::Path::new("/tmp"), "echo ok-passed", 2);
         assert_eq!(out2, "passed");
-        assert!(t.last_validate_error.is_empty(), "成功应清空 last_validate_error");
+        assert!(
+            t.last_validate_error.is_empty(),
+            "成功应清空 last_validate_error"
+        );
         assert_eq!(t.validate_passes, 1);
         // 5) 轮数门禁：0/2、1/2 拒绝，2/2 放行；无 validate 或无 criteria 放行
         assert!(validate_rounds_gate(&t).unwrap().contains("1/2"));
@@ -8616,7 +9807,8 @@ mod tests {
         assert!(validate_rounds_gate(&no_crit).is_none());
         // 6) continuation prompt 展示 validate 失败摘要
         let mut st = state_with(task_with_criteria(2, 2));
-        st.tasks[0].last_validate_error = "`cargo test` 失败（退出码 101）：test a ... FAILED".into();
+        st.tasks[0].last_validate_error =
+            "`cargo test` 失败（退出码 101）：test a ... FAILED".into();
         let p = continuation_prompt(&st, 0);
         assert!(p.contains("【validate 上次失败】"), "{}", p);
         assert!(p.contains("test a ... FAILED"));
@@ -8627,10 +9819,17 @@ mod tests {
         std::fs::write(&sp, serde_json::to_string_pretty(&serde_json::json!({
             "hooks": {"Stop": [{"matcher": "", "hooks": [{"type": "command", "command": cmd, "timeout": 15}]}]}
         })).unwrap()).unwrap();
-        assert!(add_event_hook(&sp, "Stop", "", cmd, 130).unwrap(), "应升级旧 timeout");
-        let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
+        assert!(
+            add_event_hook(&sp, "Stop", "", cmd, 130).unwrap(),
+            "应升级旧 timeout"
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&sp).unwrap()).unwrap();
         assert_eq!(v["hooks"]["Stop"][0]["hooks"][0]["timeout"], 130);
-        assert!(!add_event_hook(&sp, "Stop", "", cmd, 130).unwrap(), "已是 130 应幂等不再改");
+        assert!(
+            !add_event_hook(&sp, "Stop", "", cmd, 130).unwrap(),
+            "已是 130 应幂等不再改"
+        );
         let _ = std::fs::remove_file(&sp);
     }
 
@@ -8659,19 +9858,37 @@ mod tests {
         // help_text 说明新机制
         let h = help_text();
         assert!(h.contains("message.id 去重"), "help 应说明 token 去重");
-        assert!(h.contains("上下文成本") && h.contains("GOAL_ROTATE_CONTEXT_TOKENS"), "help 应说明上下文阈值");
+        assert!(
+            h.contains("上下文成本") && h.contains("GOAL_ROTATE_CONTEXT_TOKENS"),
+            "help 应说明上下文阈值"
+        );
         assert!(h.contains("【省 token 规则】"), "help 应说明省 token 规则");
         // audit/report 效率指标字段齐全
         let mut st2 = state_with(task_with_criteria(2, 2));
         st2.budget.tokens_used = 400;
         st2.tasks[0].status = "achieved".into();
-        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 完成并 cargo test 通过".into(), auto: false });
-        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/a.rs:2 实测 exit 0".into(), auto: false });
+        st2.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/a.rs:1 完成并 cargo test 通过".into(),
+            auto: false,
+        });
+        st2.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "src/a.rs:2 实测 exit 0".into(),
+            auto: false,
+        });
         st2.context_peak_tokens = 2222;
         st2.deduped_records = 3;
         let a = build_audit(&st2, 1000);
         let j = serde_json::to_value(&a).unwrap();
-        for k in ["tokens_per_evidence", "tokens_per_task", "context_peak_tokens", "deduped_records"] {
+        for k in [
+            "tokens_per_evidence",
+            "tokens_per_task",
+            "context_peak_tokens",
+            "deduped_records",
+        ] {
             assert!(j.get(k).is_some(), "audit JSON 缺字段 {k}");
         }
         assert_eq!(a.tokens_per_evidence, 200);
@@ -8692,20 +9909,41 @@ mod tests {
     fn review_freshness_verify_and_evidence_anchors() {
         // 1) 指纹解析与新鲜度纯函数
         let rv_fresh = "## 改动摘要（git）\n\n- 改动指纹：abc123\n";
-        assert_eq!(parse_review_fingerprint(rv_fresh).as_deref(), Some("abc123"));
-        assert_eq!(review_freshness(Some(rv_fresh), Some("abc123"), 0, 0), ReviewState::Fresh);
-        assert_eq!(review_freshness(Some(rv_fresh), Some("def456"), 0, 0), ReviewState::Stale);
-        assert_eq!(review_freshness(None, Some("abc"), 0, 0), ReviewState::Missing);
+        assert_eq!(
+            parse_review_fingerprint(rv_fresh).as_deref(),
+            Some("abc123")
+        );
+        assert_eq!(
+            review_freshness(Some(rv_fresh), Some("abc123"), 0, 0),
+            ReviewState::Fresh
+        );
+        assert_eq!(
+            review_freshness(Some(rv_fresh), Some("def456"), 0, 0),
+            ReviewState::Stale
+        );
+        assert_eq!(
+            review_freshness(None, Some("abc"), 0, 0),
+            ReviewState::Missing
+        );
         // 非 git（无指纹）：mtime 退化判定
         let rv_nogit = "- 改动指纹：无（非 git 仓库）\n";
-        assert_eq!(review_freshness(Some(rv_nogit), None, 100, 50), ReviewState::Legacy);
-        assert_eq!(review_freshness(Some(rv_nogit), None, 100, 500), ReviewState::Stale);
+        assert_eq!(
+            review_freshness(Some(rv_nogit), None, 100, 50),
+            ReviewState::Legacy
+        );
+        assert_eq!(
+            review_freshness(Some(rv_nogit), None, 100, 500),
+            ReviewState::Stale
+        );
         // 2) 真实 git 目录：review → 改代码 → stale → 重新 review → fresh
         let dir = std::env::temp_dir().join(format!("va-goal-rvf-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
         let git = |args: &[&str]| {
-            let _ = std::process::Command::new("git").args(args).current_dir(&dir).output();
+            let _ = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&dir)
+                .output();
         };
         git(&["init", "-q", "."]);
         git(&["config", "user.email", "t@t"]);
@@ -8714,49 +9952,108 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "-qm", "init"]);
         let mut st = state_with(task_with_criteria(1, 2));
-        st.tasks[0].phases = vec![
-            Phase { name: "review".into(), status: "active".into(), ..Default::default() },
-        ];
+        st.tasks[0].phases = vec![Phase {
+            name: "review".into(),
+            status: "active".into(),
+            ..Default::default()
+        }];
         // 尚未 review → Missing，且 phase_gate_check 应拒绝
-        assert_eq!(review_state_for(&dir, &st.tasks[0], "T1"), ReviewState::Missing);
+        assert_eq!(
+            review_state_for(&dir, &st.tasks[0], "T1"),
+            ReviewState::Missing
+        );
         assert!(phase_gate_check(&st.tasks[0], "review", "T1", &dir, "").is_some());
         // 写 review（带当前指纹）
         std::fs::create_dir_all(goal_dir(&dir)).unwrap();
         let fp = worktree_fingerprint(&dir).unwrap();
-        std::fs::write(goal_dir(&dir).join("review-T1.md"), format!("## 改动摘要（git）\n\n- 改动指纹：{fp}\n")).unwrap();
-        assert_eq!(review_state_for(&dir, &st.tasks[0], "T1"), ReviewState::Fresh);
+        std::fs::write(
+            goal_dir(&dir).join("review-T1.md"),
+            format!("## 改动摘要（git）\n\n- 改动指纹：{fp}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            review_state_for(&dir, &st.tasks[0], "T1"),
+            ReviewState::Fresh
+        );
         assert!(phase_gate_check(&st.tasks[0], "review", "T1", &dir, "").is_none());
         // 改代码 → stale → phase next 被拒
         std::fs::write(dir.join("a.txt"), "two\n").unwrap();
-        assert_eq!(review_state_for(&dir, &st.tasks[0], "T1"), ReviewState::Stale);
+        assert_eq!(
+            review_state_for(&dir, &st.tasks[0], "T1"),
+            ReviewState::Stale
+        );
         let msg = phase_gate_check(&st.tasks[0], "review", "T1", &dir, "").unwrap();
         assert!(msg.contains("已过期"), "{msg}");
         // 重新 review → fresh
         let fp2 = worktree_fingerprint(&dir).unwrap();
         assert_ne!(fp, fp2);
-        std::fs::write(goal_dir(&dir).join("review-T1.md"), format!("## 改动摘要（git）\n\n- 改动指纹：{fp2}\n")).unwrap();
-        assert_eq!(review_state_for(&dir, &st.tasks[0], "T1"), ReviewState::Fresh);
+        std::fs::write(
+            goal_dir(&dir).join("review-T1.md"),
+            format!("## 改动摘要（git）\n\n- 改动指纹：{fp2}\n"),
+        )
+        .unwrap();
+        assert_eq!(
+            review_state_for(&dir, &st.tasks[0], "T1"),
+            ReviewState::Fresh
+        );
         // 3) goal verify / static_verify_checks：完整任务全 PASS；缺证据/轮数/stale 全 FAIL
         let mut st2 = state_with(task_with_criteria(2, 2));
         st2.tasks[0].phases = vec![
-            Phase { name: "review".into(), status: "passed".into(), ..Default::default() },
-            Phase { name: "verify".into(), status: "passed".into(), ..Default::default() },
+            Phase {
+                name: "review".into(),
+                status: "passed".into(),
+                ..Default::default()
+            },
+            Phase {
+                name: "verify".into(),
+                status: "passed".into(),
+                ..Default::default()
+            },
         ];
-        st2.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:1 实现并 cargo test 通过".into(), auto: false });
-        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/goal.rs:2 实测 exit 0".into(), auto: false });
+        st2.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/goal.rs:1 实现并 cargo test 通过".into(),
+            auto: false,
+        });
+        st2.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "src/goal.rs:2 实测 exit 0".into(),
+            auto: false,
+        });
         st2.tasks[0].validate_passes = 2;
         // 此时没有 review 产物 → verify 该项 FAIL（dir 有 git 且无 review-T1.md）
-        let _ = std::fs::write(goal_dir(&dir).join("review-T1.md"), format!("- 改动指纹：{fp2}\n"));
+        let _ = std::fs::write(
+            goal_dir(&dir).join("review-T1.md"),
+            format!("- 改动指纹：{fp2}\n"),
+        );
         let items = verify_checks(&st2, 0, &dir);
-        assert!(items.iter().all(|i| i.pass), "全应 PASS：{:?}", items.iter().map(|i| (&i.name, i.pass, &i.detail)).collect::<Vec<_>>());
+        assert!(
+            items.iter().all(|i| i.pass),
+            "全应 PASS：{:?}",
+            items
+                .iter()
+                .map(|i| (&i.name, i.pass, &i.detail))
+                .collect::<Vec<_>>()
+        );
         // 缺一条证据 → FAIL
         st2.tasks[0].evidence.pop();
         let items2 = verify_checks(&st2, 0, &dir);
         assert!(items2.iter().any(|i| i.name == "验收证据" && !i.pass));
         // validate 轮数不足 → FAIL
-        st2.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "src/goal.rs:2 实测 exit 0".into(), auto: false });
+        st2.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "src/goal.rs:2 实测 exit 0".into(),
+            auto: false,
+        });
         st2.tasks[0].validate_passes = 1;
-        assert!(verify_checks(&st2, 0, &dir).iter().any(|i| i.name == "validate" && !i.pass));
+        assert!(
+            verify_checks(&st2, 0, &dir)
+                .iter()
+                .any(|i| i.name == "validate" && !i.pass)
+        );
         // static_verify_checks（report 用）不含磁盘 review，全绿
         st2.tasks[0].validate_passes = 2;
         assert!(static_verify_checks(&st2, 0).iter().all(|i| i.pass));
@@ -8764,23 +10061,47 @@ mod tests {
         st3.tasks[0].validate_passes = 1;
         let rp = render_report(&st3, 0);
         assert!(rp.contains("## 验收自检"), "{}", rp);
-        assert!(rp.contains("✗ validate"), "报告自检应标出 validate 未过：{}", rp);
+        assert!(
+            rp.contains("✗ validate"),
+            "报告自检应标出 validate 未过：{}",
+            rp
+        );
         // 4) 证据路径锚点
-        let ps = extract_paths("改了 src/goal.rs:123 和 ./foo/bar.sh，还有 https://x.com/a.html 不算");
+        let ps =
+            extract_paths("改了 src/goal.rs:123 和 ./foo/bar.sh，还有 https://x.com/a.html 不算");
         assert!(ps.contains(&"src/goal.rs".to_string()), "{:?}", ps);
         assert!(ps.contains(&"foo/bar.sh".to_string()), "{:?}", ps);
         assert!(!ps.iter().any(|p| p.contains("x.com")), "{:?}", ps);
-        let miss = missing_anchors("改了 src/definitely-not-exist-xyz.rs:10 并跑通", Path::new("/tmp"));
+        let miss = missing_anchors(
+            "改了 src/definitely-not-exist-xyz.rs:10 并跑通",
+            Path::new("/tmp"),
+        );
         assert_eq!(miss, vec!["src/definitely-not-exist-xyz.rs".to_string()]);
-        assert!(missing_anchors("改了 src/goal.rs:10 并跑通", Path::new(env!("CARGO_MANIFEST_DIR"))).is_empty());
+        assert!(
+            missing_anchors(
+                "改了 src/goal.rs:10 并跑通",
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+            )
+            .is_empty()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn report_contains_quality_summary() {
         let mut st = state_with(task_with_criteria(2, 0));
-        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(), auto: false });
-        st.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "cargo test --release 输出 77 passed 0 failed".into(), auto: true });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(),
+            auto: false,
+        });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "cargo test --release 输出 77 passed 0 failed".into(),
+            auto: true,
+        });
         let r = render_report(&st, 1000);
         assert!(r.contains("## 质量摘要（真实产出）"), "{r}");
         assert!(r.contains("证据合格率 100%"), "{r}");
@@ -8791,9 +10112,24 @@ mod tests {
     #[test]
     fn status_and_audit_show_quality_summary() {
         let mut st = state_with(task_with_criteria(2, 0));
-        st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(), auto: false });
-        st.tasks[0].evidence.push(Evidence { ts: 2, criterion: 2, note: "cargo test --release 输出 76 passed 0 failed".into(), auto: true });
-        st.tasks[0].evidence.push(Evidence { ts: 3, criterion: 1, note: "done".into(), auto: false });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "src/goal.rs:276 evidence_quality 单测通过 exit 0".into(),
+            auto: false,
+        });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: "cargo test --release 输出 76 passed 0 failed".into(),
+            auto: true,
+        });
+        st.tasks[0].evidence.push(Evidence {
+            ts: 3,
+            criterion: 1,
+            note: "done".into(),
+            auto: false,
+        });
         st.budget.turns_used = 3;
         let stxt = render_status(&st, 1000);
         assert!(stxt.contains("质量：证据合格率"), "{stxt}");
@@ -8822,12 +10158,30 @@ mod tests {
             risk: "high".into(),
             methodology: "tdd".into(),
             phases: vec![
-                Phase { name: "red".into(), status: "passed".into(), ..Default::default() },
-                Phase { name: "review".into(), status: "passed".into(), ..Default::default() },
+                Phase {
+                    name: "red".into(),
+                    status: "passed".into(),
+                    ..Default::default()
+                },
+                Phase {
+                    name: "review".into(),
+                    status: "passed".into(),
+                    ..Default::default()
+                },
             ],
             evidence: vec![
-                Evidence { ts: 1, criterion: 1, note: "src/a.rs:1 实现并 cargo test passed".into(), auto: false },
-                Evidence { ts: 2, criterion: 2, note: "src/a.rs:2 实测 exit 0".into(), auto: false },
+                Evidence {
+                    ts: 1,
+                    criterion: 1,
+                    note: "src/a.rs:1 实现并 cargo test passed".into(),
+                    auto: false,
+                },
+                Evidence {
+                    ts: 2,
+                    criterion: 2,
+                    note: "src/a.rs:2 实测 exit 0".into(),
+                    auto: false,
+                },
             ],
             validate_passes: 3,
             auto_achieved: false,
@@ -8835,11 +10189,35 @@ mod tests {
         });
         st.goal_id = "g-audit".into();
         st.lifecycle = L_ACHIEVED.into();
-        st.budget = Budget { turns_used: 4, turns_max: 10, tokens_used: 500, tokens_max: 1000, minutes_max: 60, started_at: 1000, ..Default::default() };
-        st.history.push(HistoryEntry { ts: 1, event: "evidence".into(), note: "x".into() });
-        st.history.push(HistoryEntry { ts: 1, event: "validate-failed".into(), note: "T1: err".into() });
-        st.history.push(HistoryEntry { ts: 2, event: "rotate".into(), note: "rotate session".into() });
-        st.history.push(HistoryEntry { ts: 3, event: "task-achieved".into(), note: "T1".into() });
+        st.budget = Budget {
+            turns_used: 4,
+            turns_max: 10,
+            tokens_used: 500,
+            tokens_max: 1000,
+            minutes_max: 60,
+            started_at: 1000,
+            ..Default::default()
+        };
+        st.history.push(HistoryEntry {
+            ts: 1,
+            event: "evidence".into(),
+            note: "x".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 1,
+            event: "validate-failed".into(),
+            note: "T1: err".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 2,
+            event: "rotate".into(),
+            note: "rotate session".into(),
+        });
+        st.history.push(HistoryEntry {
+            ts: 3,
+            event: "task-achieved".into(),
+            note: "T1".into(),
+        });
         st.turns_since_progress = 2;
         let a = build_audit(&st, 1000 + 300);
         assert_eq!(a.goal_id, "g-audit");
@@ -8862,7 +10240,13 @@ mod tests {
         assert!(txt.contains("tokens: 500/1000（50%）"));
         assert!(txt.contains("validate 失败 1 次"), "{}", txt);
         assert!(txt.contains("rotate 1 次"));
-        assert!(txt.contains("T1 实现某功能 [achieved] fix/high[strict] tdd 阶段 2/2 证据 2 validate 3/3 human"), "{}", txt);
+        assert!(
+            txt.contains(
+                "T1 实现某功能 [achieved] fix/high[strict] tdd 阶段 2/2 证据 2 validate 3/3 human"
+            ),
+            "{}",
+            txt
+        );
         // JSON 可序列化且字段齐全
         let j = serde_json::to_value(&a).unwrap();
         assert_eq!(j["tokens"]["pct"], 50);
@@ -8915,7 +10299,10 @@ mod tests {
         st.goal_id = "g-hookdir".into();
         st.lifecycle = L_PURSUING.into();
         save_state(&root, &st).unwrap();
-        let input = HookInput { cwd: sub.to_string_lossy().to_string(), ..Default::default() };
+        let input = HookInput {
+            cwd: sub.to_string_lossy().to_string(),
+            ..Default::default()
+        };
         assert_eq!(resolve_hook_dir_with_env(&input, "").unwrap(), root);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -8932,7 +10319,10 @@ mod tests {
         let att = rebuild_guard_reason("va-x-1", 2, "auto", "/proj/a", "/proj/a").unwrap();
         assert!(att.contains("拒绝"), "{att}");
         let cross = rebuild_guard_reason("va-x-1", 0, "auto", "/proj/b", "/proj/a").unwrap();
-        assert!(cross.contains("跨项目") || cross.contains("不一致"), "{cross}");
+        assert!(
+            cross.contains("跨项目") || cross.contains("不一致"),
+            "{cross}"
+        );
         assert!(rebuild_guard_reason("va-x-1", 0, "auto", "", "/proj/a").is_none());
     }
 
@@ -8949,21 +10339,26 @@ mod tests {
 
     #[test]
     fn registry_get_does_not_cross_project_by_short_name() {
-        let r = crate::store::Registry { sessions: vec![crate::store::SessionRec {
-            session: "va-markdown-ren-1".into(),
-            dir: "/home/u/markdown-render".into(),
-            launcher: "x".into(),
-            command: "x".into(),
-            args: vec![],
-            mode: "auto".into(),
-            created_at: 1,
-            last_activity: String::new(),
-            last_attached_at: 0,
-            active_secs: 0,
-            last_sample_at: 0,
-            last_state: String::new(),
-        }] };
-        assert!(r.get("markdown-render").is_none(), "短名/目录后缀不得命中，避免跨项目串台");
+        let r = crate::store::Registry {
+            sessions: vec![crate::store::SessionRec {
+                session: "va-markdown-ren-1".into(),
+                dir: "/home/u/markdown-render".into(),
+                launcher: "x".into(),
+                command: "x".into(),
+                args: vec![],
+                mode: "auto".into(),
+                created_at: 1,
+                last_activity: String::new(),
+                last_attached_at: 0,
+                active_secs: 0,
+                last_sample_at: 0,
+                last_state: String::new(),
+            }],
+        };
+        assert!(
+            r.get("markdown-render").is_none(),
+            "短名/目录后缀不得命中，避免跨项目串台"
+        );
         assert!(r.get("ren-1").is_none());
     }
 
@@ -9038,14 +10433,24 @@ mod tests {
         let d1 = dir.clone();
         let h1 = std::thread::spawn(move || {
             update_state(&d1, |st| {
-                st.tasks[0].evidence.push(Evidence { ts: 1, criterion: 1, note: "thread A evidence".into(), auto: false });
-            }).unwrap();
+                st.tasks[0].evidence.push(Evidence {
+                    ts: 1,
+                    criterion: 1,
+                    note: "thread A evidence".into(),
+                    auto: false,
+                });
+            })
+            .unwrap();
         });
         let d2 = dir.clone();
         let h2 = std::thread::spawn(move || {
-            update_state(&d2, |st| { st.budget.turns_used = 7; }).unwrap();
+            update_state(&d2, |st| {
+                st.budget.turns_used = 7;
+            })
+            .unwrap();
         });
-        h1.join().unwrap(); h2.join().unwrap();
+        h1.join().unwrap();
+        h2.join().unwrap();
         let back = load_state(&dir).unwrap();
         assert_eq!(back.budget.turns_used, 7);
         assert_eq!(back.tasks[0].evidence.len(), 1);
@@ -9065,8 +10470,16 @@ mod tests {
         st.goal_id = "parent-g".into();
         save_state(&root, &st).unwrap();
         std::fs::create_dir_all(child.join(".git")).unwrap();
-        assert_eq!(project_root_with_state(&sub), None, "越过 .git 边界不得借父项目 state");
-        assert_eq!(resolve_project_dir(&sub), sub, "无 state 的独立项目解析到自己是");
+        assert_eq!(
+            project_root_with_state(&sub),
+            None,
+            "越过 .git 边界不得借父项目 state"
+        );
+        assert_eq!(
+            resolve_project_dir(&sub),
+            sub,
+            "无 state 的独立项目解析到自己是"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -9081,8 +10494,14 @@ mod tests {
         let mut se = state_with(task_with_criteria(1, 0));
         se.goal_id = "env-g".into();
         save_state(&env_proj, &se).unwrap();
-        let input = HookInput { cwd: cwd_dir.to_string_lossy().to_string(), ..Default::default() };
-        assert_eq!(resolve_hook_dir_with_env(&input, &env_proj.to_string_lossy()).unwrap(), env_proj);
+        let input = HookInput {
+            cwd: cwd_dir.to_string_lossy().to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            resolve_hook_dir_with_env(&input, &env_proj.to_string_lossy()).unwrap(),
+            env_proj
+        );
         let _ = std::fs::remove_dir_all(&env_proj);
         let _ = std::fs::remove_dir_all(&cwd_dir);
     }
@@ -9116,27 +10535,47 @@ mod tests {
         }
 
         // 项目 A、B 各自 plan/start（直接调用 goal::run，模拟 CLI）
-        assert_eq!(crate::goal::run(&a, &["plan".into(), "goal A mission".into()]).unwrap(), 0);
-        assert_eq!(crate::goal::run(&b, &["plan".into(), "goal B mission".into()]).unwrap(), 0);
+        assert_eq!(
+            crate::goal::run(&a, &["plan".into(), "goal A mission".into()]).unwrap(),
+            0
+        );
+        assert_eq!(
+            crate::goal::run(&b, &["plan".into(), "goal B mission".into()]).unwrap(),
+            0
+        );
         for (d, title) in [(&a, "task A"), (&b, "task B")] {
             let args: Vec<String> = vec![
-                "task-add".into(), "--title".into(), title.into(),
-                "--criteria".into(), "c1;;c2".into(),
-                "--validate".into(), "true".into(),
-                "--methodology".into(), "light".into(),
-                "--kind".into(), "docs".into(),
-                "--risk".into(), "low".into(),
+                "task-add".into(),
+                "--title".into(),
+                title.into(),
+                "--criteria".into(),
+                "c1;;c2".into(),
+                "--validate".into(),
+                "true".into(),
+                "--methodology".into(),
+                "light".into(),
+                "--kind".into(),
+                "docs".into(),
+                "--risk".into(),
+                "low".into(),
             ];
             assert_eq!(crate::goal::run(d, &args).unwrap(), 0);
-            assert_eq!(crate::goal::run(d, &["start".into(), "--turns".into(), "10".into()]).unwrap(), 0);
+            assert_eq!(
+                crate::goal::run(d, &["start".into(), "--turns".into(), "10".into()]).unwrap(),
+                0
+            );
         }
         // 子目录执行：A/sub 只写 A，B/sub 只写 B
         let ev_a: Vec<String> = vec![
-            "evidence".into(), "--criterion".into(), "1".into(),
+            "evidence".into(),
+            "--criterion".into(),
+            "1".into(),
             "PROJA concurrent evidence written from subdir; cargo test passed exit 0".into(),
         ];
         let ev_b: Vec<String> = vec![
-            "evidence".into(), "--criterion".into(), "1".into(),
+            "evidence".into(),
+            "--criterion".into(),
+            "1".into(),
             "PROJB concurrent evidence written from subdir; cargo test passed exit 0".into(),
         ];
         let da = a.join("sub");
@@ -9155,18 +10594,31 @@ mod tests {
                 crate::goal::run(&db, &v).unwrap();
             }
         });
-        h1.join().unwrap(); h2.join().unwrap();
+        h1.join().unwrap();
+        h2.join().unwrap();
         let sa = load_state(&a).unwrap();
         let sb = load_state(&b).unwrap();
         assert!(sa.mission.contains("goal A"), "{}", sa.mission);
         assert!(sb.mission.contains("goal B"), "{}", sb.mission);
         assert_eq!(sa.tasks[0].evidence.len(), 5);
         assert_eq!(sb.tasks[0].evidence.len(), 5);
-        assert!(!load_state(&a.join("sub")).is_some(), "子目录不应另建 state");
-        assert!(!load_state(&b.join("sub")).is_some(), "子目录不应另建 state");
-        assert!(sa.tasks[0].evidence.iter().all(|e| e.note.contains("PROJA")));
-        assert!(sb.tasks[0].evidence.iter().all(|e| e.note.contains("PROJB")));
-        for d in [&a, &b] { let _ = std::fs::remove_dir_all(d); }
+        assert!(load_state(&a.join("sub")).is_none(), "子目录不应另建 state");
+        assert!(load_state(&b.join("sub")).is_none(), "子目录不应另建 state");
+        assert!(
+            sa.tasks[0]
+                .evidence
+                .iter()
+                .all(|e| e.note.contains("PROJA"))
+        );
+        assert!(
+            sb.tasks[0]
+                .evidence
+                .iter()
+                .all(|e| e.note.contains("PROJB"))
+        );
+        for d in [&a, &b] {
+            let _ = std::fs::remove_dir_all(d);
+        }
     }
 
     #[test]
@@ -9178,40 +10630,76 @@ mod tests {
         std::fs::create_dir_all(d.join(".git")).unwrap();
         // 准备一个存在的源文件路径锚点
         std::fs::write(d.join("anchor.txt"), "anchor file").unwrap();
-        assert_eq!(crate::goal::run(&d, &["plan".into(), "quality gate e2e mission".into()]).unwrap(), 0);
+        assert_eq!(
+            crate::goal::run(&d, &["plan".into(), "quality gate e2e mission".into()]).unwrap(),
+            0
+        );
         let args: Vec<String> = vec![
-            "task-add".into(), "--title".into(), "quality task".into(),
-            "--criteria".into(), "c1;;c2".into(),
-            "--validate".into(), "true".into(),
-            "--methodology".into(), "light".into(),
-            "--kind".into(), "docs".into(),
-            "--risk".into(), "low".into(),
-            "--min-validate-rounds".into(), "1".into(),
+            "task-add".into(),
+            "--title".into(),
+            "quality task".into(),
+            "--criteria".into(),
+            "c1;;c2".into(),
+            "--validate".into(),
+            "true".into(),
+            "--methodology".into(),
+            "light".into(),
+            "--kind".into(),
+            "docs".into(),
+            "--risk".into(),
+            "low".into(),
+            "--min-validate-rounds".into(),
+            "1".into(),
         ];
         assert_eq!(crate::goal::run(&d, &args).unwrap(), 0);
-        assert_eq!(crate::goal::run(&d, &["start".into(), "--turns".into(), "10".into()]).unwrap(), 0);
+        assert_eq!(
+            crate::goal::run(&d, &["start".into(), "--turns".into(), "10".into()]).unwrap(),
+            0
+        );
         // 敷衍证据被拒
-        let bad: Vec<String> = vec!["evidence".into(), "--criterion".into(), "1".into(), "done".into()];
+        let bad: Vec<String> = vec![
+            "evidence".into(),
+            "--criterion".into(),
+            "1".into(),
+            "done".into(),
+        ];
         assert!(crate::goal::run(&d, &bad).is_err(), "敷衍证据应被拒");
         // 无真实锚点长句被拒
-        let no_anchor: Vec<String> = vec!["evidence".into(), "--criterion".into(), "1".into(), "全部仔细检查和验证过并且没有发现问题".into()];
+        let no_anchor: Vec<String> = vec![
+            "evidence".into(),
+            "--criterion".into(),
+            "1".into(),
+            "全部仔细检查和验证过并且没有发现问题".into(),
+        ];
         assert!(crate::goal::run(&d, &no_anchor).is_err(), "无锚点应被拒");
         // 真实锚点证据接受
         let ok1: Vec<String> = vec![
-            "evidence".into(), "--criterion".into(), "1".into(),
+            "evidence".into(),
+            "--criterion".into(),
+            "1".into(),
             "anchor.txt 存在且实测 exit 0；cargo test --release 通过".into(),
         ];
         assert_eq!(crate::goal::run(&d, &ok1).unwrap(), 0);
         // 重复证据（同 criterion / 跨 criterion）被拒
-        assert!(crate::goal::run(&d, &ok1).is_err(), "同 criterion 重复应被拒");
+        assert!(
+            crate::goal::run(&d, &ok1).is_err(),
+            "同 criterion 重复应被拒"
+        );
         let dup2: Vec<String> = vec![
-            "evidence".into(), "--criterion".into(), "2".into(),
+            "evidence".into(),
+            "--criterion".into(),
+            "2".into(),
             "anchor.txt 存在且实测 exit 0；cargo test --release 通过".into(),
         ];
-        assert!(crate::goal::run(&d, &dup2).is_err(), "跨 criterion 复贴应被拒");
+        assert!(
+            crate::goal::run(&d, &dup2).is_err(),
+            "跨 criterion 复贴应被拒"
+        );
         // c2 用独立有效证据接受
         let ok2: Vec<String> = vec![
-            "evidence".into(), "--criterion".into(), "2".into(),
+            "evidence".into(),
+            "--criterion".into(),
+            "2".into(),
             "实测 cargo test --release 输出 78 passed 0 failed exit 0".into(),
         ];
         assert_eq!(crate::goal::run(&d, &ok2).unwrap(), 0);
@@ -9241,15 +10729,44 @@ mod tests {
             kind: "fix".into(),
             risk: "high".into(),
             phases: vec![
-                Phase { name: "research".into(), status: "passed".into(), ..Default::default() },
-                Phase { name: "plan".into(), status: "passed".into(), ..Default::default() },
-                Phase { name: "implement".into(), status: "passed".into(), ..Default::default() },
-                Phase { name: "review".into(), status: "passed".into(), ..Default::default() },
-                Phase { name: "verify".into(), status: "passed".into(), ..Default::default() },
-                Phase { name: "retro".into(), status: "passed".into(), ..Default::default() },
+                Phase {
+                    name: "research".into(),
+                    status: "passed".into(),
+                    ..Default::default()
+                },
+                Phase {
+                    name: "plan".into(),
+                    status: "passed".into(),
+                    ..Default::default()
+                },
+                Phase {
+                    name: "implement".into(),
+                    status: "passed".into(),
+                    ..Default::default()
+                },
+                Phase {
+                    name: "review".into(),
+                    status: "passed".into(),
+                    ..Default::default()
+                },
+                Phase {
+                    name: "verify".into(),
+                    status: "passed".into(),
+                    ..Default::default()
+                },
+                Phase {
+                    name: "retro".into(),
+                    status: "passed".into(),
+                    ..Default::default()
+                },
             ],
             validate_passes: 0,
-            evidence: vec![Evidence { ts: 1, criterion: 1, note: "anchor.txt 实测输出 exit 0".into(), auto: false }],
+            evidence: vec![Evidence {
+                ts: 1,
+                criterion: 1,
+                note: "anchor.txt 实测输出 exit 0".into(),
+                auto: false,
+            }],
             ..Default::default()
         });
         st.goal_id = "g-regval".into();
@@ -9277,7 +10794,13 @@ mod tests {
         assert_eq!(s3.tasks[0].validate_fail_count, 0, "成功后失败计数必须清零");
         assert_eq!(s3.tasks[0].validate_retry_after, 0);
         assert_eq!(s3.tasks[0].status, "achieved", "修好后应可验收");
-        assert!(s3.tasks[0].evidence.iter().any(|e| e.auto && e.criterion == 1), "自动 c1 应带 auto");
+        assert!(
+            s3.tasks[0]
+                .evidence
+                .iter()
+                .any(|e| e.auto && e.criterion == 1),
+            "自动 c1 应带 auto"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9294,18 +10817,49 @@ mod tests {
         t.kind = "docs".into();
         t.risk = "low".into();
         t.validate = "true".into();
-        t.phases = vec![Phase { name: "implement".into(), status: "passed".into(), ..Default::default() },
-                        Phase { name: "verify".into(), status: "passed".into(), ..Default::default() }];
+        t.phases = vec![
+            Phase {
+                name: "implement".into(),
+                status: "passed".into(),
+                ..Default::default()
+            },
+            Phase {
+                name: "verify".into(),
+                status: "passed".into(),
+                ..Default::default()
+            },
+        ];
         let same = "anchor.txt 实测 exit 0";
-        t.evidence.push(Evidence { ts: 1, criterion: 1, note: same.into(), auto: false });
-        t.evidence.push(Evidence { ts: 2, criterion: 2, note: same.into(), auto: false });
+        t.evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: same.into(),
+            auto: false,
+        });
+        t.evidence.push(Evidence {
+            ts: 2,
+            criterion: 2,
+            note: same.into(),
+            auto: false,
+        });
         t.validate_passes = 1;
         let errs = task_evidence_errors(&t, &dir);
-        assert!(errs.iter().any(|e| e.contains("重复")), "重复证据必须被门禁拦住：{errs:?}");
+        assert!(
+            errs.iter().any(|e| e.contains("重复")),
+            "重复证据必须被门禁拦住：{errs:?}"
+        );
         // 无锚点证据也拦
         let mut t2 = task_with_criteria(1, 1);
-        t2.evidence.push(Evidence { ts: 1, criterion: 1, note: "已经全部仔细检查并验证完毕".into(), auto: false });
-        assert!(!task_evidence_errors(&t2, &dir).is_empty(), "无真实锚点必须被拦");
+        t2.evidence.push(Evidence {
+            ts: 1,
+            criterion: 1,
+            note: "已经全部仔细检查并验证完毕".into(),
+            auto: false,
+        });
+        assert!(
+            !task_evidence_errors(&t2, &dir).is_empty(),
+            "无真实锚点必须被拦"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -9379,5 +10933,4 @@ mod tests {
         let txt = render_status(&st, 1000);
         assert!(txt.contains("重试：动作失败 2 次"), "{txt}");
     }
-
 }

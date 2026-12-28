@@ -71,7 +71,10 @@ impl Registry {
     }
 
     /// 同 update，但显式指定 registry 文件路径（便于测试隔离，不碰真实 state）。
-    pub fn update_at<R>(path: &std::path::Path, f: impl FnOnce(&mut Registry) -> R) -> Result<R, String> {
+    pub fn update_at<R>(
+        path: &std::path::Path,
+        f: impl FnOnce(&mut Registry) -> R,
+    ) -> Result<R, String> {
         let lp = path.with_extension("json.lock");
         if let Some(parent) = lp.parent() {
             std::fs::create_dir_all(parent)
@@ -174,7 +177,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let path = tmp.join("sessions.json");
-        save_to(&path, &Registry { sessions: vec![rec("va-a-1", "/proj/a", 1)] }).unwrap();
+        save_to(
+            &path,
+            &Registry {
+                sessions: vec![rec("va-a-1", "/proj/a", 1)],
+            },
+        )
+        .unwrap();
 
         // 进程 A 拿到旧快照（只含 a），稍后再基于旧快照做什么都不该影响进程 B 写入的记录：
         // 走 update_at 的闭包永远在锁内重读最新文件。
@@ -213,13 +222,15 @@ mod tests {
         let path1 = path.clone();
         let h1 = std::thread::spawn(move || {
             for i in 0..60 {
-                Registry::update_at(&path1, |reg| reg.upsert(rec(&format!("va-a-{i}"), "/a", i))).unwrap();
+                Registry::update_at(&path1, |reg| reg.upsert(rec(&format!("va-a-{i}"), "/a", i)))
+                    .unwrap();
             }
         });
         let path2 = path.clone();
         let h2 = std::thread::spawn(move || {
             for i in 0..60 {
-                Registry::update_at(&path2, |reg| reg.upsert(rec(&format!("va-b-{i}"), "/b", i))).unwrap();
+                Registry::update_at(&path2, |reg| reg.upsert(rec(&format!("va-b-{i}"), "/b", i)))
+                    .unwrap();
             }
         });
         h1.join().unwrap();
@@ -231,11 +242,16 @@ mod tests {
 
     #[test]
     fn get_is_exact_session_only() {
-        let r = Registry { sessions: vec![rec("va-foo-1", "/proj/markdown-ren", 1)] };
+        let r = Registry {
+            sessions: vec![rec("va-foo-1", "/proj/markdown-ren", 1)],
+        };
         assert!(r.get("va-foo-1").is_some());
         // 旧实现会命中 dir 后缀，导致按短名串到别的项目；现在必须精确匹配 session。
         assert!(r.get("foo-1").is_none());
         assert!(r.get("markdown-ren").is_none());
-        assert_eq!(r.get_by_dir("/proj/markdown-ren").unwrap().session, "va-foo-1");
+        assert_eq!(
+            r.get_by_dir("/proj/markdown-ren").unwrap().session,
+            "va-foo-1"
+        );
     }
 }

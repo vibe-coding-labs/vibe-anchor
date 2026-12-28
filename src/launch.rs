@@ -127,7 +127,10 @@ pub fn is_claude_family(launcher_name: &str, launcher_cmd: &str) -> bool {
 }
 
 /// 按启动器名/命令给出续跑参数（委托 config::resume_args_for，命令路径优先取 basename）。
-pub fn resume_args_for_launcher(launcher_name: &str, launcher_cmd: &str) -> &'static [&'static str] {
+pub fn resume_args_for_launcher(
+    launcher_name: &str,
+    launcher_cmd: &str,
+) -> &'static [&'static str] {
     let a = cfg_resume_args(launcher_name);
     if !a.is_empty() {
         return a;
@@ -294,7 +297,10 @@ mod tests {
         let slug = dir.replace('/', "-");
         let hist = tmp.join(".claude").join("projects").join(&slug);
         std::fs::create_dir_all(&hist).unwrap();
-        assert!(!has_continue_target_in(&dir, &tmp.to_string_lossy()), "空项目目录不该有历史");
+        assert!(
+            !has_continue_target_in(&dir, &tmp.to_string_lossy()),
+            "空项目目录不该有历史"
+        );
         std::fs::write(hist.join("s.jsonl"), "{}\n").unwrap();
         assert!(has_continue_target_in(&dir, &tmp.to_string_lossy()));
 
@@ -304,14 +310,33 @@ mod tests {
         let s_unk = r("weird-cli", "weird-cli");
         assert!(s_unk.contains("exec 'weird-cli'"), "{s_unk}");
         assert!(!s_unk.contains("--continue"));
-        let s_fresh = render_script(&cfg, "va-t-1", &dir, "codex", "codex", &["--va-fresh".to_string()]);
+        let s_fresh = render_script(
+            &cfg,
+            "va-t-1",
+            &dir,
+            "codex",
+            "codex",
+            &["--va-fresh".to_string()],
+        );
         assert!(!s_fresh.contains("resume"), "{s_fresh}");
         assert!(!s_fresh.contains("--va-fresh"), "{s_fresh}");
         // 直接验证映射表
-        assert_eq!(resume_args_for_launcher("claude", "claude"), &["--continue"]);
-        assert_eq!(resume_args_for_launcher("cc-opencode-001", "cc-opencode-001"), &["--continue"]);
-        assert_eq!(resume_args_for_launcher("codex", "codex"), &["resume", "--last"]);
-        assert_eq!(resume_args_for_launcher("opencode", "opencode"), &["--continue"]);
+        assert_eq!(
+            resume_args_for_launcher("claude", "claude"),
+            &["--continue"]
+        );
+        assert_eq!(
+            resume_args_for_launcher("cc-opencode-001", "cc-opencode-001"),
+            &["--continue"]
+        );
+        assert_eq!(
+            resume_args_for_launcher("codex", "codex"),
+            &["resume", "--last"]
+        );
+        assert_eq!(
+            resume_args_for_launcher("opencode", "opencode"),
+            &["--continue"]
+        );
         assert_eq!(resume_args_for_launcher("gemini", "gemini"), &["--resume"]);
         assert!(resume_args_for_launcher("weird-cli", "weird-cli").is_empty());
         assert!(is_claude_family("claude", "claude"));
@@ -324,11 +349,25 @@ mod tests {
     fn render_script_injects_auto_compact_window_for_claude_family() {
         assert_eq!(Config::default().limits.auto_compact_window, 150_000);
         assert!(should_inject_auto_compact("claude", "claude", 150_000));
-        assert!(should_inject_auto_compact("cc-opendesign-003", "cc-opendesign-003", 150_000));
-        assert!(!should_inject_auto_compact("codex", "codex", 150_000), "非 claude 家族不注入");
-        assert!(!should_inject_auto_compact("cc-x", "cc-x", 0), "窗口 0 关闭");
+        assert!(should_inject_auto_compact(
+            "cc-opendesign-003",
+            "cc-opendesign-003",
+            150_000
+        ));
+        assert!(
+            !should_inject_auto_compact("codex", "codex", 150_000),
+            "非 claude 家族不注入"
+        );
+        assert!(
+            !should_inject_auto_compact("cc-x", "cc-x", 0),
+            "窗口 0 关闭"
+        );
         assert_eq!(auto_compact_export(150_000, false), Some(150_000));
-        assert_eq!(auto_compact_export(150_000, true), None, "[env] 已显式设置不覆盖");
+        assert_eq!(
+            auto_compact_export(150_000, true),
+            None,
+            "[env] 已显式设置不覆盖"
+        );
         assert_eq!(auto_compact_export(0, false), None);
 
         let cfg = Config::default();
@@ -340,24 +379,55 @@ mod tests {
         let saved = std::env::var("CLAUDE_CODE_AUTO_COMPACT_WINDOW").ok();
         unsafe { std::env::remove_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW") };
         let s_claude = render_script(&cfg, "va-t-1", &d, "claude", "claude", &[]);
-        assert!(s_claude.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000"), "{s_claude}");
-        let s_cc = render_script(&cfg, "va-t-1", &d, "cc-opendesign-003", "cc-opendesign-003", &[]);
-        assert!(s_cc.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000"), "{s_cc}");
+        assert!(
+            s_claude.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000"),
+            "{s_claude}"
+        );
+        let s_cc = render_script(
+            &cfg,
+            "va-t-1",
+            &d,
+            "cc-opendesign-003",
+            "cc-opendesign-003",
+            &[],
+        );
+        assert!(
+            s_cc.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000"),
+            "{s_cc}"
+        );
         let s_codex = render_script(&cfg, "va-t-1", &d, "codex", "codex", &[]);
-        assert!(!s_codex.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), "{s_codex}");
+        assert!(
+            !s_codex.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            "{s_codex}"
+        );
         let mut cfg_off = Config::default();
         cfg_off.limits.auto_compact_window = 0;
         let s_off = render_script(&cfg_off, "va-t-1", &d, "claude", "claude", &[]);
-        assert!(!s_off.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"), "{s_off}");
+        assert!(
+            !s_off.contains("CLAUDE_CODE_AUTO_COMPACT_WINDOW"),
+            "{s_off}"
+        );
         let mut cfg_custom = Config::default();
         cfg_custom.limits.auto_compact_window = 200_000;
         let s_custom = render_script(&cfg_custom, "va-t-1", &d, "claude", "claude", &[]);
-        assert!(s_custom.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000"), "{s_custom}");
+        assert!(
+            s_custom.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW=200000"),
+            "{s_custom}"
+        );
         let mut cfg_env = Config::default();
-        cfg_env.env.insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "120000".into());
+        cfg_env
+            .env
+            .insert("CLAUDE_CODE_AUTO_COMPACT_WINDOW".into(), "120000".into());
         let s_env = render_script(&cfg_env, "va-t-1", &d, "claude", "claude", &[]);
-        assert!(s_env.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW='120000'"), "{s_env}");
-        assert_eq!(s_env.matches("CLAUDE_CODE_AUTO_COMPACT_WINDOW").count(), 1, "不重复导出");
+        assert!(
+            s_env.contains("export CLAUDE_CODE_AUTO_COMPACT_WINDOW='120000'"),
+            "{s_env}"
+        );
+        assert_eq!(
+            s_env.matches("CLAUDE_CODE_AUTO_COMPACT_WINDOW").count(),
+            1,
+            "不重复导出"
+        );
         if let Some(v) = saved {
             unsafe { std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW", v) };
         }

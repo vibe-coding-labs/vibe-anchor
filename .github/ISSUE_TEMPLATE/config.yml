@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security vulnerability
+    url: https://github.com/vibe-coding-labs/vibe-anchor/security/advisories/new
+    about: Report security issues privately, not as public issues.
+  - name: Website & documentation
+    url: https://vibe-coding-labs.github.io/vibe-anchor/
+    about: Project website and demo.

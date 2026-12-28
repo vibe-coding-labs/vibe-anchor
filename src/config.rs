@@ -224,7 +224,10 @@ pub fn is_builtin_ai_cli(name: &str) -> bool {
 /// - gemini → `["--resume"]`（gemini CLI 用 -r/--resume 续最近会话）
 /// - 其他未知 CLI → 空（宁可不自动续跑，也不要传一个它会当未知参数报错的 flag）
 pub fn resume_args_for(launcher_name: &str) -> &'static [&'static str] {
-    let base = launcher_name.split('/').next_back().unwrap_or(launcher_name);
+    let base = launcher_name
+        .split('/')
+        .next_back()
+        .unwrap_or(launcher_name);
     let base = base.split_whitespace().next().unwrap_or(base);
     if base == "claude" || base.starts_with("cc-") {
         return &["--continue"];
@@ -273,7 +276,14 @@ mod tests {
     #[test]
     fn builtin_ai_clis_resolve() {
         let cfg = Config::default();
-        for n in ["codex", "opencode", "gemini", "claude", "cc-opencode-001", "./x.sh"] {
+        for n in [
+            "codex",
+            "opencode",
+            "gemini",
+            "claude",
+            "cc-opencode-001",
+            "./x.sh",
+        ] {
             assert!(cfg.resolve_launcher(n).is_ok(), "应接受启动器 {n}");
         }
         // 未知名字被拒绝，错误里列出可用 CLI
@@ -281,8 +291,12 @@ mod tests {
         assert!(e.contains("codex"), "错误应提示可用 CLI：{e}");
         // @别名 仍优先于内置名单（用户可用别名覆盖）
         let mut cfg2 = Config::default();
-        cfg2.launchers.insert("codex".into(), "/opt/my-codex".into());
-        assert_eq!(cfg2.resolve_launcher("codex").unwrap().command, "/opt/my-codex");
+        cfg2.launchers
+            .insert("codex".into(), "/opt/my-codex".into());
+        assert_eq!(
+            cfg2.resolve_launcher("codex").unwrap().command,
+            "/opt/my-codex"
+        );
         assert!(!cfg2.resolve_launcher("@codex").is_err());
         // 续跑参数按启动器映射
         assert_eq!(resume_args_for("claude"), &["--continue"]);
@@ -292,7 +306,10 @@ mod tests {
         assert_eq!(resume_args_for("gemini"), &["--resume"]);
         assert!(resume_args_for("some-unknown-cli").is_empty());
         // 路径形式也能识别 basename
-        assert_eq!(resume_args_for("/usr/local/bin/codex"), &["resume", "--last"]);
+        assert_eq!(
+            resume_args_for("/usr/local/bin/codex"),
+            &["resume", "--last"]
+        );
     }
 
     #[test]
