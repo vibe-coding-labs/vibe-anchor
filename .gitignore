@@ -4,3 +4,5 @@
 .DS_Store
 website/node_modules/
 website/dist/
+# 运行状态（goal sessions / handoff / report / audit）永不入库
+.vibe-anchor/

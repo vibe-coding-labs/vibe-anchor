@@ -22,7 +22,7 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 - **续跑参数按工具自动适配**：`claude`/`cc-*` → `--continue`；`codex` → `resume --last`；`opencode` → `--continue`；`gemini` → `--resume`；未知 CLI 不自动加（`--fresh` 强制新会话）。
 - 支持任意 CLI 工具与自定义脚本：把命令名写进 `--dir` 同级位置（`vc new ./my-agent.sh`）或 `[launchers]` 别名；`vc <可执行脚本>` 直接建会话。
 - 状态机：`auto`（无人值守）与 `hold`（人类接管）。`attach` 进入即 `hold`，离开后自动恢复进入前的模式。
-- **按会话隔离，跨 CLI 也成立**：goal 状态存放在 `.vibe-anchor/goal/sessions/<session_id>/`，每个会话一棵独立状态树，同一目录的多个会话永远不读写、不驱动彼此的 goal。vibe-anchor 对**所有**启动器都会导出 `VIBE_ANCHOR_SESSION` / `VIBE_ANCHOR_DIR`，所以 tmux/目录级隔离对 Codex、OpenCode、Gemini 等同样生效；会话 ID 级的 hook 隔离按协议族分层接入（Codex、Qwen 与 Claude 的 Stop/SessionStart 协议同构；Gemini 需要翻译 AfterAgent；OpenCode 需要插件 shim）。逐环审计链路与 Claude Code / Codex CLI / Gemini CLI / Qwen Code / OpenCode / Cursor CLI / Aider 的对比表见 [docs/session-isolation.md](docs/session-isolation.md)。
+- **按会话隔离，跨 CLI 也成立**：goal 状态存放在 `.vibe-anchor/goal/sessions/<session_id>/`，每个会话一棵独立状态树，同一目录的多个会话永远不读写、不驱动彼此的 goal。vibe-anchor 对**所有**启动器都会导出 `VIBE_ANCHOR_SESSION` / `VIBE_ANCHOR_DIR`，所以 tmux/目录级隔离对 Codex、OpenCode、Gemini 等同样生效；会话 ID 级的 hook 隔离按协议族分层接入（Codex、Qwen 与 Claude 的 Stop/SessionStart 协议同构；Gemini 需要翻译 AfterAgent；OpenCode 需要插件 shim）。逐环审计链路与 Claude Code / Codex CLI / Gemini CLI / Qwen Code / OpenCode / Cursor CLI / Aider 的对比表见 [docs/audits/2026-12-29-session-isolation.md](docs/audits/2026-12-29-session-isolation.md)。
 - **goal 闭环（`/vibe-goal`，由独立引擎 `vibe-goal` 提供）**：拆任务 → 预算（turns / tokens / minutes）→ 每条验收标准要有证据 → Stop hook 自动续跑 → 方法阶段门控与 validate 连续通过才放行。goal 引擎已拆到独立仓库 [`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal)；`vibe-anchor goal …` 委托给 `vibe-goal` 二进制。
 
 ## 官网 & 产品价值
@@ -35,7 +35,8 @@ Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3
 
 vibe-anchor 是以 [MIT License](LICENSE) 发布的开源项目。欢迎提 issue、参与讨论和提交 PR——请看
 [CONTRIBUTING.md](CONTRIBUTING.md)、[Code of Conduct](CODE_OF_CONDUCT.md)；安全漏洞请按
-[SECURITY.md](SECURITY.md) 私下报告。用户可见变更记录在 [CHANGELOG.md](CHANGELOG.md)。
+[SECURITY.md](SECURITY.md) 私下报告。用户可见变更记录在 [CHANGELOG.md](CHANGELOG.md)；
+长期文档（计划/审计/设计/运行手册）统一索引在 [docs/README.md](docs/README.md)。
 
 ## 安装到本机（已执行）
 
@@ -286,6 +287,7 @@ vibe-goal human-detach --dir D --session S [--session-id ID] [--pid P]          
     `idle` 超阈值 → 投递续跑指令；动作写入 `~/.local/state/vibe-goal/goal-watchdog.log`（只记非 ok 条目）。
 - **停滞感知**：continuation prompt 显示「距上次进展 N 轮」；连续 ≥5 轮无新证据加【停滞警告】（换方案/别空转），
   ≥15 轮加【严重停滞】（本轮必须有可验证推进，否则 block）；剩余 turns ≤3 加【预算将尽】提示先收尾。
+- **文档落盘约定**：续跑提示（完整/紧凑）、开工提示、slash 命令、`help`、阶段要求，以及 `report.md` / `retro.md` / `review-<task>.md` 三个模板都写清文档位置——过程性产物（report/retro/review/handoff/audit）留在 `.vibe-anchor/goal/sessions/<session_id>/` 不进仓库；长期文档放 `docs/<类别>/YYYY-MM-DD-<slug>.md`（`plans`/`audits`/`design`/`ops`/`guides`/`notes`/`archive`），`docs/` 根只放 `docs/README.md` 索引，每篇新文档补一行索引，被取代的移到 `docs/archive/`；`achieve`/`finish` 输出按任务 kind 推导的建议归档路径（`docs→guides`、`fix→ops`、其余 `design`，目标级 → `audits`）。
 - **交付报告**：goal 达成（achieved）时自动生成 `.vibe-anchor/goal/report.md`（目标/任务/每条验收标准与证据/validate/耗时/过程记录）；
   `goal report [--print]` 可随时生成/打印。
 - **自审清单与证据加固**：continuation prompt 带【自审清单】（逐条对照验收标准 / 回归检查跑全量测试 / 边界与错误处理 / 无遗留 TODO / 证据与标准一一对应可复核）；`goal evidence` 额外拒绝敷衍长句（「全部完成了，测试也通过了，没问题」）、重复单字符（`11111111`/`aaaaaaaa`）、无任何可复核锚点（<24 字且无路径/命令/数字）的证据。自动验收（tag/hook）的任务在 state 标 `auto_achieved`，`status` 显示 `[achieved/auto]`，交付报告标题同样标注，并新增「质量摘要」表（验收覆盖/证据条/validate 轮数/完成方式）与证据偏少时的复核提示。
@@ -472,6 +474,15 @@ rows = 50
 
 [env]
 # 注入到每个锚定会话的环境变量（写进启动脚本，0600）
+# CLAUDE_CODE_AUTO_COMPACT_WINDOW = "100000"
+
+[limits]
+max_per_dir = 20               # 单目录最多活会话数
+max_sessions = 200             # 全局最多活会话数
+dead_ttl_secs = 3600           # 已退出会话保留秒数
+idle_ttl_secs = 0              # idle+detached 保留秒数（0 = 不限）
+max_memory_mb = 0              # RSS 总和上限（0 = 不限）
+auto_compact_window = 150000   # Claude 家族自动 compact 阈值（0 = 关闭）
 ```
 
 ## 文件位置
@@ -479,16 +490,21 @@ rows = 50
 - 状态：`~/.local/state/vibe-anchor/sessions.json`、`run/*.sh`、`outputs/*.png`
 - 配置：`~/.config/vibe-anchor/config.toml`
 - systemd：`~/.config/systemd/user/vibe-anchor-ensure.{service,timer}`
+- `goal` 状态（`vibe-anchor` 与 `vibe-goal` 共用，按会话隔离）：`.vibe-anchor/goal/sessions/<session_id>/{state.json,report.md,retro.md,handoff.md,audit.json,archive/}`
+- Claude Code 斜线命令与 hooks：`~/.claude/commands/vibe-goal.md`、`~/.claude/settings.json`
+- `vibe-goal` 二进制：`~/.local/bin/vibe-goal`（由 [`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal) 安装）
+- systemd watchdog（`vibe-goal install` 安装）：`~/.config/systemd/user/vibe-goal-watchdog.{service,timer}`；日志 `~/.local/state/vibe-goal/goal-watchdog.log`
+
+长期文档的目录约定见 [docs/README.md](docs/README.md)：`docs/<类别>/YYYY-MM-DD-<slug>.md`，`docs/` 根只放索引；
+过程性产物（report/retro/review/handoff/audit）留在上面那个会话目录，不进仓库。
 
 ## 其它
 
 - 完整命令说明、状态判据、配置项、故障排查见本文件其余章节与 GitHub 仓库；English 版见 [README.md](README.md)。
 - 官网：<https://vibe-coding-labs.github.io/vibe-anchor/>
 - 仓库：<https://github.com/vibe-coding-labs/vibe-anchor>
-- `goal` 状态（`vibe-anchor` 与 `vibe-goal` 共用，按会话隔离）：`.vibe-anchor/goal/sessions/<session_id>/{state.json,report.md,retro.md,handoff.md,audit.json}`
-- Claude Code 斜线命令与 hooks：`~/.claude/commands/vibe-goal.md`、`~/.claude/settings.json`
-- `vibe-goal` 二进制：`~/.local/bin/vibe-goal`（由 [`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal) 安装）
-- systemd watchdog（`vibe-goal install` 安装）：`~/.config/systemd/user/vibe-goal-watchdog.{service,timer}`；日志 `~/.local/state/vibe-goal/goal-watchdog.log`
+- 文档索引：[docs/README.md](docs/README.md)
+- 项目规则：[CONTRIBUTING.md](CONTRIBUTING.md) · [SECURITY.md](SECURITY.md) · [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) · [CHANGELOG.md](CHANGELOG.md)
 
 ## 许可证
 

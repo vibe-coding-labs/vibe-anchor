@@ -49,8 +49,28 @@ Install your local build into `~/.local/bin` with `./install.sh`.
    `-D warnings`; fix warnings in code you touch.)
 
 5. Update `README.md` and `README.zh-CN.md` when commands or behaviour change —
-   they are kept in sync and a unit test cross-checks key sections.
+   the two are kept in sync; reviewers check that the sections still match.
+   (Nothing automated covers this today, so an out-of-date pair is a review
+   comment, not a red build.)
 6. Describe user-visible changes in `CHANGELOG.md` under `[Unreleased]`.
+7. Put long-lived docs where the layout convention says — see
+   [Where documents go](#where-documents-go) below.
+
+## Where documents go
+
+`docs/` is organised by category, not flat. `tests/docs_layout.rs` enforces the
+rules below (CI runs it), so a misplaced file fails the build instead of drifting:
+
+- Long-lived docs go to `docs/<category>/YYYY-MM-DD-<slug>.md` — categories are
+  `plans/`, `audits/`, `design/`, `ops/`, `guides/`, `notes/`, `archive/`.
+- `docs/` root holds only `README.md`; no `*.md` may sit there directly.
+- Every new doc adds one line to [docs/README.md](docs/README.md) under its
+  category (title + one sentence + relative link).
+- A doc whose conclusions were superseded moves to `docs/archive/` instead of
+  being rewritten in place; the index notes what replaced it.
+- Process artifacts of a goal run (`report.md`, `retro.md`, `review-<task>.md`,
+  `handoff.md`, `audit.json`) stay in `.vibe-anchor/goal/sessions/<session_id>/`
+  and are never committed — `.vibe-anchor/` is git-ignored.
 
 ## Pull requests
 

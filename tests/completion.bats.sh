@@ -8,8 +8,10 @@ fail=0
 pass=0
 
 # 自包含：假 HOME + 假启动器目录（不依赖本机真实 cc-* 脚本），保证在任意机器可跑
-TMP="$(mktemp -d /tmp/va-comp-e2e.XXXXXX)"
-trap 'rm -rf "$TMP"; kill "${uuid_pid:-0}" 2>/dev/null; rm -rf /tmp/va-comp-uuid' EXIT
+# 临时目录统一落在 TMPDIR 下（/tmp 在部分机器是内存盘或只读）
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP="$(mktemp -d "$TMP_BASE/va-comp-e2e.XXXXXX")"
+trap 'rm -rf "$TMP"; kill "${uuid_pid:-0}" 2>/dev/null; rm -rf "$TMP_BASE/va-comp-uuid"' EXIT
 mkdir -p "$TMP/home/.local/bin" "$TMP/bin"
 for n in claude codex opencode gemini cc-agent cc-agent-001 cc-agent-002 cc-code cc-code-003; do
   printf '#!/bin/sh\nexit 0\n' > "$TMP/bin/$n"; chmod +x "$TMP/bin/$n"
@@ -19,7 +21,7 @@ export PATH="$TMP/bin:/usr/bin:/bin"
 
 # 覆盖 tmux：固定两个会话（其中 cc-agent-001 与脚本同名，用于验证会话优先+去重）
 # list-panes 返回一个真实存活、cwd 在 UUID 目录下的进程 pid，供 UUID 前缀补全走 /proc fd 解析。
-uuid_dir="/tmp/va-comp-uuid/11111111-2222-3333-4444-555555555555"
+uuid_dir="$TMP_BASE/va-comp-uuid/11111111-2222-3333-4444-555555555555"
 mkdir -p "$uuid_dir/tasks"
 ( cd "$uuid_dir" && exec sleep 30 > "$uuid_dir/tasks/out.log" 2>&1 ) &
 uuid_pid=$!

@@ -4,5 +4,5 @@ contact_links:
     url: https://github.com/vibe-coding-labs/vibe-anchor/security/advisories/new
     about: Report security issues privately, not as public issues.
   - name: Website & documentation
-    url: https://vibe-coding-labs.github.io/vibe-anchor/
-    about: Project website and demo.
+    url: https://github.com/vibe-coding-labs/vibe-anchor/blob/main/docs/README.md
+    about: Long-lived docs index (plans, audits, design, ops, guides); the product site is linked from there.

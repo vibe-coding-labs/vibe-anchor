@@ -1,0 +1,55 @@
+# 文档索引
+
+本目录只放**长期文档**（要进仓库、要给别人看的结论/方案/审计/指南）。
+过程性产物（`report.md` / `retro.md` / `review-<task>.md` / `handoff.md` / 审计草稿）留在
+`.vibe-anchor/goal/sessions/<session_id>/`，**不进仓库**。
+
+## 约定
+
+- 路径：`docs/<类别>/YYYY-MM-DD-<slug>.md`，文件名带日期前缀与英文 slug。
+- `docs/` 根**只允许**本文件与下面这些类别目录，不再平铺任何 `.md`。
+- 每新增一篇，在下方对应类别里补一行（标题 + 一句话 + 链接）。
+- 被取代的旧文档移到 `docs/archive/`，不原地改写结论；需要时在索引里注明「已被 X 取代」。
+
+## 类别
+
+| 目录 | 放什么 |
+|------|--------|
+| `plans/` | 实施计划、拆分方案、迁移计划 |
+| `audits/` | 审计、质量报告、兼容性分析、审查结论 |
+| `design/` | 设计说明、架构决策、接口/协议约定 |
+| `ops/` | 运行手册、部署、故障处理、回滚流程 |
+| `guides/` | 使用指南、接入说明、教学 |
+| `notes/` | 零散记录、调研笔记 |
+| `archive/` | 已被取代的历史文档（只读，不再修改） |
+
+## 索引
+
+### plans
+
+- [2026-12-29 文档组织与产物落盘约定](plans/2026-12-29-document-organization.md) — 审查「agent 产出文档平铺在 docs/ 根」的根因，给出类别目录 + 索引 + 归档的统一约定。
+
+### audits
+
+- [2026-12-29 会话隔离与多 AI CLI 支持](audits/2026-12-29-session-isolation.md) — 逐环审计 goal 的会话隔离链路，并对比 Claude Code / Codex CLI / Gemini CLI / Qwen Code / OpenCode / Cursor CLI / Aider 的会话机制，给出按协议族接入的方案。
+- [2026-12-29 仓库结构约定审查](audits/2026-12-29-structure-findings.md) — 一次性扫描两仓的同类「组织/结构约定」问题（docs 布局、索引、TESTFIXTURE、示例配置、PR/Issue 入口），15 项发现中标出已修/遗留及验证命令。
+
+### design
+
+（暂无）
+
+### ops
+
+（暂无）
+
+### guides
+
+（暂无）
+
+### notes
+
+（暂无）
+
+### archive
+
+（暂无）

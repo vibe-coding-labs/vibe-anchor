@@ -20,7 +20,7 @@
 - **Resume flags are adapted per tool** — `claude`/`cc-*` → `--continue`; `codex` → `resume --last`; `opencode` → `--continue`; `gemini` → `--resume`; unknown CLIs don't get one (`--fresh` forces a new session).
 - **Any CLI or custom script works** — pass `vc new ./my-agent.sh` or declare a `[launchers]` alias.
 - **State machine** — `auto` (unattended) and `hold` (human takeover). Attaching switches to `hold`; detaching restores the previous mode.
-- **Per-session isolation, also across CLIs** — goal state lives under `.vibe-anchor/goal/sessions/<session_id>/`, one tree per conversation, so two sessions in the same directory never read, write or drive each other's goal. Everything a launcher gets from vibe-anchor (`VIBE_ANCHOR_SESSION` / `VIBE_ANCHOR_DIR`) is exported for every tool, so tmux/directory isolation applies to Codex, OpenCode, Gemini and the rest too; session-id-level hook isolation is layered by protocol family (Codex and Qwen share Claude's Stop/SessionStart protocol, Gemini needs a translated AfterAgent, OpenCode needs a plugin shim). See [docs/session-isolation.md](docs/session-isolation.md) for the audited chain and the comparison table against Claude Code, Codex CLI, Gemini CLI, Qwen Code, OpenCode, Cursor CLI and Aider.
+- **Per-session isolation, also across CLIs** — goal state lives under `.vibe-anchor/goal/sessions/<session_id>/`, one tree per conversation, so two sessions in the same directory never read, write or drive each other's goal. Everything a launcher gets from vibe-anchor (`VIBE_ANCHOR_SESSION` / `VIBE_ANCHOR_DIR`) is exported for every tool, so tmux/directory isolation applies to Codex, OpenCode, Gemini and the rest too; session-id-level hook isolation is layered by protocol family (Codex and Qwen share Claude's Stop/SessionStart protocol, Gemini needs a translated AfterAgent, OpenCode needs a plugin shim). See [docs/audits/2026-12-29-session-isolation.md](docs/audits/2026-12-29-session-isolation.md) for the audited chain and the comparison table against Claude Code, Codex CLI, Gemini CLI, Qwen Code, OpenCode, Cursor CLI and Aider.
 - **Goal loop (`/vibe-goal`, powered by the standalone `vibe-goal` engine)** — decompose a goal into tasks, enforce budgets (turns / tokens / minutes), require evidence per acceptance criterion, auto-continue with a Stop hook, and gate delivery by methodology phases and validation runs. The engine was split into a separate repository ([`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal)); `vibe-anchor goal …` delegates to the `vibe-goal` binary.
 
 ## Website & why it exists
@@ -81,7 +81,8 @@ vibe-anchor is an open-source project released under the [MIT License](LICENSE).
 Issues, discussions and pull requests are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md),
 the [Code of Conduct](CODE_OF_CONDUCT.md), and [SECURITY.md](SECURITY.md) for
 reporting vulnerabilities privately. User-visible changes are tracked in
-[CHANGELOG.md](CHANGELOG.md).
+[CHANGELOG.md](CHANGELOG.md). Long-lived docs (plans, audits, design notes, runbooks)
+are indexed in [docs/README.md](docs/README.md).
 
 ## Everyday usage
 
@@ -277,6 +278,7 @@ Key mechanisms (inspired by `lokafinnsw/claude-code-goal-mode`, rebuilt in pure 
   - `dead` → report + hint `vibe-anchor ensure`; `missing` → report; `idle` > `--stall-secs` (default 600) → inject continuation prompt (`nudged`); `waiting` → `needs-human`, never answer for you; JSON output per round (`goal/dir/session/session_id/cursor/turns/action/note`); multiple sessions in the same directory are processed independently, deduplicated by `(dir, session_id)`.
   - `--auto` (`vibe-goal install` adds `vibe-goal-watchdog.timer` every 2 min `--once --auto --all`): rebuild dead/missing (`--continue`); idle + transcript over rotate threshold → auto rotate; idle past threshold → deliver; non-ok entries go to `~/.local/state/vibe-goal/goal-watchdog.log`.
 - **Stall awareness**: prompt shows "N turns since progress"; ≥5 turns no new evidence adds 【停滞警告】; ≥15 adds 【严重停滞】; remaining turns ≤3 adds 【预算将尽】.
+- **Document placement convention**: prompts (full/compact continuation, kickoff, slash, help), phase requirements, and `report.md` / `retro.md` / `review-<task>.md` all state where documents go — process artifacts (report/retro/review/handoff/audit) stay in `.vibe-anchor/goal/sessions/<session_id>/` and never enter the repo; long-lived docs go to `docs/<category>/YYYY-MM-DD-<slug>.md` (`plans`/`audits`/`design`/`ops`/`guides`/`notes`/`archive`), `docs/` root holds only `docs/README.md`, every new doc adds an index line, superseded docs move to `docs/archive/`. `achieve`/`finish` print a suggested archive path derived from the task kind (`docs→guides`, `fix→ops`, else `design`; goal-level → `audits`).
 - **Delivery report**: on `achieved`, generated at `.vibe-anchor/goal/sessions/<session_id>/report.md` (goal/tasks/criteria+evidence/validate/duration/history); `goal report [--print]` anytime.
 - **Self-review checklist & evidence hardening**: prompt includes 【自审清单】 (criterion-by-criterion / full regression tests / edge & error cases / no leftover TODOs / evidence traceable to each criterion); `goal evidence` also rejects filler sentences, repeated single chars (`11111111`), and short evidence without anchors (<24 chars with no path/command/number). Auto-achieved tasks (tag/hook) are marked `auto_achieved`, show `[achieved/auto]`, and report.md notes coverage/evidence/validate rounds/completion mode.
 - **Task quality checks**: `task-add` warns on tasks without criteria/validate; `goal start` checks and warns on weak tasks.
@@ -446,6 +448,7 @@ rows = 50
 
 [env]
 # environment variables injected into each anchored session (written to the 0600 script)
+# CLAUDE_CODE_AUTO_COMPACT_WINDOW = "100000"
 
 [limits]
 max_per_dir = 20
@@ -461,10 +464,14 @@ auto_compact_window = 150000   # CLAUDE_CODE_AUTO_COMPACT_WINDOW for claude/cc-*
 - State: `~/.local/state/vibe-anchor/sessions.json`, `run/*.sh`, `outputs/*.png`
 - Config: `~/.config/vibe-anchor/config.toml`
 - systemd: `~/.config/systemd/user/vibe-anchor-ensure.{service,timer}`
-- Goal mode (states shared by `vibe-anchor` and `vibe-goal`, per session): `.vibe-anchor/goal/sessions/<session_id>/{state.json,report.md,retro.md,handoff.md,archive/}`, plus `.vibe-anchor/goal/audit.json`
+- Goal mode (states shared by `vibe-anchor` and `vibe-goal`, per session): `.vibe-anchor/goal/sessions/<session_id>/{state.json,report.md,retro.md,handoff.md,audit.json,archive/}`
 - Claude Code slash command & hooks: `~/.claude/commands/vibe-goal.md`, `~/.claude/settings.json`
 - `vibe-goal` binary: `~/.local/bin/vibe-goal` (installed from [`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal))
 - systemd watchdog (with `vibe-goal install`): `~/.config/systemd/user/vibe-goal-watchdog.{service,timer}`; log `~/.local/state/vibe-goal/goal-watchdog.log`
+
+Long-lived documentation follows [docs/README.md](docs/README.md): `docs/<category>/YYYY-MM-DD-<slug>.md`,
+`docs/` root holds only the index; process artifacts (report/retro/review/handoff/audit) stay in the
+per-session goal directory above and never enter the repo.
 
 ## License
 

@@ -264,6 +264,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shipped_examples_config_parses() {
+        // examples/config.toml 是文档里让用户复制走的样板，必须能被真实解析器接受，
+        // 否则用户照抄就报「配置文件解析失败」。
+        let text =
+            std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/examples/config.toml"))
+                .expect("examples/config.toml 应存在");
+        let cfg: Config = toml::from_str(&text).expect("examples/config.toml 应能解析");
+        // 样板里列出的值应与默认值一致（样板是「全部默认值」的说明，不是另一套配置）
+        let d = Config::default();
+        assert_eq!(cfg.limits.max_per_dir, d.limits.max_per_dir);
+        assert_eq!(cfg.limits.max_sessions, d.limits.max_sessions);
+        assert_eq!(cfg.limits.dead_ttl_secs, d.limits.dead_ttl_secs);
+        assert_eq!(cfg.limits.idle_ttl_secs, d.limits.idle_ttl_secs);
+        assert_eq!(cfg.limits.max_memory_mb, d.limits.max_memory_mb);
+        assert_eq!(
+            cfg.limits.auto_compact_window, d.limits.auto_compact_window,
+            "examples/config.toml 的 auto_compact_window 应与默认值一致"
+        );
+    }
+
+    #[test]
     fn default_launcher_resolves() {
         let cfg = Config::default();
         let l = cfg.resolve_launcher("claude").unwrap();
