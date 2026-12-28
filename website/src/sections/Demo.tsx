@@ -8,18 +8,15 @@ export default function Demo() {
         <div className="section-head reveal">
           <span className="section-kicker">产品演示</span>
           <h2 className="section-title">断线不丢，是怎么发生的？</h2>
-          <p className="section-lead">
-            下面两个 3D 场景直接画的是 vibe-anchor 的真实数据流与门控流程，每一步都有图例和对应命令。
-          </p>
+          <p className="section-lead">两个 3D 场景画的是真实数据流与门控流程，配图例与对应命令。</p>
         </div>
 
         <div className="demo-showcase reveal">
           <div className="demo-copy">
             <h3>SSH 断线 → 会话照常跑 → 重连接管</h3>
             <p>
-              左边是你的终端，中间是独立 tmux server（socket <code>va</code>），右边是跑在里面的锚定会话。
-              断线时连接变红、SSH 这一跳消失，但 tmux server 和会话进程完全不受影响；重连后 <code>vc</code>{' '}
-              直接接回同一屏幕、同一进程。
+              左边终端，中间独立 tmux server（socket <code>va</code>），右边锚定会话。SSH 断了，会话照常跑；
+              重连后 <code>vc</code> 接回同一屏幕。
             </p>
             <ul className="demo-points">
               <li>
@@ -48,8 +45,7 @@ export default function Demo() {
           <div className="demo-copy">
             <h3>Goal 闭环：阶段 → validate → 证据 → achieve</h3>
             <p>
-              长任务不是「再喊 AI 继续」，而是把目标拆成任务，每个任务走一套阶段门控：当前阶段没走完、
-              validate 没连续通过、验收标准没有逐条证据，都不允许标记完成。
+              目标拆成任务，每个任务走阶段门控：阶段没过完、validate 没连续通过、证据没逐条备齐，都不许完成。
             </p>
             <ul className="demo-points">
               <li>

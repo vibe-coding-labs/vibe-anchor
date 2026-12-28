@@ -4,22 +4,22 @@ const STEPS = [
   {
     n: '01',
     title: '把会话锚在独立 tmux server 里',
-    desc: 'vibe-anchor 给每个目录起一个托管会话，跑在独立 socket（tmux -L va）的 tmux server 里，不碰你 default server 上已有的 session。终端、SSH、mosh 都只是可随时进出的客户端——连接断了，会话照常跑。',
+    desc: '每个目录一个托管会话，跑在独立 socket（tmux -L va）里，不碰你的 default server；终端断线，会话照常跑。',
   },
   {
     n: '02',
     title: '一条命令起、切、接管',
-    desc: 'vc new claude 在当前目录起会话；vc list 一张表看全部会话的状态、目录与时长；vc <目标> 直接接管（会话名 / 短号 2 / 目录 / session-id 前缀都认）。不用记 tmux 命令。',
+    desc: 'vc new 起会话，vc list 一张表看全局，vc <目标> 直接接管——会话名、短号、目录都认，不用记 tmux 命令。',
   },
   {
     n: '03',
     title: '接管即 hold，离开自动交还',
-    desc: '你进入会话时自动切「人工接管」（hold），该目录正在跑的 goal 暂停，不和你抢输入；最后一个客户端离开后自动恢复 auto，后台继续跑。',
+    desc: '进入会话自动切 hold 并暂停该目录 goal，不抢输入；最后一个客户端离开后恢复 auto，后台继续跑。',
   },
   {
     n: '04',
     title: '无人值守有兜底，交付有证据',
-    desc: '状态识别（working / idle / waiting / retrying / dead）让 watchdog 只在真正需要时出手：死会话重建、空闲催跑、retrying 不打扰。长任务走 goal 闭环：拆任务、阶段门控、validate 连续通过、逐条证据才放行。',
+    desc: '状态识别让 watchdog 只在真停滞时出手；长任务走 goal 闭环，validate 连续通过、逐条证据才放行。',
   },
 ];
 
@@ -31,9 +31,7 @@ export default function How() {
         <div className="section-head reveal">
           <span className="section-kicker">怎么解决</span>
           <h2 className="section-title">四步，把「挂在终端里」变成「锚在机器上」</h2>
-          <p className="section-lead">
-            底层就是 tmux + 一个单文件 Rust CLI；上面加了一层会话管理、状态机与 goal 闭环。没有魔法，每一步都能用一条命令验证。
-          </p>
+          <p className="section-lead">底层只有 tmux 和一个单文件 Rust CLI，每一步都能用一条命令验证。</p>
         </div>
 
         <div className="how-flow reveal" aria-label="vibe-anchor 结构示意">

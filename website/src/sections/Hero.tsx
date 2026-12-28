@@ -30,10 +30,8 @@ export default function Hero() {
             <em>还在跑</em>
           </h1>
           <p className="hero-sub">
-            在终端里跑 Claude Code / Codex / OpenCode，SSH 一断、终端一关，正在干的回合就没了；
-            十几个目录的会话也管不过来。
-            vibe-anchor 把会话<b>锚定在独立 tmux server</b> 里——终端只是可随时进出的客户端，
-            断线照常跑；一张表看清全部会话，随时接管、离开自动交还，长任务有 goal 闭环按证据验收。
+            SSH 一断、终端一关，正在跑的 AI 回合就没了。
+            vibe-anchor 把会话<b>锚定在独立 tmux server</b> 里——断线照常跑，随时接管。
           </p>
           <div className="hero-cta">
             <Button type="primary" size="large" onClick={copy}>
