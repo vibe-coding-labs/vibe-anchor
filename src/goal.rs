@@ -8251,9 +8251,43 @@ mod tests {
         assert!(h.contains("goal finish"), "help 应含 finish");
         assert!(h.contains("phase next --all"), "help 应含 phase next --all");
         assert!(h.contains("管理命令批量收尾"), "help 应说明第四层节流");
-        let r = include_str!("../README.md");
-        assert!(r.contains("管理命令批量收尾"), "README 应含第四层说明");
-        assert!(r.contains("goal finish"), "README 应含 finish");
+        let zh = include_str!("../README.zh-CN.md");
+        assert!(zh.contains("管理命令批量收尾"), "中文 README 应含第四层说明");
+        assert!(zh.contains("goal finish"), "中文 README 应含 finish");
+        let en = include_str!("../README.md");
+        assert!(en.contains("Batched management commands"), "English README 应含第四层说明");
+        assert!(en.contains("goal finish"), "English README 应含 finish");
+    }
+
+    #[test]
+    fn readmes_are_bilingual_and_cross_check() {
+        let en = include_str!("../README.md");
+        let zh = include_str!("../README.zh-CN.md");
+        // 默认 README 是 English，首屏就带语言切换；中文版互相链接
+        assert!(en.contains("[简体中文](README.zh-CN.md)"), "English README 应链接到中文版");
+        assert!(en.contains("Anchor your AI coding sessions in tmux"), "README.md 应为 English");
+        assert!(!en.contains("管理命令批量收尾"), "README.md 不应残留大段中文");
+        assert!(zh.contains("[English](README.md)"), "中文 README 应链接回 English");
+        assert!(zh.contains("把 AI 编程会话锚在 tmux 里"), "README.zh-CN.md 应为简体中文");
+        // 两份文件章节与关键命令对齐（English 片段, 中文片段）
+        let pairs = [
+            ("install.sh", "install.sh"),
+            ("goal finish", "goal finish"),
+            ("goal insights", "goal insights"),
+            ("vc k <session>", "vc k <会话名>"),
+            ("tmux -L va", "tmux -L va"),
+            ("auto_compact_window", "auto_compact_window"),
+            ("https://vibe-coding-labs.github.io/vibe-anchor/", "https://vibe-coding-labs.github.io/vibe-anchor/"),
+        ];
+        for (en_needle, zh_needle) in pairs {
+            assert!(en.contains(en_needle), "English README 缺: {en_needle}");
+            assert!(zh.contains(zh_needle), "中文 README 缺: {zh_needle}");
+        }
+        // 顶层章节数量都不应明显缩水
+        let en_h2 = en.lines().filter(|l| l.starts_with("## ")).count();
+        let zh_h2 = zh.lines().filter(|l| l.starts_with("## ")).count();
+        assert!(en_h2 >= 8, "English README 章节过少: {en_h2}");
+        assert!(zh_h2 >= 8, "中文 README 章节过少: {zh_h2}");
     }
 
     #[test]
