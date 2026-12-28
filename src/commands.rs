@@ -1407,8 +1407,10 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
     // 交互式 claude 起来后会停在空提示符等输入，不发这一条就永远不动。
     // 人类 attach 不会走到这里（attach 会先 pause_for_human），所以不会和人抢输入。
     if !args.hold && args.no_attach {
-        if let Some(prompt) = crate::goal::kickoff_if_pursuing(std::path::Path::new(&dir)) {
-            let _ = ctx.tmux.send_text(&name, &prompt);
+        let prompt = run_vibe_goal(&["kickoff", "--dir", &dir]).unwrap_or_default();
+        let prompt = prompt.trim();
+        if !prompt.is_empty() {
+            let _ = ctx.tmux.send_text(&name, prompt);
             std::thread::sleep(Duration::from_millis(150));
             let _ = ctx.tmux.send_enter(&name);
             if !ctx.json {
@@ -1450,41 +1452,6 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
-/// 仅供 goal rotate 之类没有 Ctx 的地方使用：用一个临时 Ctx（tmux + registry）调用 tmux_start。
-pub(crate) fn tmux_start_with_cfg(
-    cfg: &Config,
-    name: &str,
-    dir: &str,
-    cols: u16,
-    rows: u16,
-    envs: &[(String, String)],
-    launcher_name: &str,
-    launcher_cmd: &str,
-    extra_args: &[String],
-    hold: bool,
-    script_path: &std::path::Path,
-) -> Result<u32, String> {
-    let ctx = Ctx {
-        cfg: cfg.clone(),
-        tmux: Tmux::from_config(cfg),
-        registry: Registry::load(),
-        json: false,
-    };
-    tmux_start(
-        &ctx,
-        name,
-        dir,
-        cols,
-        rows,
-        envs,
-        launcher_name,
-        launcher_cmd,
-        extra_args,
-        hold,
-        script_path,
-    )
-}
-
 pub(crate) fn tmux_start(
     ctx: &Ctx,
     name: &str,
@@ -1788,7 +1755,7 @@ fn print_attach_hint(ctx: &Ctx, name: &str) {
 }
 
 /// client-detached：最后一个客户端离开后恢复 mode，并在该目录 goal 因人类接管暂停时自动 resume。
-const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux display-message -p -t "$s" "#{session_attached}"); m=$(tmux show-options -t "$s" -q -v @va_mode); if [ "$a" = 0 ]; then if [ "$m" = hold ]; then p=$(tmux show-options -t "$s" -q -v @va_prev_mode); [ -z "$p" ] && p=auto; tmux set-option -t "$s" @va_mode "$p"; tmux set-option -t "$s" @va_prev_mode ""; fi; d=$(tmux show-options -t "$s" -q -v @va_dir); [ -n "$d" ] && "'"__VA_BIN__"'" goal human-detach --dir "$d" >/dev/null 2>&1 || true; fi'"##;
+const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux display-message -p -t "$s" "#{session_attached}"); m=$(tmux show-options -t "$s" -q -v @va_mode); if [ "$a" = 0 ]; then if [ "$m" = hold ]; then p=$(tmux show-options -t "$s" -q -v @va_prev_mode); [ -z "$p" ] && p=auto; tmux set-option -t "$s" @va_mode "$p"; tmux set-option -t "$s" @va_prev_mode ""; fi; d=$(tmux show-options -t "$s" -q -v @va_dir); [ -n "$d" ] && "'"__VG_BIN__"'" human-detach --dir "$d" >/dev/null 2>&1 || true; fi'"##;
 
 /// client-attached：客户端进入会话时在底部显示一条操作提示（几秒后自动消失）。
 /// 解决「进去之后不知道怎么退出 / 怎么杀会话」的问题。
@@ -1803,6 +1770,55 @@ fn va_bin_path() -> String {
     std::env::current_exe()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "vibe-anchor".into())
+}
+
+/// 查找独立二进制 vibe-goal：优先 ~/.local/bin/vibe-goal，其次 PATH。
+/// goal 引擎已拆分到独立仓库 https://github.com/vibe-coding-labs/vibe-goal。
+fn vibe_goal_bin_path() -> Option<String> {
+    let home = crate::util::home_dir();
+    let path = std::env::var("PATH").ok();
+    find_vibe_goal(&home, path.as_deref())
+}
+
+/// 纯函数版查找逻辑（便于单测，不读环境变量）：~/.local/bin/vibe-goal 优先，其次 PATH。
+fn find_vibe_goal(home: &str, path_env: Option<&str>) -> Option<String> {
+    let local = std::path::PathBuf::from(home).join(".local/bin/vibe-goal");
+    if local.is_file() && is_executable(&local) {
+        return Some(local.to_string_lossy().to_string());
+    }
+    for d in path_env?.split(':') {
+        if d.is_empty() {
+            continue;
+        }
+        let cand = std::path::PathBuf::from(d).join("vibe-goal");
+        if cand.is_file() && is_executable(&cand) {
+            return Some(cand.display().to_string());
+        }
+    }
+    None
+}
+
+/// client-detached hook / subprocess bridge 使用的 vibe-goal 路径（找不到时退回 "vibe-goal"）。
+fn vg_bin_for_hook() -> String {
+    vibe_goal_bin_path().unwrap_or_else(|| "vibe-goal".into())
+}
+
+/// 以子进程方式调用 vibe-goal（透传参数），返回捕获到的 stdout。
+fn run_vibe_goal(args: &[&str]) -> Result<String, String> {
+    let bin = vibe_goal_bin_path().ok_or_else(missing_vibe_goal_msg)?;
+    let out = std::process::Command::new(&bin)
+        .args(args)
+        .output()
+        .map_err(|e| format!("无法执行 {bin}：{e}"))?;
+    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+}
+
+fn missing_vibe_goal_msg() -> String {
+    "未找到 vibe-goal 二进制：goal 引擎已拆分到独立仓库 vibe-goal。\n请先安装：\
+curl -fsSL https://github.com/vibe-coding-labs/vibe-goal/releases/latest/download/install.sh | bash\
+（或从源码构建：git clone https://github.com/vibe-coding-labs/vibe-goal.git && cd vibe-goal && ./install.sh）\n\
+安装后再运行 `vibe-anchor goal <子命令>`（会委托给 vibe-goal）。"
+        .into()
 }
 
 /// 当前客户端终端是否 iTerm2（TERM_PROGRAM 由终端自己设置，iTerm2 会透传给 tmux 内进程）。
@@ -1920,18 +1936,15 @@ fn install_detach_hook(ctx: &Ctx, _name: &str) {
     // 每次 attach 都重新应用终端 UX（mouse off / set-clipboard on / copy-mode y）：
     // 老 server 上可能残留 mouse on，或者用户 ~/.tmux.conf 又把它改回去了。
     install_terminal_ux(ctx);
-    let cur = ctx.tmux.run(&["show-options", "-g", "client-detached"]);
-    if let Ok(c) = &cur {
-        if c.contains("va_mode") {
-            return; // 已安装
-        }
+    // 旧版 hook 里写的是 `"<vibe-anchor>" goal human-detach`；拆分后改成直接调 vibe-goal。
+    // 只有在缺失或仍是旧命令时才重设，避免每次 attach 都改全局 hook。
+    let want = DETACH_HOOK_CMD.replace("__VG_BIN__", &vg_bin_for_hook());
+    if let Ok(cur) = ctx.tmux.run(&["show-options", "-g", "client-detached"])
+        && cur.contains(&want)
+    {
+        return; // 已是最新版本
     }
-    let _ = ctx.tmux.run(&[
-        "set-hook",
-        "-g",
-        "client-detached",
-        &DETACH_HOOK_CMD.replace("__VA_BIN__", &va_bin_path()),
-    ]);
+    let _ = ctx.tmux.run(&["set-hook", "-g", "client-detached", &want]);
 }
 
 fn attach_session(
@@ -2101,18 +2114,24 @@ fn cmd_attach(ctx: &mut Ctx, args: AttachArgs) -> Result<i32, String> {
         return Ok(0);
     }
     // 人类要接管了：先把这个目录里跑了很久的 goal 暂停，避免 Stop hook 和人在同一个终端里抢输入。
-    if args.dry_run {
-        let dir = dir_of(&r.pane);
-        if crate::goal::load_state(std::path::Path::new(&dir))
-            .map(|g| g.lifecycle == crate::goal::L_PURSUING)
-            .unwrap_or(false)
-        {
-            println!("[dry-run] goal pause（human-attached）@ {dir}");
-        }
-    } else if let Some(gid) =
-        crate::goal::pause_for_human(std::path::Path::new(&dir_of(&r.pane)), &name)
+    // goal 引擎在独立二进制 vibe-goal 中，这里通过子进程委托（human-attach 负责 pause_for_human）。
     {
-        eprintln!("⏸ 接管会话 {name}：该目录的 goal（{gid}）已暂停，离开后自动恢复。");
+        let dir = dir_of(&r.pane);
+        let mut vg_args = vec![
+            "human-attach",
+            "--dir",
+            dir.as_str(),
+            "--session",
+            name.as_str(),
+        ];
+        if args.dry_run {
+            vg_args.push("--dry-run");
+        }
+        if let Ok(out) = run_vibe_goal(&vg_args)
+            && !out.is_empty()
+        {
+            print!("{out}");
+        }
     }
     let cur_mode = ctx.tmux.get_opt(&name, tmux::OPT_MODE);
     if args.dry_run {
@@ -3970,7 +3989,7 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
             "set-hook",
             "-g",
             "client-detached",
-            &DETACH_HOOK_CMD.replace("__VA_BIN__", &va_bin_path()),
+            &DETACH_HOOK_CMD.replace("__VG_BIN__", &vg_bin_for_hook()),
         ]);
         install_terminal_ux(ctx);
         if ctx
@@ -4065,7 +4084,10 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
         .tmux
         .run(&["show-options", "-g", "client-detached"])
         .unwrap_or_default();
-    let hook_installed = hook_cmd.contains("va_mode") && hook_cmd.contains("human-detach");
+    // 旧版 hook 写的是 `vibe-anchor goal human-detach`，拆分后必须直接调 vibe-goal。
+    let hook_installed = hook_cmd.contains("va_mode")
+        && hook_cmd.contains("human-detach")
+        && !hook_cmd.contains("goal human-detach");
     lines.push((
         "client-detached-hook".into(),
         hook_installed,
@@ -4352,18 +4374,20 @@ fn cmd_tui(ctx: &mut Ctx, force_tui: bool) -> i32 {
     }
 }
 
+/// `vibe-anchor goal ...` 是薄委托层：goal 引擎已拆分到独立二进制 vibe-goal。
+/// 找到 vibe-goal（~/.local/bin 优先，其次 PATH）后透传全部参数与退出码。
 fn cmd_goal(args: crate::cli::GoalArgs) -> i32 {
-    let dir = match std::env::current_dir() {
-        Ok(d) => d,
-        Err(e) => {
-            eprintln!("vibe-anchor：取当前目录失败：{e}");
-            return 1;
+    let bin = match vibe_goal_bin_path() {
+        Some(b) => b,
+        None => {
+            eprintln!("vibe-anchor goal：{}", missing_vibe_goal_msg());
+            return 127;
         }
     };
-    match crate::goal::run(&dir, &args.args) {
-        Ok(code) => code,
+    match std::process::Command::new(&bin).args(&args.args).status() {
+        Ok(st) => st.code().unwrap_or(1),
         Err(e) => {
-            eprintln!("vibe-anchor goal：{e}");
+            eprintln!("vibe-anchor goal：无法执行 {bin}：{e}");
             1
         }
     }

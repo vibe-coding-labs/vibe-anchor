@@ -12,6 +12,11 @@ use std::path::{Path, PathBuf};
 use crate::config::Config;
 use crate::util::{home_dir, sh_quote};
 
+/// goal 模式（现由独立二进制 vibe-goal 提供）需要提高 Stop hook 连续 block 上限
+/// （Claude Code 默认只有 3~4 次）。
+pub const BLOCK_CAP_ENV: &str = "CLAUDE_CODE_STOP_HOOK_BLOCK_CAP";
+pub const DEFAULT_BLOCK_CAP: &str = "1000";
+
 /// 子进程里应清理的、由外层 Claude Code / tmux 注入的变量。
 pub const STRIP_ENV: &[&str] = &[
     "TMUX",
@@ -221,15 +226,9 @@ pub fn render_script(
         "export STATUSBAR_LAUNCHER={}\n",
         sh_quote(launcher_name)
     ));
-    // 内置 goal 模式需要提高 Stop hook 连续 block 上限（Claude Code 默认只有 3~4 次）
-    if !cfg.env.contains_key(crate::goal::BLOCK_CAP_ENV)
-        && std::env::var(crate::goal::BLOCK_CAP_ENV).is_err()
-    {
-        s.push_str(&format!(
-            "export {}={}\n",
-            crate::goal::BLOCK_CAP_ENV,
-            crate::goal::DEFAULT_BLOCK_CAP
-        ));
+    // vibe-goal 模式需要提高 Stop hook 连续 block 上限（Claude Code 默认只有 3~4 次）
+    if !cfg.env.contains_key(BLOCK_CAP_ENV) && std::env::var(BLOCK_CAP_ENV).is_err() {
+        s.push_str(&format!("export {}={}\n", BLOCK_CAP_ENV, DEFAULT_BLOCK_CAP));
     }
     // 限制上下文成本：Claude 家族启动器默认注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW
     // （上下文接近阈值时自动 compact，避免每轮 cache_read 随上下文线性膨胀）。

@@ -175,7 +175,7 @@ pub enum Command {
     Keep(KeepArgs),
     /// 清理：按 [limits] 配置清理已退出/空闲过久/超内存的会话（ensure 也会自动执行）
     Prune(PruneArgs),
-    /// 内置 goal 模式：plan/approve/start/status/evidence/achieve/block/pause/resume/extend/abandon/clear/hook/install
+    /// goal 模式（委托独立二进制 vibe-goal）：plan/approve/start/status/evidence/achieve/block/pause/resume/extend/abandon/clear/hook/install
     Goal(GoalArgs),
     /// 环境体检：tmux、claude、快捷启动器、systemd linger、Pillow 等
     Doctor(DoctorArgs),
@@ -488,7 +488,7 @@ pub struct ReconcileArgs {
 
 #[derive(Args, Debug, Clone)]
 pub struct GoalArgs {
-    /// 子命令与参数（原样透传给 goal 引擎，如 plan "目标" / start --turns 100 --tokens 5m --minutes 240）
+    /// 子命令与参数（原样透传给 vibe-goal，如 plan "目标" / start --turns 100 --tokens 5m --minutes 240）
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     pub args: Vec<String>,
 }

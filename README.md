@@ -20,7 +20,7 @@
 - **Resume flags are adapted per tool** — `claude`/`cc-*` → `--continue`; `codex` → `resume --last`; `opencode` → `--continue`; `gemini` → `--resume`; unknown CLIs don't get one (`--fresh` forces a new session).
 - **Any CLI or custom script works** — pass `vc new ./my-agent.sh` or declare a `[launchers]` alias.
 - **State machine** — `auto` (unattended) and `hold` (human takeover). Attaching switches to `hold`; detaching restores the previous mode.
-- **Built-in `/vibe-goal` loop** — decompose a goal into tasks, enforce budgets (turns / tokens / minutes), require evidence per acceptance criterion, auto-continue with a Stop hook, and gate delivery by methodology phases and validation runs.
+- **Goal loop (`/vibe-goal`, powered by the standalone `vibe-goal` engine)** — decompose a goal into tasks, enforce budgets (turns / tokens / minutes), require evidence per acceptance criterion, auto-continue with a Stop hook, and gate delivery by methodology phases and validation runs. The engine was split into a separate repository ([`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal)); `vibe-anchor goal …` delegates to the `vibe-goal` binary.
 
 ## Website & why it exists
 
@@ -32,14 +32,16 @@
 
 ### One-prompt install for Claude
 
-Copy this prompt into Claude Code; it will download and verify the release binary, run `vibe-anchor install`, wire the `/vibe-goal` slash command and hooks, and report a health check:
+Copy this prompt into Claude Code; it will download and verify the release binary, run `vibe-anchor install`, install the standalone `vibe-goal` engine (which wires the `/vibe-goal` slash command and hooks), and report a health check:
 
 ```text
-Install vibe-anchor on this machine for me.
-1. Run the release installer: curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
+Install vibe-anchor and vibe-goal on this machine for me.
+1. Run the vibe-anchor release installer: curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
    (set VIBE_ANCHOR_VERSION=v0.1.0 to pin a version; it runs `vibe-anchor install --systemd` and verifies SHA256SUMS).
-2. Run `vibe-anchor goal install` to add the /vibe-goal slash command plus Stop/SessionStart hooks (idempotent).
-3. Confirm `vibe-anchor --version` and `vibe-anchor doctor` succeed, then report the output.
+2. Install the standalone goal engine `vibe-goal`:
+   git clone https://github.com/vibe-coding-labs/vibe-goal.git && cd vibe-goal && ./install.sh
+   (during the split test the repo is private, so use SSH/`gh` auth or an existing local checkout; it installs ~/.local/bin/vibe-goal and runs `vibe-goal install` to add the /vibe-goal slash command plus Stop/SessionStart hooks, idempotent).
+3. Confirm `vibe-anchor --version`, `vibe-goal --version`, `vibe-anchor doctor` and `vibe-anchor goal status` succeed, then report the output.
 ```
 
 ### From a release (prebuilt binary)
@@ -207,12 +209,17 @@ example-model | cc-agent-003 [va] | shop-web | ...
 
 Non-managed sessions have no `[va]`. The fallback also recognizes `TMUX` pointing to `/tmp/tmux-<uid>/va`. `STATUSBAR_ANCHOR_MARK` changes the marker text.
 
-### Built-in goal mode (`/vibe-goal`, no third-party plugin)
+### Goal mode (`/vibe-goal`, powered by the standalone `vibe-goal` engine)
 
-`vibe-anchor goal` is a built-in goal-driven execution loop: decompose a goal → budget (**turns / tokens / minutes**) → every acceptance criterion needs evidence → Stop hook auto-continues → passing validation advances to the next task.
+As of the two-repository split, the goal engine lives in its own repository, [`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal) (a private repository while the split is being tested), as the standalone binary `vibe-goal`. `vibe-anchor` no longer contains the goal engine: `vibe-anchor goal …` is a thin bridge that finds `~/.local/bin/vibe-goal` (or `vibe-goal` on `PATH`) and forwards all arguments and the exit code; `vibe-anchor start --no-attach` calls `vibe-goal kickoff`, `vibe-anchor attach` calls `vibe-goal human-attach` (pause while a human is attached), and the tmux `client-detached` hook calls `vibe-goal human-detach` (resume after the last human leaves).
+
+Install the engine with `vibe-goal`'s `install.sh` (`~/.local/bin/vibe-goal` + `vibe-goal install`), then use either the `/vibe-goal` slash command or the CLI:
+
+`vibe-goal` is a goal-driven execution loop: decompose a goal → budget (**turns / tokens / minutes**) → every acceptance criterion needs evidence → Stop hook auto-continues → passing validation advances to the next task.
 
 ```bash
-vibe-anchor goal install          # install /vibe-goal slash command + Stop hook into settings.json (idempotent)
+vibe-goal install                 # install /vibe-goal slash command + hooks into settings.json (idempotent)
+# `vibe-anchor goal <anything>` delegates to `vibe-goal <anything>` (same arguments, same exit code)
 # In Claude Code (after new/reloaded session):
 #   /vibe-goal build the todo API       → full auto: plan → research → tasks → start → work immediately
 #   /vibe-goal plan "build the todo API" → create goal + 3~8 tasks (criteria / validate)
@@ -220,22 +227,25 @@ vibe-anchor goal install          # install /vibe-goal slash command + Stop hook
 #   /vibe-goal start --turns 100 --tokens 5m --minutes 4h
 #   /vibe-goal status | current | evidence --criterion 1 "..." | achieve | block "reason" | pause | resume | extend --tokens 5m | abandon | clear
 #   /vibe-goal phase [list|next|note|skip|reset] | review [--note verdict] | retro | verify | audit | insights | finish
-# CLI equivalents:
-vibe-anchor goal plan "goal"
-vibe-anchor goal task-add --title "..." --desc "..." --criteria "c1;;c2" --validate "cargo test" \
+# CLI equivalents (via `vibe-goal` directly, or `vibe-anchor goal …` which delegates to it):
+vibe-goal plan "goal"
+vibe-goal task-add --title "..." --desc "..." --criteria "c1;;c2" --validate "cargo test" \
     [--methodology tdd|debug|refactor|review|standard|light] [--phases "a;;b;;c"] [--kind feat|fix|docs|...] [--risk low|medium|high]
-vibe-anchor goal approve
-vibe-anchor goal start --turns 100 --tokens 5000000 --minutes 240
-vibe-anchor goal status
-vibe-anchor goal evidence --criterion 1 "test output"
-vibe-anchor goal achieve
-vibe-anchor goal hook             # Stop hook entry (called by Claude Code; no manual use)
+vibe-goal approve
+vibe-goal start --turns 100 --tokens 5000000 --minutes 240
+vibe-goal status
+vibe-goal evidence --criterion 1 "test output"
+vibe-goal achieve
+vibe-goal hook             # Stop hook entry (called by Claude Code; no manual use)
+vibe-goal kickoff --dir D  # bridge: start-now prompt when D has a pursuing goal (called by vibe-anchor start)
+vibe-goal human-attach --dir D --session S [--dry-run]  # bridge: pause goal while a human attaches
+vibe-goal human-detach --dir D                          # bridge: resume goal after the last human leaves
 ```
 
 Key mechanisms (inspired by `lokafinnsw/claude-code-goal-mode`, rebuilt in pure zero-dependency Rust):
 
 - State lives in project `.vibe-anchor/goal/state.json` (with `.vibe-anchor/.gitignore`), surviving `/clear`, compaction, and restarts; in directories without a goal the hook is a no-op.
-- **Project isolation**: one state per project root (subdirectories redirect to the project root; upward lookup stops at the nearest `.git` boundary). Stop/SessionStart hooks prefer `VIBE_ANCHOR_DIR`, then the nearest state within the cwd's project boundary. State reads/writes hold `state.lock` (flock) with read-modify-write inside the lock; slow validate runs outside the lock and merges inside; all artifacts use unique temp files + atomic rename. Manual `goal watchdog` handles only the current project; the systemd timer passes `--all`.
+- **Project isolation**: one state per project root (subdirectories redirect to the project root; upward lookup stops at the nearest `.git` boundary). Stop/SessionStart hooks prefer `VIBE_ANCHOR_DIR`, then the nearest state within the cwd's project boundary. State reads/writes hold `state.lock` (flock) with read-modify-write inside the lock; slow validate runs outside the lock and merges inside; all artifacts use unique temp files + atomic rename. Manual `vibe-goal watchdog` handles only the current project; the systemd timer passes `--all`.
 - **Three-dimensional budget**: `--turns N`, `--tokens N` (`5000000` / `5m` / `500k`; counts `input+output+cache_creation+cache_read` from the transcript, incrementally and deduplicated by `message.id` — one assistant message is split into thinking/tool_use/text records with identical usage, naive summing overestimates ~1.76x), `--minutes N` (`240` / `240m` / `4h`; paused time excluded). Any axis exhausted → `budget-limited`; `goal extend` adds budget.
 - **Real acceptance gate (validate ≠ done)**: with criteria, every criterion requires `goal evidence --criterion N "..."` (or `<evidence criterion="N" note="..."/>` tags), otherwise `achieve` is rejected listing what's missing.
   - `validate` can auto-cover **only criterion 1**, and only after passing **`min_validate_rounds` consecutive rounds** (default 2; `task-add --min-validate-rounds N`; a failure resets it).
@@ -248,7 +258,7 @@ Key mechanisms (inspired by `lokafinnsw/claude-code-goal-mode`, rebuilt in pure 
 - **Auto-continue**: the Stop hook returns `{"decision":"block","reason":<task + criteria + evidence + next steps + context check>}` while `pursuing` with budget, so Claude Code continues immediately in the same session. Also reads agent tags `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` (ignores code blocks).
 - **Session rebinding**: after restart / `--resume` a changed session_id rebinds automatically and logs history.
 - Key: Claude Code allows only 3~4 consecutive Stop-hook blocks by default; vibe-anchor launch scripts export `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=1000` (sessions created by `vibe-claude new/start`; manual `claude` sessions must set it).
-- **Human takeover pauses**: `vc attach` sets the directory's pursuing goal to `paused` (`paused_by=human-attached`, history), so the Stop hook steps aside; the last client detaching (`client-detached` hook → `goal human-detach --dir`) resumes `pursuing` (history `human-released`). Multiple clients keep it paused until the last leaves; manual `goal pause` is not auto-resumed.
+- **Human takeover pauses**: `vc attach` sets the directory's pursuing goal to `paused` (`paused_by=human-attached`, history), so the Stop hook steps aside; the last client detaching (`client-detached` hook → `vibe-goal human-detach --dir`) resumes `pursuing` (history `human-released`). Multiple clients keep it paused until the last leaves; manual `goal pause` is not auto-resumed.
 - **API retries don't disturb**: `status.rs` detects Claude Code retry lines as `State::Retrying` (`vc list`/TUI shows `[retrying] API 重试中（503 ... retrying in 19s · attempt 50/100）`); watchdog returns `ok` (no delivery, no rotate, no Esc), `keep` skips too; `Goal paused after 3 automatic retries` counts as `idle`.
 - **Token cost control (4 layers, measured)**: on this machine a 349-turn session averaged 293k context, 102M cache_read total (29k→500k, 0 auto-compactions), continuation prompt boilerplate ~2000 chars; in the previous goal, 17 of 44 model turns (38% of context, 9.55M/24.7M tokens) were pure management commands (phase next ×21, achieve ×7, evidence ×5, review ×2).
   1. **Lightweight continuation prompt**: the Stop hook defaults to the compact version (~617 chars: current phase / missing criteria / validate state / budget / context warning / one-line rules); the full guide only appears once at SessionStart and `goal start`; `GOAL_PROMPT=full` or `state.compact_prompt=false` reverts.
@@ -260,11 +270,11 @@ Key mechanisms (inspired by `lokafinnsw/claude-code-goal-mode`, rebuilt in pure 
 - **Watchdog delivery dedupe + backoff**: `GoalState.recent_deliveries` (kind+digest+ts, max 20); same kind+digest within `DELIVERY_DEDUP_SECS=600s` is sent once (`ok` + `deduped：...`); nudge threshold backs off by `turns_since_progress` (+600s every 3 turns, max +1200s).
 - **Infinite-loop protection**: ≥30 consecutive blocks and ≥45 minutes since real progress (evidence/achieve) → auto `paused` (`auto-paused`) and releases. Watchdog also auto-pauses (`paused_by=nudge-stalled`) after **`GOAL_MAX_NUDGES`** (default 3, `<=0` disables) consecutive no-progress nudges.
 - **Multi-session binding guard**: `GoalState.bound_tmux_session` stores the `VIBE_ANCHOR_SESSION` from start; hook/SessionStart only accept calls from the same tmux session (empty binding / no env is allowed; session_id changes still rebind). Prevents an old `--continue` session from stealing back a rotated clean session.
-- **Machine-wide `goal insights [--json] [--top N]`**: read-only scan of all registry directories' `.vibe-anchor/goal/state.json` + `~/.local/state/vibe-anchor/goal-watchdog.log`; outputs lifecycle distribution, token ranking, nudge/rotate hot spots, evidence length inflation, goals missing token data, long-stalled pursuing goals, and data-driven suggestions.
+- **Machine-wide `goal insights [--json] [--top N]`**: read-only scan of all registry directories' `.vibe-anchor/goal/state.json` + `~/.local/state/vibe-goal/goal-watchdog.log`; outputs lifecycle distribution, token ranking, nudge/rotate hot spots, evidence length inflation, goals missing token data, long-stalled pursuing goals, and data-driven suggestions.
 - **Single-turn token sync**: `goal achieve` / `status` / `current` / `audit` call `sync_transcript_tokens` before reading, so single-turn goals also show real usage.
 - **Fallback driver `goal watchdog`**: `--once` (default) / `--loop` (`--iterations N`, 0 = forever). Defaults to the current project; `--all` scans all projects (systemd timer):
   - `dead` → report + hint `vibe-anchor ensure`; `missing` → report; `idle` > `--stall-secs` (default 600) → inject continuation prompt (`nudged`); `waiting` → `needs-human`, never answer for you; JSON output per round (`goal/dir/session/cursor/turns/action/note`).
-  - `--auto` (`goal install` adds `vibe-anchor-goal-watchdog.timer` every 2 min `--once --auto --all`): rebuild dead/missing (`--continue`); idle + transcript over rotate threshold → auto rotate; idle past threshold → deliver; non-ok entries go to `~/.local/state/vibe-anchor/goal-watchdog.log`.
+  - `--auto` (`vibe-goal install` adds `vibe-goal-watchdog.timer` every 2 min `--once --auto --all`): rebuild dead/missing (`--continue`); idle + transcript over rotate threshold → auto rotate; idle past threshold → deliver; non-ok entries go to `~/.local/state/vibe-goal/goal-watchdog.log`.
 - **Stall awareness**: prompt shows "N turns since progress"; ≥5 turns no new evidence adds 【停滞警告】; ≥15 adds 【严重停滞】; remaining turns ≤3 adds 【预算将尽】.
 - **Delivery report**: on `achieved`, generated at `.vibe-anchor/goal/report.md` (goal/tasks/criteria+evidence/validate/duration/history); `goal report [--print]` anytime.
 - **Self-review checklist & evidence hardening**: prompt includes 【自审清单】 (criterion-by-criterion / full regression tests / edge & error cases / no leftover TODOs / evidence traceable to each criterion); `goal evidence` also rejects filler sentences, repeated single chars (`11111111`), and short evidence without anchors (<24 chars with no path/command/number). Auto-achieved tasks (tag/hook) are marked `auto_achieved`, show `[achieved/auto]`, and report.md notes coverage/evidence/validate rounds/completion mode.
@@ -279,13 +289,13 @@ Key mechanisms (inspired by `lokafinnsw/claude-code-goal-mode`, rebuilt in pure 
 - **True budget metering**: `tokens` counts `input+output+cache_creation+cache_read`; `goal start` baselines from the project's latest transcript; prompts/`status` show 3-axis percentages with 【预算将尽】 at ≥80%; watchdog marks exhausted pursuing goals `budget-limited`; `extend` re-evaluates.
 - **High-quality validate gate**: `achieve` (manual and hook) requires `min_validate_rounds` consecutive passes (standard 2 / strict 3 / light 1); validate timeout defaults to **120s** (`GOAL_VALIDATE_TIMEOUT`; kills the whole process group); failures store the tail in `Task.last_validate_error` and show 【validate 上次失败】; `goal install` raises the Stop hook timeout to 130s.
 - **Review freshness & verify**: `goal review` records a workspace change fingerprint; changing code after review rejects `phase next` in review phase; `goal verify [--task Tx]` prints per-item PASS/FAIL without changing state; evidence referencing a missing path warns; `goal audit [--json]` prints the run audit and writes `audit.json`; report.md includes 【验收自检】 and 【预算与运行审计】.
-- `vibe-anchor goal uninstall` removes the slash command and Stop/SessionStart hooks.
+- `vibe-goal uninstall` (or `vibe-anchor goal uninstall`) removes the slash command and Stop/SessionStart hooks.
 
 ### Other ways to keep Claude Code working
 
 1. **`vibe-anchor keep`** (recommended fallback): `vibe-anchor keep --all --stall-secs 600` checks each session: `Goal paused ... send a message to continue` → send `continue`; `waiting` → never answer, report `needs-human`; `idle` past threshold → send `continue`; `working` but screen frozen past threshold → `Esc` then `continue`. `--dry-run` only observes; cron/systemd friendly; `--json`.
 2. **Timebox Stop hook** `~/.claude/hooks/timebox-guard.sh`: after activation (`printf '60\n目标\n' > ~/.claude/timebox-active`; cancel with `rm`) it blocks stopping for N minutes (`MAX_BLOCKS=60`).
-3. **goal-mode plugin** (`/goal-mode:*`, from `lokafinnsw/claude-code-goal-mode` v3.0.9): `/goal-mode:goal-plan "task"` → `goal-approve-plan` → `goal-start --max-iter N --token-budget N --time-budget 8h`; state in `.claude/goals/active/`; coexists with built-in `/vibe-goal`.
+3. **goal-mode plugin** (`/goal-mode:*`, from `lokafinnsw/claude-code-goal-mode` v3.0.9): `/goal-mode:goal-plan "task"` → `goal-approve-plan` → `goal-start --max-iter N --token-budget N --time-budget 8h`; state in `.claude/goals/active/`; coexists with `/vibe-goal`.
 4. **Ralph Loop plugin** (`claude-plugins-official/ralph-loop`): Stop hook re-feeds the prompt until the completion promise or `--max-iterations`; `/ralph-loop "task" --completion-promise DONE --max-iterations 50`, `/cancel-ralph`.
 5. **Claude Code background sessions**: `claude --bg` + `claude agents` / `claude attach <id>` / `claude logs <id>` / `claude respawn <id>`.
 6. **`vibe-anchor run <target> --compact "task"`**: waits for idle (or `/compact`) then delivers — good for scripts/timers.
@@ -446,9 +456,10 @@ auto_compact_window = 150000   # CLAUDE_CODE_AUTO_COMPACT_WINDOW for claude/cc-*
 - State: `~/.local/state/vibe-anchor/sessions.json`, `run/*.sh`, `outputs/*.png`
 - Config: `~/.config/vibe-anchor/config.toml`
 - systemd: `~/.config/systemd/user/vibe-anchor-ensure.{service,timer}`
-- Goal mode: `.vibe-anchor/goal/{state.json,report.md,retro.md,handoff.md,audit.json}`
+- Goal mode (states shared by `vibe-anchor` and `vibe-goal`): `.vibe-anchor/goal/{state.json,report.md,retro.md,handoff.md,audit.json}`
 - Claude Code slash command & hooks: `~/.claude/commands/vibe-goal.md`, `~/.claude/settings.json`
-- systemd watchdog (with `vibe-anchor goal install`): `~/.config/systemd/user/vibe-anchor-goal-watchdog.{service,timer}`
+- `vibe-goal` binary: `~/.local/bin/vibe-goal` (installed from [`vibe-coding-labs/vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal))
+- systemd watchdog (with `vibe-goal install`): `~/.config/systemd/user/vibe-goal-watchdog.{service,timer}`; log `~/.local/state/vibe-goal/goal-watchdog.log`
 
 ## License
 

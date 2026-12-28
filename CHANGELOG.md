@@ -14,10 +14,22 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   binary when no local `Cargo.toml` is present, verifies `SHA256SUMS`).
 - Copy-paste installation prompt for Claude Code in `README.md` / `README.zh-CN.md`.
 
-### Planned
+### Changed
 
-- Extract the built-in goal engine into a separate `vibe-goal` repository and
-  binary (see the roadmap in `README.md`).
+- Split the goal engine into the standalone [`vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal)
+  repository/binary (private during the split test). `vibe-anchor` no longer
+  embeds the engine: `vibe-anchor goal …` delegates all arguments and the exit
+  code to `vibe-goal` (found at `~/.local/bin/vibe-goal`, then `PATH`);
+  `start --no-attach` calls `vibe-goal kickoff`, `attach` calls
+  `vibe-goal human-attach`, and the tmux `client-detached` hook calls
+  `vibe-goal human-detach`.
+- `vibe-goal install` now owns the `/vibe-goal` slash command, Stop/SessionStart
+  hooks and the `vibe-goal-watchdog.timer` systemd unit (goal state in
+  `.vibe-anchor/goal/` and the registry/events stay shared with `vibe-anchor`).
+
+### Removed
+
+- Built-in `src/goal.rs` engine from the `vibe-anchor` binary (moved to `vibe-goal`).
 
 ## [0.1.0] - 2026-12-28
 
