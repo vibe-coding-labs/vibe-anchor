@@ -75,6 +75,10 @@ va update --check --json
 1. **查最新版本**：`GET https://api.github.com/repos/vibe-coding-labs/vibe-anchor/releases/latest`
    取 `tag_name`（`VIBE_ANCHOR_API_URL` 可替换整个 API 地址）。若 `VIBE_ANCHOR_GITHUB_TOKEN`
    / `GH_TOKEN` / `GITHUB_TOKEN` 存在，仅随该请求发送 `Authorization`，不发给下载域名。
+   匿名 API 每 IP 每小时只有 60 次额度，回 **403** 时限流兜底生效：改走
+   `https://github.com/<repo>/releases/latest` 的 302 重定向解析 tag（`VIBE_ANCHOR_LATEST_REDIRECT_URL`
+   可替换），网页入口没有 API 额度；此时 assets 列表为空，下载前由 HEAD 存在性校验兜底。
+   403 以外（404、超时、DNS 失败）照常报错并计入失败节流。
 2. **选资产**：`vibe-anchor-<version>-<target-triple>.tar.gz`。三元组由
    `uname -s/-m` 映射（Linux x86_64/aarch64 默认 gnu，`VIBE_ANCHOR_TARGET_LIBC=musl`
    时为 musl；macOS x86_64/aarch64 → apple-darwin）；`VIBE_ANCHOR_TARGET` 可整段覆盖。

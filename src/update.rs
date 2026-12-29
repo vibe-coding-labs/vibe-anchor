@@ -294,6 +294,16 @@ fn run_curl(args: &[String]) -> Result<std::process::Output, String> {
 
 fn fetch_latest(repo: &str) -> Result<Release, String> {
     let url = api_url(env_var(&["VIBE_ANCHOR_API_URL"]).as_deref(), repo);
+    fetch_release_at(&url)
+}
+
+/// 请求 GitHub Releases 的 `/releases/latest` 并解析。
+///
+/// 匿名 GitHub API 每 IP 每小时只有 60 次额度，用完后回 403 限流；这时退回
+/// `https://github.com/<repo>/releases/latest` 的 302 重定向解析 tag —— 网页入口
+/// 没有 API 额度，自动更新只需要 tag 与下载地址，不需要 assets 列表（下载前还有
+/// 一次 HEAD 存在性校验兜底）。
+fn fetch_release_at(url: &str) -> Result<Release, String> {
     let mut args: Vec<String> = vec![
         "-fsSL".into(),
         "--max-time".into(),
@@ -309,14 +319,20 @@ fn fetch_latest(repo: &str) -> Result<Release, String> {
         args.push("-H".into());
         args.push(format!("Authorization: Bearer {tok}"));
     }
-    args.push(url.clone());
+    args.push(url.to_string());
     let out = run_curl(&args)?;
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     if !out.status.success() {
-        return Err(format!(
-            "请求 {} 失败：{}",
-            url,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
+        // 只有 403（典型是未认证额度耗尽）才退到重定向解析；404/网络错误照常报错。
+        if stderr.contains("403")
+            && let Some(repo) = repo_from_api_url(url)
+        {
+            return latest_tag_from_redirect(&repo).map(|tag| Release {
+                tag,
+                assets: Vec::new(),
+            });
+        }
+        return Err(format!("请求 {url} 失败：{stderr}"));
     }
     parse_latest_json(&String::from_utf8_lossy(&out.stdout))
 }
@@ -355,6 +371,14 @@ fn latest_tag_from_redirect(repo: &str) -> Result<String, String> {
     let eff = String::from_utf8_lossy(&out.stdout).trim().to_string();
     let tag = eff.rsplit('/').next().unwrap_or("");
     normalize_tag(tag).map_err(|_| format!("无法解析最新 release tag（{eff}）"))
+}
+
+/// 从默认 API 地址 `https://api.github.com/repos/<owner>/<repo>/releases/latest`
+/// 里取出 `<owner>/<repo>`；自定义 `VIBE_ANCHOR_API_URL` 或格式不符时返回 None。
+fn repo_from_api_url(url: &str) -> Option<String> {
+    let path = url.split_once("/repos/")?.1;
+    let repo = path.split_once("/releases/")?.0;
+    (!repo.trim().is_empty()).then(|| repo.to_string())
 }
 
 fn download(url: &str, dest: &Path) -> Result<(), String> {
@@ -842,6 +866,22 @@ mod tests {
             Some("t0ken")
         );
         unsafe { std::env::remove_var("VIBE_ANCHOR_GITHUB_TOKEN") };
+    }
+
+    #[test]
+    fn repo_from_default_api_url_is_extracted() {
+        assert_eq!(
+            repo_from_api_url(
+                "https://api.github.com/repos/vibe-coding-labs/vibe-anchor/releases/latest"
+            ),
+            Some("vibe-coding-labs/vibe-anchor".to_string())
+        );
+        // 自定义 API 地址（本地 fake server）不参与 403 兜底：那里没有网页重定向。
+        assert_eq!(repo_from_api_url("http://127.0.0.1:8123/api"), None);
+        assert_eq!(
+            repo_from_api_url("https://api.github.com/repos/x/y/tags"),
+            None
+        );
     }
 
     #[test]

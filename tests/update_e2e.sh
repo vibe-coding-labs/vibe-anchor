@@ -118,6 +118,37 @@ import socket, sys, threading, http.server, functools
 port_file = sys.argv[1]
 class H(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *a): pass
+    def do_GET(self):
+        # 模拟未认证 api.github.com 请求（不是本地 VIBE_ANCHOR_API_URL 那种地址）被限流。
+        if "api.github.com" in self.headers.get("Host", "") or "/repos/" in self.path:
+            self.send_response(403)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(b'{"message":"API rate limit exceeded"}')
+            return
+        if self.path == "/releases/latest":
+            self.send_response(302)
+            self.send_header("Location", "/tag/v9.9.9")
+            self.end_headers()
+            return
+        if self.path.startswith("/tag/"):
+            self.send_response(200)
+            self.end_headers()
+            return
+        super().do_GET()
+
+    # curl -I 走 HEAD：重定向解析用的是 HEAD 请求。
+    def do_HEAD(self):
+        if self.path == "/releases/latest":
+            self.send_response(302)
+            self.send_header("Location", "/tag/v9.9.9")
+            self.end_headers()
+            return
+        if self.path.startswith("/tag/"):
+            self.send_response(200)
+            self.end_headers()
+            return
+        super().do_HEAD()
 h = http.server.ThreadingHTTPServer(("127.0.0.1", 0), functools.partial(H, directory="."))
 with open(port_file, "w") as f: f.write(str(h.server_address[1]))
 h.serve_forever()
@@ -222,6 +253,22 @@ if printf '%s' "$out" | grep -q "$BASE/v9.9.9/vibe-anchor-9.9.9-$TRIPLE.tar.gz";
   ok "VIBE_ANCHOR_BASE_URL 也生效，dry-run URL 正确"
 else
   bad "VIBE_ANCHOR_BASE_URL 未生效：$out"
+fi
+
+echo "== 6) 匿名 API 被 403 限流：退回 releases/latest 重定向解析"
+# 默认 API 地址（未设 VIBE_ANCHOR_API_URL）遇到 403 时，改用 VIBE_ANCHOR_LATEST_REDIRECT_URL
+# 的 302 解析 tag —— 本地服务用自定义 handler 模拟 api.github.com 的限流响应。
+# API 走本地服务的 /repos/... 路径（服务端对这类路径一律回 403，模拟限流），
+# 重定向入口也指向本地服务，避免测试依赖真实 github.com。
+VIBE_ANCHOR_API_URL="$BASE/repos/vibe-coding-labs/vibe-anchor/releases/latest" \
+  VIBE_ANCHOR_LATEST_REDIRECT_URL="$BASE/releases/latest" \
+  VIBE_ANCHOR_RELEASE_BASE_URL="$BASE" "$BIN" update --check --json >"$TMP/ratelimit.json" 2>&1
+rc=$?
+# 有新版本时 --check 的约定退出码是 2（与正常 API 路径一致）。
+if [ "$rc" = 2 ] && grep -q '"tag":"v9.9.9"' "$TMP/ratelimit.json"; then
+  ok "403 限流时退回重定向解析，仍拿到最新版本 v9.9.9"
+else
+  bad "403 兜底失败（rc=$rc）：$(cat "$TMP/ratelimit.json")"
 fi
 
 echo "update e2e: $pass passed, $fail failed"

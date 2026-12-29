@@ -101,6 +101,10 @@ auto_install = true   # false = only report the new version, run `vc up` yoursel
 - Installs reuse the `update` flow: SHA256SUMS verification, `vibe-anchor.prev` backup and
   rollback if the new binary cannot run. `vc config` and `vc doctor` show the switch,
   the interval and the last check result.
+- Anonymous GitHub API allows 60 requests per IP per hour; when it replies 403 (rate
+  limited) the check falls back to the `releases/latest` redirect on github.com (no API
+  quota), so auto-update keeps working. Set `VIBE_ANCHOR_GITHUB_TOKEN` to use the API
+  with your own quota.
 
 ### From source
 

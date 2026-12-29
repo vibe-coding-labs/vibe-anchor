@@ -107,6 +107,9 @@ auto_install = true   # false = 只提示新版本，由你手动跑 `vc up`
   `VIBE_ANCHOR_UPDATE_INTERVAL_HOURS=N` 覆盖间隔。
 - 自动安装复用 `update` 流程：`SHA256SUMS` 校验、备份 `vibe-anchor.prev`、新二进制跑不起来
   自动回滚。`vc config` 与 `vc doctor` 能看到开关、间隔和上次检查结果。
+- 匿名 GitHub API 每 IP 每小时限 60 次；回 403（被限流）时自动退回
+  `github.com/<repo>/releases/latest` 的 302 重定向解析 tag（网页入口没有 API 额度），
+  所以自动更新不会因为限流停摆；设 `VIBE_ANCHOR_GITHUB_TOKEN` 可用自己的额度走 API。
 
 ### 从源码安装
 
