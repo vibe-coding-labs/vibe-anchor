@@ -174,7 +174,12 @@ impl TickLock {
         if let Ok(meta) = fs::metadata(path)
             && let Ok(mtime) = meta.modified()
         {
-            let age = mtime.elapsed().map(|d| d.as_secs() as i64).unwrap_or(0);
+            // 用「当前时间 - mtime」而不是 `mtime.elapsed()`：后者在 mtime 略早于本地时钟
+            // （`touch -d` 造旧文件、或时钟跳变）时会直接报错并落到 0，过期锁就回收不到。
+            let age = match mtime.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => now.saturating_sub(d.as_secs() as i64),
+                Err(_) => LOCK_STALE_SECS + 1, // 早于 1970 的时间戳必然过期
+            };
             if age > LOCK_STALE_SECS {
                 let _ = fs::remove_file(path);
             }
@@ -444,19 +449,24 @@ mod tests {
         fs::write(&p, "1").unwrap();
         let old = std::time::SystemTime::now()
             - std::time::Duration::from_secs(LOCK_STALE_SECS as u64 + 60);
-        filetime_set(&p, old);
+        set_mtime(&p, old);
         assert!(TickLock::acquire(&p).is_some(), "过期锁应被回收后重新拿到");
+        // 时钟回拨/未来时间戳的锁不算过期（age 饱和为 0）
+        let future = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        fs::write(&p, "1").unwrap();
+        set_mtime(&p, future);
+        assert!(TickLock::acquire(&p).is_none(), "未来时间戳的锁不应被回收");
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// 用 `touch -d` 设置 mtime（跨平台够用，测试环境总有 touch）。
-    fn filetime_set(p: &Path, t: std::time::SystemTime) {
-        let secs = t
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = std::process::Command::new("touch")
-            .args(["-d", &format!("@{secs}"), &p.to_string_lossy()])
-            .status();
+    /// 用 `File::set_modified` 设置 mtime：纯 std，不依赖是否装了 `touch -d @epoch`
+    /// （BSD/macOS 的 `touch -d` 不认 `@epoch`，早期版本正是因此在本机绿、CI 红）。
+    fn set_mtime(p: &Path, t: std::time::SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(p)
+            .expect("打开锁文件")
+            .set_modified(t)
+            .expect("设置 mtime");
     }
 }
