@@ -4,6 +4,10 @@ use clap::{Args, CommandFactory, Parser, Subcommand};
 
 /// 快捷命令名（argv0）到子命令的映射：`vck` → `k`、`vcl` → `l` 等。
 /// 安装脚本会把这些名字软链到同一个可执行文件；运行期按自身 basename 自动补上子命令。
+///
+/// `vcs` 曾是 send（发送文本）的快捷名，现改为 switch（原地换启动脚本）：
+/// `vcs <脚本>` = `vc switch <脚本>`，开始一个会话时最常做的「切到别的 cc-* 再继承同一对话」。
+/// 发送文本仍可用 `vc s` / `vibe-anchor send`（短别名 + 全名，两条路都在）。
 pub fn shortcut_subcommand(prog: &str) -> Option<&'static str> {
     let base = prog.rsplit('/').next().unwrap_or(prog);
     let base = base.strip_suffix(".exe").unwrap_or(base);
@@ -14,7 +18,7 @@ pub fn shortcut_subcommand(prog: &str) -> Option<&'static str> {
         "vcn" => Some("n"),
         "vcr" => Some("r"),
         "vcd" => Some("d"),
-        "vcs" => Some("s"),
+        "vcs" => Some("switch"),
         "vcg" => Some("g"),
         "vcp" => Some("p"),
         "vcc" => Some("c"),
@@ -153,6 +157,11 @@ pub enum Command {
     Run(RunArgs),
     /// 让会话在原 tmux 会话内重新拉起（同目录 key 不变；--launcher 可原地切换启动脚本并续跑同一对话）
     Restart(RestartArgs),
+    /// 原地换启动脚本：`vc switch cc-opendesign-004` 直接在当前会话上换成 004 并接管
+    /// （等价 `restart <当前会话> --launcher 004`；目标省略 = 当前目录唯一会话，给了目标就换那个会话；
+    /// 目标不是已有会话时在当前目录用该启动器新建）
+    #[command(alias = "sw")]
+    Switch(SwitchArgs),
     /// 关闭并移除某个锚定会话
     #[command(alias = "k")]
     Kill(KillArgs),
@@ -189,6 +198,10 @@ pub enum Command {
     /// 内部：view 会话自行销毁前的兜底收尾（由 view 内的 pane-died hook 调用）
     #[command(name = "_view-cleanup", hide = true)]
     ViewCleanup(ViewCleanupArgs),
+    /// 内部：启动脚本里 exec 启动器之后的兜底（launcher 退出后先把退出码写进会话，
+    /// 再以它的状态退出，让 pane 变成 dead 画面，而不是让客户端贴着空 pane）
+    #[command(name = "_rescue", hide = true)]
+    Rescue(RescueArgs),
 }
 
 #[derive(Args, Debug, Clone)]
@@ -311,6 +324,36 @@ pub struct NewArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct SwitchArgs {
+    /// 会话名 / 短号 / 子串 / 目录（省略 = 当前目录唯一会话）
+    pub target: Option<String>,
+    /// 新的启动器（cc-opendesign-004 等）；换已有会话时必须给（或用位置参数代替）
+    #[arg(long, short)]
+    pub launcher: Option<String>,
+    /// 追加给新启动器的参数（可多次）
+    #[arg(long = "arg", allow_hyphen_values = true)]
+    pub extra_args: Vec<String>,
+    /// 不接续旧对话，开全新会话（等值于 `restart --launcher <新> --fresh`）
+    #[arg(long)]
+    pub fresh: bool,
+    /// 指定接续的 Claude session id（等值于 `restart --resume-id <id>`）
+    #[arg(long)]
+    pub resume_id: Option<String>,
+    /// 额外环境变量 K=V（可多次）
+    #[arg(long = "env", value_name = "K=V", allow_hyphen_values = true)]
+    pub envs: Vec<String>,
+    /// 只在后台换脚本，不进入会话（默认与 restart 一致：交互终端里换完就接管）
+    #[arg(long)]
+    pub no_attach: bool,
+    /// 换完也强制进入（脚本/管道里也用）
+    #[arg(long, short)]
+    pub attach: bool,
+    /// 只打印会做什么，不改现场
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct AttachArgs {
     /// 会话名 / 短号（2 或 slug-2）/ Claude session-id（全量或唯一前缀）/ 目录绝对路径 / 唯一子串 /
     /// 可执行启动器脚本（cc-agent-001 等，未匹配到会话时按 `new` 在当前目录新建）；省略 = 当前目录绑定的会话
@@ -409,6 +452,16 @@ pub struct RestartArgs {
     /// 额外环境变量 K=V（可多次）
     #[arg(long = "env", value_name = "K=V", allow_hyphen_values = true)]
     pub envs: Vec<String>,
+    /// 重启后立即接管（等价于重启完再 `vc attach <会话>`，一条命令完成「vck + vc」）；
+    /// 交互式终端里默认就会接管，这个开关用于脚本/管道里也强制进入
+    #[arg(long, short)]
+    pub attach: bool,
+    /// 与 --attach 相反：即使交互式终端里也只在后台重启，不进入会话
+    #[arg(long)]
+    pub no_attach: bool,
+    /// 只打印将要做的事（含是否会进入会话），不做任何改动
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -474,6 +527,19 @@ pub struct ViewArgs {
     pub outer_session: String,
     /// 发起本次 attach 的外层客户端 tty（/dev/pts/N），退出时只切回它
     pub client_tty: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct RescueArgs {
+    /// 托管会话名（由启动脚本注入 VIBE_ANCHOR_SESSION 得到，显式给出优先）
+    #[arg(long)]
+    pub session: Option<String>,
+    /// 启动器的退出码；启动脚本会把它原样传回来
+    #[arg(long)]
+    pub code: i32,
+    /// 会话目录（由启动脚本注入 VIBE_ANCHOR_DIR 得到；没传时按 tmux 会话的 @va_dir 取）
+    #[arg(long)]
+    pub dir: Option<String>,
 }
 
 /// `_view-cleanup`：view 会话的 pane（即 `_view` 进程）退出时由 tmux `pane-died` hook 调用。
@@ -644,6 +710,38 @@ mod tests {
     }
 
     #[test]
+    fn restart_accepts_attach_flags() {
+        let cli = Cli::try_parse_from([
+            "vibe-anchor",
+            "restart",
+            "va-x-1",
+            "--launcher",
+            "cc-opendesign-004",
+            "--attach",
+        ])
+        .unwrap();
+        match cli.command {
+            Some(Command::Restart(r)) => {
+                assert_eq!(r.target, "va-x-1");
+                assert_eq!(r.launcher.as_deref(), Some("cc-opendesign-004"));
+                assert!(r.attach && !r.no_attach && !r.dry_run);
+            }
+            other => panic!("expected restart, got {other:?}"),
+        }
+        let cli = Cli::try_parse_from(["vibe-anchor", "restart", "va-x-1", "--no-attach"]).unwrap();
+        match cli.command {
+            Some(Command::Restart(r)) => assert!(!r.attach && r.no_attach),
+            other => panic!("expected restart, got {other:?}"),
+        }
+        let cli =
+            Cli::try_parse_from(["vibe-anchor", "restart", "va-x-1", "-a", "--dry-run"]).unwrap();
+        match cli.command {
+            Some(Command::Restart(r)) => assert!(r.attach && r.dry_run),
+            other => panic!("expected restart, got {other:?}"),
+        }
+    }
+
+    #[test]
     fn restart_accepts_launcher_fresh_resume_id_arg_env() {
         let cli = Cli::try_parse_from([
             "vibe-anchor",
@@ -721,5 +819,29 @@ mod tests {
         assert_eq!(d, os(&["vck", "k", "va-a-1"]));
         let e = normalize_argv(apply_shortcut(os(&["vcl", "va-a-1"])));
         assert_eq!(e, os(&["vcl", "l", "va-a-1"]));
+    }
+
+    #[test]
+    fn vcs_is_switch_not_send() {
+        // `vcs` 现为 switch 的快捷名：`vcs <脚本>` 就是原地换启动脚本。
+        assert_eq!(shortcut_subcommand("vcs"), Some("switch"));
+        assert_eq!(
+            shortcut_subcommand("/home/u/.local/bin/vcs"),
+            Some("switch")
+        );
+        assert_eq!(shortcut_subcommand("vcs.exe"), Some("switch"));
+        let os = |items: &[&str]| -> Vec<std::ffi::OsString> {
+            items.iter().map(std::ffi::OsString::from).collect()
+        };
+        // 补上 switch 子命令后不会再被 normalize_argv 改写成裸 attach。
+        let a = normalize_argv(apply_shortcut(os(&["vcs", "cc-opendesign-004"])));
+        assert_eq!(a, os(&["vcs", "switch", "cc-opendesign-004"]));
+        // switch 的子命令名/别名在顶层补全与 implicit_attach 判定里都要被识别：
+        // 显式 `vc switch ...` 不能因「switch」未被当作子命令而被改写成 attach。
+        let b = normalize_argv(os(&["vc", "switch", "cc-opendesign-004"]));
+        assert_eq!(b, os(&["vc", "switch", "cc-opendesign-004"]));
+        // send 仍可走短别名 s 与全名 send（vcs 不再指向它）。
+        let s = normalize_argv(os(&["vc", "s", "va-a-1", "hello"]));
+        assert_eq!(s, os(&["vc", "s", "va-a-1", "hello"]));
     }
 }

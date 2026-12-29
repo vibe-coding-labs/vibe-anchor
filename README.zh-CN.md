@@ -142,9 +142,33 @@ vcl                    # = vibe-claude list（快捷命令，install 自动软�
 vck va-a-1 va-b-2      # = vibe-claude kill（支持一次多个目标）
 vck '*'                # 通配符：关闭当前目录全部会话（va-*、va-vibe-anchor-*、[12] 等；全局加 --all）
 vca / vcn / vcr / vcd  # = attach / new / release / detach
-vcs / vcp / vcc / vcg  # = send / prompt / capture / global
+vcs <脚本>             # = switch：把当前目录会话原地换成 <脚本>（原来是 send，现用 vc s / vibe-anchor send）
+vcp / vcc / vcg        # = prompt / capture / global
 vce                    # = events（可观测性事件日志）
 vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话（list/ensure 每次也会自动静默对账）
+```
+
+### 只想换个启动脚本（例如从 cc-opendesign-008 切到 cc-opendesign-004）？
+
+不用 `vck` 再 `vc` 两步，一条命令原地换脚本并接管：
+
+```bash
+vcs cc-opendesign-004
+# 最常用写法：等价 vc switch cc-opendesign-004，当前目录会话原地换成 004 并接管。
+
+vc switch cc-opendesign-004
+# 当前目录只有这一个会话时最省事：原地换成 004、自动 --resume 旧 session id、换完直接接管。
+
+vc switch va-markdown-ren-1 --launcher cc-opendesign-004
+# 指定某一个会话来换（等价 vc restart <会话> --launcher <新脚本>）。
+
+vc switch cc-opendesign-004 --dry-run
+# 先看看会切到哪个脚本、续跑哪个会话，不清不楚的东西先不落实。
+
+# 同一个 tmux 会话、同一个目录 key，不新建会话；新脚本是 claude/cc-* 时自动 --resume 旧 session id，
+# 同一对话与它的 .vibe-anchor/goal/sessions/<session-id>/ 继续；交互式终端里换完直接接管。
+# 脚本/管道里想也进入加 --attach；只想后台换用 --no-attach。
+# 目标不是已有会话、但名字是启动器时，就在当前目录用它新建（等价 `vc <脚本>`）。
 ```
 
 ### 多个 SSH / mosh 同时 attach 同一会话？
@@ -352,11 +376,16 @@ vibe-anchor anchor  <目标>                     # PNG 截图 -> ~/.local/state/
 # 生命周期
 vibe-anchor release <目标>      # 交还 auto（working 时拒绝，VIBE_ANCHOR_FORCE=1 强制）
 vibe-anchor detach  <目标>      # 从外面分离所有客户端（安全退出 attach 的远程版）
-vibe-anchor restart <目标>      # 重新拉起（同目录 key 不变，保留原启动参数）
+vibe-anchor restart <目标>      # 重新拉起（同目录 key 不变，保留原启动参数）；在交互式终端里默认重启完直接接管（一条命令代替「vck <目标> && vc <脚本>」）
 vibe-anchor restart <目标> --launcher cc-opencode   # 原地切换启动脚本（同一个 tmux 会话，不新建）；新启动器是 claude/cc-* 时自动带 --resume <旧 Claude session_id>，同一对话与其 vibe-goal 会话继续
+vibe-anchor restart <目标> --launcher cc-opendesign-004   # 换脚本并立刻进入：就是想「从 cc-opendesign-008 切到 004」时最常用的一条
+vibe-anchor switch cc-opendesign-004               # 更短的说法：在当前目录的会话上换脚本并接管（等价于上一行；别名 sw，快捷名 vcs）
+vibe-anchor switch <目标> --launcher cc-opendesign-004   # 指定会话换脚本；目标不是会话但像启动器时按 `vc <脚本>` 新建
 vibe-anchor restart <目标> --fresh                  # 切启动器但不接续旧对话（不带 --resume/--continue，开全新会话）
 vibe-anchor restart <目标> --resume-id <sid>        # 切启动器并接续指定的 Claude session id
 vibe-anchor restart <目标> --arg --model=... --env GATEWAY_URL=...  # 追加启动参数 / 环境变量（可多次）
+vibe-anchor restart <目标> --attach                 # 脚本/管道里也强制重启后接管；--no-attach 反之（即使交互终端也只重启不进）
+vibe-anchor restart <目标> --dry-run                # 只打印会做什么（切到哪个启动器、续跑哪个会话、是否进入），不改现场
 vibe-anchor kill <目标> [<目标2> ...] [-f]  # 关闭并移除（可一次关多个；目标支持通配符 * ? [...]，默认只匹配当前目录，--all 全局；有人连接/hold 时会选择性确认，-f 强制跳过；目标可省略=当前目录）
 vibe-anchor recover             # registry 记录 vs tmux 实际存活
 vibe-anchor ensure              # 按 registry 拉起所有消失/死掉的会话（timer 每分钟跑）
@@ -449,7 +478,7 @@ max_memory_mb = 0        # 托管 claude 进程树 RSS 总和上限 MB（0=不�
 
 - **不替 Claude 做自动决策**（不自动填权限弹窗）；`hold/auto` 是给外部自动化（vibe-focus、脚本、hook）看的模式标记。
 - 快捷启动器（`cc-opencode` 等）每个都会自检 Sub2API 健康、打印会话计数，`va` 只是原样执行它；它自己报错退出时 `list` 会显示 `dead` + 退出码，`va new` 会重新拉起。
-- 崩溃重建是**新 Claude 会话**（新 session id）；要接回原对话在 Claude 里 `/resume`，或依赖上述 `--continue` 自动续跑。若只是想换启动脚本而保留同一对话，用 `vibe-anchor restart <目标> --launcher <B>`（在同一 tmux 会话内原地重启；`claude`/`cc-*` 自动 `--resume` 旧 session id）。
+- 崩溃重建是**新 Claude 会话**（新 session id）；要接回原对话在 Claude 里 `/resume`，或依赖上述 `--continue` 自动续跑。若只是想换启动脚本而保留同一对话，用 `vibe-anchor switch <新脚本>`（当前目录会话）或 `vibe-anchor switch <目标> --launcher <B>`（指定会话）：在同一 tmux 会话内原地换脚本，`claude`/`cc-*` 自动 `--resume` 旧 session id，交互式终端里换完直接接管，一条命令代替 `vck` + `vc`。
 - PNG 是纯文本渲染（无终端颜色），Nerd 图标替换为 ASCII。
 - attach 里按 `tmux` 的 `Ctrl-b d` 分离；若你想改 prefix 键，在 `~/.tmux.conf` 配置后对 `va` 的独立 server 需自行 `tmux -L va source-file`。
 

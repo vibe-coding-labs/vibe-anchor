@@ -18,6 +18,9 @@
 //! dead_ttl_secs = 3600       # 已退出会话保留秒数（0=不按时间清理）
 //! idle_ttl_secs = 0          # 空闲且 detached 会话保留秒数（0=不清理）
 //! memory_mb = 0              # 托管 claude 进程 RSS 总和上限 MB（0=不限）
+//!
+//! [launch]
+//! wrap_exit = true           # 启动器退出后包一层 _rescue：记录退出码+重开提示再退出
 //! auto_compact_window = 150000 # Claude 家族注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW（0=关闭）
 //!
 //! [launchers]
@@ -41,6 +44,8 @@ pub struct Config {
     pub env: HashMap<String, String>,
     /// 会话数量与内存管控（[limits] 表）
     pub limits: Limits,
+    /// 启动脚本层兜底（[launch] 表）
+    pub launch: LaunchLayer,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +99,22 @@ pub struct TmuxConfig {
     pub window: String,
 }
 
+/// `[launch]`：启动脚本层兜底开关。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LaunchLayer {
+    /// 启动器 exec 之后包一层 `_rescue`：把退出码写进会话、打一行重开提示，
+    /// 再以启动器的原退出码退出（pane 照旧变 dead，客户端由 v4 watchdog 救出）。
+    /// 关掉恢复旧模板（`exec <launcher>` 直接结束）。
+    pub wrap_exit: bool,
+}
+
+impl Default for LaunchLayer {
+    fn default() -> Self {
+        LaunchLayer { wrap_exit: true }
+    }
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
@@ -113,6 +134,7 @@ impl Default for Config {
             launchers: BTreeMap::new(),
             env: HashMap::new(),
             limits: Limits::default(),
+            launch: LaunchLayer::default(),
         }
     }
 }

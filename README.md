@@ -142,10 +142,23 @@ vcl                    # = vibe-claude list (shortcut symlinks installed by inst
 vck va-a-1 va-b-2      # = vibe-claude kill (multiple targets at once)
 vck '*'                # wildcard: kill all sessions in the current dir (va-*, va-vibe-anchor-*, [12]; add --all for global)
 vca / vcn / vcr / vcd  # = attach / new / release / detach
-vcs / vcp / vcc / vcg  # = send / prompt / capture / global
+vcs <script>           # = switch: swap the current directory's session to <script> in place (vs send: `vc s` / `vibe-anchor send`)
+vcp / vcc / vcg        # = prompt / capture / global
 vce                    # = events (observability event log)
 vibe-claude reconcile  # re-claim sessions after a directory rename, report stray/orphan sessions
 ```
+
+### Switching the launch script in place?
+
+One command instead of `vck` then `vc`: swap the session to another launcher, `--resume` the same conversation and attach.
+
+```bash
+vcs cc-opendesign-004                    # = vc switch cc-opendesign-004 (current directory's session)
+vcs va-markdown-ren-1 --launcher cc-opendesign-004   # = vc switch <session> --launcher <script>
+vcs cc-opendesign-004 --dry-run          # show the target launcher / resumed session without changing anything
+```
+
+The first positional argument is resolved session-first, launcher-second: a session name (or id/dir) targets that session (and needs `--launcher <script>`); a name that resolves to an executable launcher switches the current directory's session, or creates one there when the directory has none (`= vc <script>`). `--fresh` / `--resume-id` / `--arg` / `--env` / `--attach` / `--no-attach` work as on `restart`. `vcs` used to be the `send` shortcut — that is now `vc s` (or `vibe-anchor send`).
 
 ### Multiple SSH / mosh clients on the same session
 
@@ -258,7 +271,7 @@ Key mechanisms (inspired by `lokafinnsw/claude-code-goal-mode`, rebuilt in pure 
 - **Full workflow**: the continuation prompt asks you to work like a full team ("research → plan → implement → build → test → self-review → deliver"), not minimal steps; `goal start` prints the same quality bar.
 - **First-round action**: `goal start` names the current task and asks to start now; `vibe-anchor start --no-attach` injects a short "start now" prompt when a pursuing goal exists (SessionStart context only fires at session start); SessionStart hook also injects the full goal + current task + criteria.
 - **Auto-continue**: the Stop hook returns `{"decision":"block","reason":<task + criteria + evidence + next steps + context check>}` while `pursuing` with budget, so Claude Code continues immediately in the same session. Also reads agent tags `<task-status>achieved|blocked</task-status>` / `<blocker>..</blocker>` (ignores code blocks).
-- **Session rebinding**: after restart / `--resume` a changed session_id rebinds automatically and logs history. `vibe-anchor restart <target> --launcher <B>` swaps the launch script in place inside the same tmux session and (for `claude`/`cc-*`) `--resume`s the old Claude session id, so the same conversation and its `.vibe-anchor/goal/sessions/<session-id>/` goal tree continue; `--fresh` / `--resume-id <sid>` / `--arg` / `--env K=V` control the rest.
+- **Session rebinding**: after restart / `--resume` a changed session_id rebinds automatically and logs history. `vibe-anchor switch <target> --launcher <B>` (or `vibe-anchor restart <target> --launcher <B>`) swaps the launch script in place inside the same tmux session and (for `claude`/`cc-*`) `--resume`s the old Claude session id, so the same conversation and its `.vibe-anchor/goal/sessions/<session-id>/` goal tree continue; `--fresh` / `--resume-id <sid>` / `--arg` / `--env K=V` control the rest.
 - Key: Claude Code allows only 3~4 consecutive Stop-hook blocks by default; vibe-anchor launch scripts export `CLAUDE_CODE_STOP_HOOK_BLOCK_CAP=1000` (sessions created by `vibe-claude new/start`; manual `claude` sessions must set it).
 - **Human takeover pauses**: `vc attach` sets that session's pursuing goal to `paused` (`paused_by=human-attached`, history), so the Stop hook steps aside; the last client detaching (`client-detached` hook → `vibe-goal human-detach --dir <dir> --session <session> --pid <pane-pid>`) resumes `pursuing` (history `human-released`). Multiple clients keep it paused until the last leaves; manual `goal pause` is not auto-resumed.
 - **API retries don't disturb**: `status.rs` detects Claude Code retry lines as `State::Retrying` (`vc list`/TUI shows `[retrying] API 重试中（503 ... retrying in 19s · attempt 50/100）`); watchdog returns `ok` (no delivery, no rotate, no Esc), `keep` skips too; `Goal paused after 3 automatic retries` counts as `idle`.
@@ -327,11 +340,15 @@ vibe-anchor anchor  <target>                     # PNG screenshot -> ~/.local/st
 # Lifecycle
 vibe-anchor release <target>      # hand back to auto (refused while working; VIBE_ANCHOR_FORCE=1 overrides)
 vibe-anchor detach  <target>      # detach all clients (remote safe exit)
-vibe-anchor restart <target>      # relaunch (same directory key, keeps original launch args)
+vibe-anchor restart <target>      # relaunch (same directory key, keeps original launch args); in an interactive terminal it attaches right after the restart (one command instead of `vck <target>` then `vc <script>`)
 vibe-anchor restart <target> --launcher cc-opencode   # switch to another launcher script in place; auto-adds --resume <old Claude session-id> for claude/cc-* so the same conversation (and its vibe-goal session) continues
+vibe-anchor switch cc-opendesign-004                  # shorthand: switch the current directory's session to 004 and attach (same as the restart line above; alias `sw`; also `vcs cc-opendesign-004`)
+vibe-anchor switch <target> --launcher cc-opendesign-004  # switch a specific session; a non-session target that names a launcher creates one in the current dir (`vc <script>`)
 vibe-anchor restart <target> --fresh                  # switch launcher and start a brand-new conversation (no --resume/--continue)
 vibe-anchor restart <target> --resume-id <sid>        # switch launcher and resume a specific Claude session id
 vibe-anchor restart <target> --arg --model=... --env GATEWAY_URL=...  # extra launcher args / env vars (repeatable)
+vibe-anchor restart <target> --attach                 # also attach when running from a script/pipe; --no-attach does the opposite (restart only, never enter)
+vibe-anchor restart <target> --dry-run                # print what would happen (target launcher, resumed session, attach or not) without changing anything
 vibe-anchor kill <target> [<t2> ...] [-f]  # close and remove (multiple targets; wildcards * ? [...]; dir-scoped by default, --all global; selective confirm unless -f; omit = current dir)
 vibe-anchor recover             # registry vs actual tmux state
 vibe-anchor ensure              # respawn missing/dead sessions from registry (timer every minute)
@@ -423,7 +440,7 @@ max_memory_mb = 0        # total RSS of managed claude process trees in MB (0 = 
 
 - **Doesn't decide for Claude** (never answers permission dialogs); `hold/auto` is a mode marker for external automation (vibe-focus, scripts, hooks).
 - Shortcut launchers (`cc-opencode` etc.) run their own health check and print session counts; `va` just runs them; if they exit, `list` shows `dead` + exit code and `va new` relaunches.
-- Rebuilding after a crash starts a **new Claude session** (new id); to continue the old conversation use `/resume` in Claude, or rely on `--continue`. To switch launch scripts while keeping the conversation, use `vibe-anchor restart <target> --launcher <B>` (in-place in the same tmux session; `claude`/`cc-*` resumes the old session id automatically).
+- Rebuilding after a crash starts a **new Claude session** (new id); to continue the old conversation use `/resume` in Claude, or rely on `--continue`. To switch launch scripts while keeping the conversation, use `vibe-anchor switch <new-script>` (current-dir session) or `vibe-anchor switch <target> --launcher <B>` (specific session): it swaps the script in place inside the same tmux session, `claude`/`cc-*` resumes the old session id automatically, and in an interactive terminal it attaches right afterwards, replacing `vck` + `vc` with one command.
 - PNG is plain text rendering (no colors), Nerd icons replaced by ASCII.
 - Detach inside attach with tmux `Ctrl-b d`; to change the prefix, configure `~/.tmux.conf` and source it into the va server (`tmux -L va source-file`).
 

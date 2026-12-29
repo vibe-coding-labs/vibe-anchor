@@ -15,7 +15,7 @@ _va_bin() {
 _va_subcommands() {
   printf '%s\n' \
     list ls l global g start new n attach a release r detach d send s capture c anchor run \
-    restart kill k prompt p ensure rename install autostart recover reconcile keep \
+    restart switch sw kill k prompt p ensure rename install autostart recover reconcile keep \
     goal doctor config help
 }
 
@@ -148,7 +148,7 @@ _va_targets() {
 # 子命令名前缀（用于判断某个词是不是已知子命令）
 _va_is_subcmd() {
   case "$1" in
-    list|ls|l|global|g|start|new|n|attach|a|release|r|detach|d|send|s|capture|c|anchor|run|restart|kill|k|prompt|p|ensure|rename|install|autostart|recover|reconcile|keep|prune|goal|doctor|config|help) return 0 ;;
+    list|ls|l|global|g|start|new|n|attach|a|release|r|detach|d|send|s|capture|c|anchor|run|restart|switch|sw|kill|k|prompt|p|ensure|rename|install|autostart|recover|reconcile|keep|prune|goal|doctor|config|help) return 0 ;;
   esac
   return 1
 }
@@ -169,7 +169,7 @@ _va_complete() {
     vcn) shortcut_sub="n" ;;
     vcr) shortcut_sub="r" ;;
     vcd) shortcut_sub="d" ;;
-    vcs) shortcut_sub="s" ;;
+    vcs) shortcut_sub="switch" ;;
     vcg) shortcut_sub="g" ;;
     vcp) shortcut_sub="p" ;;
     vcc) shortcut_sub="c" ;;
@@ -189,6 +189,49 @@ _va_complete() {
         COMPREPLY=($(compgen -W "--dir -d --all --all-tmux --plain --json -t --tui" -- "$cur"))
       elif [[ -n "$prev" && "$prev" != -* ]]; then
         COMPREPLY=($(compgen -d -- "$cur"))
+      fi
+      return 0
+    fi
+    if [[ "$sub" == "switch" || "$sub" == "sw" ]]; then
+      # vcs / vc switch：第一个位置参数既可能是会话也可能是启动器，两者都给
+      case "$prev" in
+        --launcher|-l)
+          COMPREPLY=($(compgen -W "$(_va_launchers "$cur")" -- "$cur"))
+          return 0
+          ;;
+        --resume-id|--arg|--env)
+          return 0
+          ;;
+      esac
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "--launcher -l --fresh --resume-id --arg --env --attach -a --no-attach --dry-run --json -t --tui" -- "$cur"))
+        return 0
+      fi
+      local _spos=0 _sj _sskip=0
+      for ((_sj = 1; _sj < COMP_CWORD; _sj++)); do
+        word="${COMP_WORDS[_sj]}"
+        if [[ $_sskip -eq 1 ]]; then _sskip=0; continue; fi
+        case "$word" in
+          --launcher|-l|--resume-id|--arg|--env) _sskip=1; continue ;;
+          -*) continue ;;
+          *) _spos=$((_spos + 1)) ;;
+        esac
+      done
+      if [[ $_spos -eq 0 ]]; then
+        local _t
+        local -a _cands=() _launchers=()
+        while IFS= read -r _t; do
+          [[ -n "$_t" ]] && _cands+=("$_t")
+        done < <(_va_attach_targets "$cur")
+        while IFS= read -r _t; do
+          [[ -n "$_t" ]] && _launchers+=("$_t")
+        done < <(_va_launchers "$cur")
+        # 会话名与启动器名可能重名，启动器里只补没出现在会话列表里的
+        local _l _joined=" ${_cands[*]} "
+        for _l in "${_launchers[@]}"; do
+          [[ "$_joined" == *" $_l "* ]] || _cands+=("$_l")
+        done
+        COMPREPLY=("${_cands[@]}")
       fi
       return 0
     fi
@@ -334,7 +377,49 @@ _va_complete() {
         COMPREPLY=("${_cands[@]}")
       fi
       if [[ "$cur" == -* ]]; then
-        COMPREPLY=($(compgen -W "--launcher -l --fresh --resume-id --arg --env --json -t --tui" -- "$cur"))
+        COMPREPLY=($(compgen -W "--launcher -l --fresh --resume-id --arg --env --attach -a --no-attach --dry-run --json -t --tui" -- "$cur"))
+      fi
+      return 0
+      ;;
+    switch|sw)
+      # --launcher/-l 后补启动器；第一个位置参数既可能是会话也可能是启动器，两者都给
+      case "$prev" in
+        --launcher|-l)
+          COMPREPLY=($(compgen -W "$(_va_launchers "$cur")" -- "$cur"))
+          return 0
+          ;;
+        --resume-id|--arg|--env)
+          return 0
+          ;;
+      esac
+      local _spos=0 _sj _sskip=0
+      for ((_sj = i + 1; _sj < COMP_CWORD; _sj++)); do
+        w="${COMP_WORDS[_sj]}"
+        if [[ $_sskip -eq 1 ]]; then _sskip=0; continue; fi
+        case "$w" in
+          --launcher|-l|--resume-id|--arg|--env) _sskip=1; continue ;;
+          -*) continue ;;
+          *) _spos=$((_spos + 1)) ;;
+        esac
+      done
+      if [[ $_spos -eq 0 ]]; then
+        local _t
+        local -a _cands=() _launchers=()
+        while IFS= read -r _t; do
+          [[ -n "$_t" ]] && _cands+=("$_t")
+        done < <(_va_attach_targets "$cur")
+        while IFS= read -r _t; do
+          [[ -n "$_t" ]] && _launchers+=("$_t")
+        done < <(_va_launchers "$cur")
+        # 会话名与启动器名可能重名，启动器里只补没出现在会话列表里的
+        local _l _joined=" ${_cands[*]} "
+        for _l in "${_launchers[@]}"; do
+          [[ "$_joined" == *" $_l "* ]] || _cands+=("$_l")
+        done
+        COMPREPLY=("${_cands[@]}")
+      fi
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "--launcher -l --fresh --resume-id --arg --env --attach -a --no-attach --dry-run --json -t --tui" -- "$cur"))
       fi
       return 0
       ;;

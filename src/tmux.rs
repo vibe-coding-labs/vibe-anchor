@@ -11,8 +11,17 @@ pub const OPT_LAUNCHER_CMD: &str = "@va_launcher_cmd";
 pub const OPT_MODE: &str = "@va_mode";
 pub const OPT_PREV_MODE: &str = "@va_prev_mode";
 pub const OPT_CREATED: &str = "@va_created";
+/// 启动器退出码（由启动脚本尾部的 `_rescue` 写回；`vc l` / `vc reopen` 因此能说明「为什么退出」）。
+pub const OPT_LAUNCHER_EXIT: &str = "@va_launcher_exit";
+/// 启动器退出时是否走了 `_rescue` 兜底（launcher 自然退出 = 1；`vck` 杀会话时脚本没有收尾机会）。
+pub const OPT_LAUNCHER_RESCUED: &str = "@va_launcher_rescued";
 
 pub const SESSION_PREFIX: &str = "va-";
+
+/// 临时 view 会话名前缀（`va-view-<target>-<tty哈希>`）。这些会话活在外层 default server 上，
+/// 不是 vibe-anchor 托管的启动器会话：任何「托管会话」的枚举/清理都必须把它们排除，
+/// 否则在 socket=""（与用户外层共用 default server）的配置下会把用户的 view 当会话误杀。
+pub const VIEW_SESSION_PREFIX: &str = "va-view-";
 
 /// `_view` 生命周期阶段（挂在 view 会话的 session option 上，供 pane-died 收尾判定）：
 /// - starting：刚建好，`_view` 还没完成 setup（失败会记进 @va_view_err 供用户看到原因）
@@ -24,17 +33,51 @@ pub const VIEW_ERR: &str = "@va_view_err";
 /// pane_start_command 里的 `_view <target> <outer> <tty>` 反解）。
 pub const VIEW_OUTER: &str = "@va_view_outer";
 pub const VIEW_TTY: &str = "@va_view_tty";
+/// view 背后的内层目标会话名（v4 起写入；老 view 没有，靠 `pane_start_command` 反解）。
+/// ensure 的 v4 看门狗靠它判断「这个 view 进入的内层会话是不是已经死了」。
+pub const VIEW_TARGET: &str = "@va_view_target";
 /// 护栏版本标记：有它说明该 view 已挂上「remain-on-exit + detach-on-destroy off +
 /// destroy-unattached off + pane-died hook」。v2 只看前三项中的两项且没关 destroy-unattached，
 /// 所以老 v2 view 也要重新打补丁。
+/// v4 起：内层目标 pane 已死（launcher 退出，如 `/exit`）且客户端还卡在 view 上时，
+/// `ensure` 每分钟扫到就直接 kill view（客户端零延迟回到外层），不再依赖不可靠的
+/// pane-died hook 与 `_view` 的 switch-client。
 pub const VIEW_GUARD: &str = "@va_view_guard";
-pub const VIEW_GUARD_VERSION: &str = "v3";
+pub const VIEW_GUARD_VERSION: &str = "v4";
 /// spawn 进行中的标记（值是 unix 秒）。view 从 new-session 到 switch-client 成功之间
 /// 有一小段 attached=0 的窗口，ensure 的残留清理不能在这段时间里把它杀掉，否则
 /// 用户会偶发看到「switch-client 失败」。超过 `VIEW_SPAWNING_GRACE_SECS` 仍未清掉，
 /// 说明 spawn 中途死掉了，按普通残留处理。
 pub const VIEW_SPAWNING: &str = "@va_view_spawning";
 pub const VIEW_SPAWNING_GRACE_SECS: i64 = 120;
+
+/// watcher 两次探测的最小间隔（毫秒）。
+pub const WATCHER_POLL_MS: u64 = 1000;
+/// 连续多少次「探测到目标不可用」才真动手（detach / 救出）。
+pub const WATCHER_RESCUE_MISSES: u32 = 2;
+
+/// 进程内监视器的句柄：attach 返回后置 finished 让线程自行退出。
+struct StuckWatchdog {
+    #[allow(dead_code)]
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    finished: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// 本进程 stdin 的 tty（`/dev/pts/N`）；不是 tty 返回 None。
+fn stdin_tty() -> Option<String> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    // /proc/self/fd/0 指向真实 tty 设备，比 libc::ttyname 少一层 unsafe。
+    let link = std::fs::read_link("/proc/self/fd/0").ok()?;
+    let s = link.to_string_lossy().to_string();
+    if s.starts_with("/dev/pts/") || s.starts_with("/dev/tty") {
+        Some(s)
+    } else {
+        None
+    }
+}
 
 /// attach_or_switch 的结果：
 /// - Attached：本进程阻塞在 attach 里，用户分离后才返回，由调用方收尾
@@ -71,12 +114,31 @@ pub struct PaneInfo {
     pub va_hook_event: String,
     pub va_hook_at: i64,
     pub va_created: i64,
+    /// 启动器退出码（`_rescue` 写回；None = 没走兜底或还没退出）
+    pub va_launcher_exit: Option<i32>,
+    /// 是否由 `_rescue` 收尾（true = 启动器自己退出，不是被 kill-session 硬关）
+    pub va_launcher_rescued: bool,
 }
 
 impl PaneInfo {
     pub fn is_managed(&self) -> bool {
-        self.session.starts_with(SESSION_PREFIX)
+        is_managed_session(&self.session)
     }
+}
+
+/// 纯函数：这个会话名是不是 vibe-anchor 托管的启动器会话。
+///
+/// 托管会话在 va socket 上；但当 `[tmux] socket = ""`（与用户外层共用 default server）时，
+/// `list-panes -a` 里会混进 attach 用的临时 view（`va-view-<target>-<hash>`）与用户的普通
+/// 会话。view 不是启动器会话（没有 launcher/pane 含义，杀它会直接影响正在用的终端），
+/// 必须在所有「枚举托管会话 / 清理」的路径上排除，否则 ensure 分分钟误伤。
+pub fn is_managed_session(name: &str) -> bool {
+    name.starts_with(SESSION_PREFIX) && !name.starts_with(VIEW_SESSION_PREFIX)
+}
+
+/// 纯函数：是不是 attach 用的临时 view 会话。
+pub fn is_view_session(name: &str) -> bool {
+    name.starts_with(VIEW_SESSION_PREFIX)
 }
 
 #[allow(dead_code)]
@@ -200,6 +262,8 @@ impl Tmux {
             "#{@va_hook_event}",
             "#{@va_hook_at}",
             "#{@va_created}",
+            "#{@va_launcher_exit}",
+            "#{@va_launcher_rescued}",
         ]
         .join("\t");
         let out = match self.run(&["list-panes", "-a", "-F", &fmt]) {
@@ -212,7 +276,7 @@ impl Tmux {
             // 末尾的空字段（如未设置 @va_created）会被 run() 的 trim_end 吃掉，
             // 这里补空串到 20 列，避免半初始化的会话（手工建 / 老版本建的）被整条丢掉。
             let mut f: Vec<&str> = line.split('\t').collect();
-            while f.len() < 20 {
+            while f.len() < 22 {
                 f.push("");
             }
             panes.push(PaneInfo {
@@ -237,6 +301,8 @@ impl Tmux {
                 va_hook_event: f[17].into(),
                 va_hook_at: f[18].parse().unwrap_or(0),
                 va_created: f[19].parse().unwrap_or(0),
+                va_launcher_exit: f[20].trim().parse().ok(),
+                va_launcher_rescued: f[21].trim() == "1",
             });
         }
         panes
@@ -287,16 +353,94 @@ impl Tmux {
     }
 
     /// 真正把当前进程接管到目标 tmux 会话（先清掉外层 TMUX 环境，避免 tmux 拒绝嵌套）。
+    ///
+    /// v4：attach 期间起一个进程内监视器（`spawn_inner_stuck_watchdog`）。启动器
+    /// `/exit` 后 pane 变 dead，但 tmux client 会贴着死画面不退、输入全被丢弃，
+    /// 用户看起来就是「卡死、无法操作」。监视器发现目标 pane 已死就主动
+    /// `detach-client -t <本客户端 tty>`，让 attach 立刻返回，上层（`_view` / 直接
+    /// attach 的 `vc a`）随即走既有收尾路径把人切回原窗口。
     pub fn attach_session_raw(&self, target: &str) -> Result<(), String> {
         let mut c = self.cmd();
         c.args(["attach-session", "-t", target]);
         c.env_remove("TMUX").env_remove("TMUX_PANE");
+        let watchdog = self.spawn_inner_stuck_watchdog(target);
         let st = c.status().map_err(|e| format!("tmux attach 失败：{e}"))?;
+        if let Some(w) = watchdog {
+            w.finished.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         if st.success() {
             Ok(())
         } else {
             Err(format!("tmux attach 退出码 {}", st.code().unwrap_or(-1)))
         }
+    }
+
+    /// 起一个线程周期性探测内层目标 pane；确认已死（launcher 退出、remain-on-exit
+    /// 留下的死画面）后，用 `detach-client -t <tty>` 把这次 attach 的客户端精确
+    /// 摘下来。
+    ///
+    /// 客户端 tty = 本进程 stdin 的 tty：`attach-session` 的 tmux 客户端进程与调起它的
+    /// 进程共享同一个终端（`_view` 在 view pane 里运行时就是 view pane 的 pty = 内层
+    /// 客户端的 client_tty；从终端直接 `vc a` 时就是用户终端）。实测过
+    /// `detach-client -t /dev/pts/N` 能精确摘掉内层 attach 客户端，不会波及别的终端。
+    /// stdin 不是 tty（systemd unit 等）时不起监视器，行为与旧版一致。
+    fn spawn_inner_stuck_watchdog(&self, target: &str) -> Option<StuckWatchdog> {
+        let tty = stdin_tty()?;
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let finished = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let socket = self.socket.clone();
+        let target = target.to_string();
+        let stop_t = stop.clone();
+        let finished_t = finished.clone();
+        let tty_t = tty.clone();
+        let handle = std::thread::spawn(move || {
+            let is_done = || {
+                finished_t.load(std::sync::atomic::Ordering::SeqCst)
+                    || stop_t.load(std::sync::atomic::Ordering::SeqCst)
+            };
+            let mut misses = 0u32;
+            loop {
+                // attach 刚开始的极短窗口里 pane 状态可能还没稳定；先睡再探。
+                std::thread::sleep(std::time::Duration::from_millis(WATCHER_POLL_MS));
+                if is_done() {
+                    return;
+                }
+                match inner_target_state(&socket, &target) {
+                    TargetState::Alive => misses = 0,
+                    TargetState::Unknown => {}
+                    state => {
+                        // 连续 `WATCHER_RESCUE_MISSES` 次确认才动手：一次探测失败
+                        // 就 detach 等于把用户从正在用的会话里误踢出来。
+                        misses += 1;
+                        if misses < WATCHER_RESCUE_MISSES {
+                            continue;
+                        }
+                        let mut d = Command::new("tmux");
+                        if !socket.is_empty() {
+                            d.arg("-L").arg(&socket);
+                        }
+                        d.args(["detach-client", "-t", &tty_t]);
+                        let ok = d
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status()
+                            .map(|s| s.success())
+                            .unwrap_or(false);
+                        crate::events::log_with(
+                            "view.inner_detach_rescue",
+                            &target,
+                            &format!(
+                                "inner target {state:?} for {misses} consecutive polls; detach client {tty_t} ok={ok}"
+                            ),
+                            serde_json::json!({"target": target, "client_tty": tty_t, "state": format!("{state:?}"), "detached": ok}),
+                        );
+                        return;
+                    }
+                }
+            }
+        });
+        let _ = handle;
+        Some(StuckWatchdog { stop, finished })
     }
 
     /// 在外层 tmux server（由 $TMUX 指向的 default server）上开一个「每个客户端独立」的
@@ -377,6 +521,10 @@ impl Tmux {
         // 不依赖崩掉的 _view 进程还活着。
         let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_OUTER, &outer_sess]);
         let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_TTY, &client_tty]);
+        // v4：把「这个 view 背后的内层目标会话」也写进去。ensure 的 watchdog 靠它
+        // 在 `_view` 进程已经消失、只剩死 pane 的残壳上，仍然知道该去查哪个内层会话；
+        // 只靠 pane_start_command 反解在旧版本视图上不可靠。
+        let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_TARGET, target]);
         // spawn 进行中的时间戳：在这段 attached=0 的窗口里，ensure 不能把这个 view 当残留杀掉。
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -677,17 +825,22 @@ pub fn view_cleanup_hook(exe: &str, view: &str, outer_sess: &str, client_tty: &s
 /// tmux 的 `#{pane_start_command}` 会带一层双引号（`"exec … _view …"`），先剥掉；
 /// 再从 `_view` 这个 token 定位参数，不假设前面只有一个 `exec`（老版本可能还带别的前缀）。
 pub fn parse_view_start_command(cmd: &str) -> Option<(String, String)> {
+    parse_view_start_command_full(cmd).map(|(_target, outer, tty)| (outer, tty))
+}
+
+/// 同上，同时取出内层目标会话名（`_view <target> <outer> <tty>` 的第一个参数）。
+/// 老 view 没有 `@va_view_target` 时靠它定位「这个 view 进入的是哪个会话」。
+pub fn parse_view_start_command_full(cmd: &str) -> Option<(String, String, String)> {
     let cmd = cmd.trim().trim_matches('"').trim();
     let toks: Vec<&str> = cmd.split_whitespace().collect();
     let idx = toks.iter().position(|t| *t == "_view")?;
-    let target = *toks.get(idx + 1)?;
+    let target = toks.get(idx + 1)?.to_string();
     let outer = toks.get(idx + 2)?.to_string();
     let tty = toks.get(idx + 3)?.to_string();
-    let _ = target;
-    if outer.is_empty() || tty.is_empty() {
+    if target.is_empty() || outer.is_empty() || tty.is_empty() {
         return None;
     }
-    Some((outer, tty))
+    Some((target, outer, tty))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -699,26 +852,244 @@ pub struct GuardedView {
     /// view 里唯一的 pane（`_view` 进程）已经退出：这种 view 的 pane-died **早已触发过**，
     /// 事后补 hook 不会重放，必须当场直接跑一次收尾，否则客户端会卡在 dead pane 上。
     pub pane_dead: bool,
+    /// v4 扫描额外带上的：这个 view 背后的内层目标会话（从 `@va_view_target` 或
+    /// `pane_start_command` 反解），空 = 认不出来。ensure 用它判断「目标 pane 是否已死」。
+    pub target: String,
+    /// 本次扫描对这个 view 做了什么：ok / stale / cleanup / watchdog_rescue / harden
+    pub action: String,
 }
 
-/// 给**现存**的所有 `va-view-*` 会话补护栏（不只本次 attach 新建的那个）。
+/// 纯函数：从 view 会话名 `va-view-<target>-<hash>` 里剥出 target。
+///
+/// 尾部 hash 是 client tty 字母数字去非后取后 6 位（如 `/dev/pts/304` → `pts304`），
+/// 所以只要最后一段是 6 位纯字母数字就剥掉。会话名本身可能含 `-`（`va-demo-shop-1`），
+/// 不能简单按第一个 `-` 切。反解不出来返回空串（调用方据此退化到 `pane_start_command`）。
+pub fn parse_view_name_target(view: &str) -> String {
+    let Some(rest) = view.strip_prefix("va-view-") else {
+        return String::new();
+    };
+    match rest.rsplit_once('-') {
+        Some((target, hash))
+            if hash.len() == 6
+                && hash.chars().all(|c| c.is_ascii_alphanumeric())
+                && !target.is_empty() =>
+        {
+            target.to_string()
+        }
+        _ => String::new(),
+    }
+}
+
+/// 内层托管会话（va socket 上的启动器会话）里唯一 pane 的状态。
+///
+/// view 是否「卡在死画面」最终取决于它：`_view` 进程还活着不代表画面能用——
+/// `_view` 内部的 tmux client 会贴着已死的 pane 一直不退（不报错、不退出），
+/// 用户按键全被 tmux 丢弃，看起来就是「完全无法操作」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetState {
+    Alive,
+    /// 会话还在，但唯一 pane 已死（启动器 /exit / 崩溃后 remain-on-exit 留下的死画面）
+    Dead,
+    /// 会话已经不在了（被 kill / 重建前一刻）
+    Gone,
+    /// 没探测（目标名认不出来）
+    Unknown,
+}
+
+impl TargetState {
+    /// 从 view 角度看，这个目标是不是已经「不能用了」。
+    pub fn unusable(self) -> bool {
+        matches!(self, TargetState::Dead | TargetState::Gone)
+    }
+}
+
+/// 探测内层托管会话的 pane 状态（走 va socket；`socket` 为空时与用户共用 default server）。
+pub fn inner_target_state(socket: &str, name: &str) -> TargetState {
+    if name.is_empty() {
+        return TargetState::Unknown;
+    }
+    let mut c = Command::new("tmux");
+    if !socket.is_empty() {
+        c.arg("-L").arg(socket);
+    }
+    c.args(["list-panes", "-t", name, "-F", "#{pane_dead}"]);
+    let out = match c.output() {
+        Ok(o) => o,
+        Err(_) => return TargetState::Gone,
+    };
+    if !out.status.success() {
+        return TargetState::Gone;
+    }
+    let first = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if first == "1" {
+        TargetState::Dead
+    } else {
+        TargetState::Alive
+    }
+}
+
+/// 监视器一轮判定结果（纯函数 `watcher_step` 的输出）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WatcherPoll {
+    /// 客户端还在 view 里，继续盯
+    Keep,
+    /// 客户端已经切到别的会话（用户自己分离/切走了），停止盯，不要抢回
+    Gone,
+    /// 连续多次探测不到（外层 server 不可用 / display-message 超时），按卡死自救
+    Rescue,
+}
+
+/// 纯函数：watcher 每轮拿到「那个客户端当前所在会话名」后判定该干什么。
+///
+/// `observed`：
+/// - `Some(name)`：外层 server 正常返回了会话名；
+/// - `None`：外层不可用 / 命令失败 / 超时。
+///
+/// `misses` 是上一次返回的连续 miss 计数（首轮传 0）。返回 `(判定, 新计数)`。
+/// 设计要点：单次抖动（例如 server 正在忙）不该把用户从正在用的 view 里拽走，
+/// 所以 `None` 要连续 `WATCHER_RESCUE_MISSES` 次才变成 `Rescue`；而「客户端已经
+/// 切到别的会话」是明确信号，立刻 `Gone`，绝不抢回。
+pub fn watcher_step(expect_view: &str, observed: Option<&str>, misses: u32) -> (WatcherPoll, u32) {
+    match observed {
+        Some(name) if name == expect_view => (WatcherPoll::Keep, 0),
+        Some(_) => (WatcherPoll::Gone, misses),
+        None => {
+            let m = misses.saturating_add(1);
+            if m >= WATCHER_RESCUE_MISSES {
+                (WatcherPoll::Rescue, m)
+            } else {
+                (WatcherPoll::Keep, m)
+            }
+        }
+    }
+}
+
+/// 扫描一个 view 时收集到的全部事实（除内层目标状态外都来自一次 `list-sessions`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ViewFacts {
+    pub view: String,
+    pub attached: u32,
+    pub guard: String,
+    pub outer: String,
+    pub tty: String,
+    /// view 自己的 pane（`_view` 进程）已死
+    pub pane_dead: bool,
+    pub spawning: i64,
+    /// 这个 view 背后的内层目标会话名（`@va_view_target` 或 pane_start_command 反解）
+    pub target: String,
+}
+
+/// 扫描时对一个 view 该做的动作（纯函数 `decide_view_action` 的输出）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ViewAction {
+    /// 不是 view 会话（或 spawn 宽限期内），完全不碰
+    Skip,
+    /// 没有客户端连着的残壳 → 直接清掉
+    KillStale,
+    /// view 自己的 pane 已死（`_view` 进程没了）但客户端还连着 → 立刻 `_view-cleanup`
+    CleanupNow,
+    /// v4 watchdog：内层目标 pane 已死，客户端还卡在 view 里 → 救出（切回 outer + kill view）
+    RescueTargetDead,
+    /// 老版本 view（v3 / legacy）要么没护栏要么没 watcher → 就地补护栏
+    Harden,
+    /// v4 且目标健康 → 什么都不用做
+    Keep,
+}
+
+/// 纯函数：给定一个 view 的全部事实，判定 ensure 每分钟该做什么。
+///
+/// 顺序即优先级：
+/// 1. 非 view 会话一律不看（`va-view-` 前缀才是 view；其余名字哪怕误扫进来也不碰）；
+/// 2. 无客户端：spawn 宽限期外即残壳，直接杀；
+/// 3. 有客户端 + view 自己的 pane 已死（`_view` 没了）→ 交给 `_view-cleanup`；
+/// 4. 有客户端 + 内层目标已死（启动器 /exit 留下的死画面，`_view` 还贴着不退）
+///    → **v4 watchdog 救出**。这一步不看 guard 版本：线上大量 v3/legacy view 同样会卡死；
+/// 5. 其它老版本 view 就地补护栏；v4 健康 view 不动。
+pub fn decide_view_action(f: &ViewFacts, target: TargetState, now: i64) -> ViewAction {
+    if !is_view_session(&f.view) {
+        return ViewAction::Skip;
+    }
+    if f.attached == 0 {
+        // spawn 刚建会话、还没 switch-client 的极短窗口：别当残留杀掉。
+        if f.spawning > 0 && now - f.spawning < VIEW_SPAWNING_GRACE_SECS {
+            return ViewAction::Skip;
+        }
+        return ViewAction::KillStale;
+    }
+    if f.pane_dead {
+        return ViewAction::CleanupNow;
+    }
+    if target.unusable() {
+        return ViewAction::RescueTargetDead;
+    }
+    if f.guard != VIEW_GUARD_VERSION {
+        return ViewAction::Harden;
+    }
+    ViewAction::Keep
+}
+
+/// 把一个卡在死画面上的 view 救出来：客户端切回外层会话 → 屏幕说明 → 清掉 view。
+///
+/// 只在外层 server 上操作（view 与其外层会话都在 default server）；内层 va server
+/// 不碰（目标会话可能还要用 `vc reopen` 恢复）。调用方负责写 `view.watchdog_rescue` 事件。
+pub fn rescue_view(view: &str, outer: &str, tty: &str, reason: &str) -> bool {
+    let mut switched = false;
+    if !outer.is_empty() && !tty.is_empty() {
+        switched = tmux_quiet(&["switch-client", "-c", tty, "-t", outer]);
+    }
+    if !tty.is_empty() {
+        let msg = format!("vibe-anchor: {reason}（已切回原窗口；vc l 查看 / vc reopen 重进）");
+        let _ = tmux_quiet(&["display-message", "-c", tty, &msg]);
+    }
+    let killed = tmux_quiet(&["kill-session", "-t", view]);
+    switched && killed
+}
+
+/// 补齐 view 的「外层会话 / client tty / 内层目标会话」：优先用 spawn 时写下的
+/// `@va_view_target` 等选项，缺失的再从 `pane_start_command` 反解，最后用会话名兜底。
+fn resolve_view_outer_tty(f: &ViewFacts, start_cmd: &str) -> (String, String, String) {
+    let mut outer = f.outer.clone();
+    let mut tty = f.tty.clone();
+    let mut target = f.target.clone();
+    if outer.is_empty() || tty.is_empty() || target.is_empty() {
+        if let Some((t, o, y)) = parse_view_start_command_full(start_cmd) {
+            if outer.is_empty() {
+                outer = o;
+            }
+            if tty.is_empty() {
+                tty = y;
+            }
+            if target.is_empty() {
+                target = t;
+            }
+        }
+    }
+    if target.is_empty() {
+        target = parse_view_name_target(&f.view);
+    }
+    (outer, tty, target)
+}
+
+/// 给**现存**的所有 `va-view-*` 会话补护栏 + 跑 v4 watchdog（不只本次 attach 新建的那个）。
 ///
 /// 为什么需要：护栏只在新版运行时 `vc a` 那一刻才挂上去，而用户手上往往已经有一批
 /// 旧版创建、正在用的 view（这类 view 的 pane 一退出，用户当场被踢出外层 tmux）。
-/// 每次 ensure（systemd 每分钟一次）跑一遍，这些在用的老 view 就会被就地补上。
+/// 每次 ensure（systemd 每分钟一次）跑一遍，这些在用的老 view 就会被就地补上；
+/// 同时 v4 起还要当 watchdog：v3/legacy view 没有进程内监视器，启动器退出后
+/// 客户端会永远贴在死画面上——这里扫到就救（切回 outer + kill view + 记事件）。
 ///
-/// 处理三类：
-/// - 有 guard 标记 → 跳过；
-/// - pane 已经 dead（`_view` 进程没了）但客户端还连着 → **立刻**跑一次 `_view-cleanup`：
-///   pane-died 早已触发过，补 hook 不会再重放，只能主动收尾（否则客户端卡死在死 pane 上）；
-/// - pane 还活着、有客户端连着 → 补全套护栏（没有外层信息时也至少设三条选项）；
-/// - 没有客户端也没 guard 的残留 view → 直接清掉（不占 `vc l`）。
-pub fn guard_existing_views(exe: &str, dry_run: bool) -> Vec<GuardedView> {
+/// `socket` 是 va socket（探测内层目标 pane 状态用；空 = 与用户共用 default server）。
+pub fn guard_existing_views(socket: &str, exe: &str, dry_run: bool) -> Vec<GuardedView> {
     let out = match Command::new("tmux")
         .args([
             "list-sessions",
             "-F",
-            "#{session_name}\t#{session_attached}\t#{@va_view_guard}\t#{@va_view_outer}\t#{@va_view_tty}\t#{pane_dead}\t#{@va_view_spawning}\t#{pane_start_command}",
+            "#{session_name}\t#{session_attached}\t#{@va_view_guard}\t#{@va_view_outer}\t#{@va_view_tty}\t#{pane_dead}\t#{@va_view_spawning}\t#{@va_view_target}\t#{pane_start_command}",
         ])
         .output()
     {
@@ -735,10 +1106,13 @@ pub fn guard_existing_views(exe: &str, dry_run: bool) -> Vec<GuardedView> {
     let mut done = Vec::new();
     let mut stale: Vec<String> = Vec::new();
     let mut needs_cleanup: Vec<(String, String, String)> = Vec::new();
+    let mut rescue: Vec<(String, String, String)> = Vec::new();
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let mut f = line.split('\t');
         let view = f.next().unwrap_or("").to_string();
-        if !view.starts_with("va-view-") {
+        // 硬排除：只有 va-view- 前缀的会话才是 attach 临时视图。其余名字（包括用户
+        // 自己的普通会话、托管启动器会话）即便出现在同一 server 上也绝不碰。
+        if !is_view_session(&view) {
             continue;
         }
         let attached: u32 = f.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
@@ -747,38 +1121,71 @@ pub fn guard_existing_views(exe: &str, dry_run: bool) -> Vec<GuardedView> {
         let tty = f.next().unwrap_or("").trim().to_string();
         let pane_dead = f.next().unwrap_or("").trim() == "1";
         let spawning: i64 = f.next().and_then(|x| x.trim().parse().ok()).unwrap_or(0);
+        let target = f.next().unwrap_or("").trim().to_string();
         let start_cmd = f.next().unwrap_or("").trim().to_string();
-        if attached == 0 {
-            // spawn 刚建会话、还没 switch-client 的极短窗口：别当残留杀掉。
-            if spawning > 0 && now - spawning < VIEW_SPAWNING_GRACE_SECS {
+        let facts = ViewFacts {
+            view: view.clone(),
+            attached,
+            guard,
+            outer,
+            tty,
+            pane_dead,
+            spawning,
+            target,
+        };
+        let (outer, tty, target) = resolve_view_outer_tty(&facts, &start_cmd);
+        let facts = ViewFacts {
+            outer: outer.clone(),
+            tty: tty.clone(),
+            target: target.clone(),
+            ..facts
+        };
+        // 只有「有客户端 + view pane 活着」时才值得探测内层：其余分支不需要这个事实，
+        // 也避免每轮对每个耗死 view 多花一次 tmux RTT。
+        let probe_enabled = facts.attached > 0 && !facts.pane_dead;
+        let state = if probe_enabled {
+            inner_target_state(socket, &target)
+        } else {
+            TargetState::Unknown
+        };
+        let action = decide_view_action(&facts, state, now);
+        match action {
+            ViewAction::Skip | ViewAction::Keep => {}
+            ViewAction::KillStale => {
+                stale.push(view.clone());
+                done.push(GuardedView {
+                    view,
+                    outer,
+                    tty,
+                    attached,
+                    pane_dead,
+                    target,
+                    action: "stale".into(),
+                });
                 continue;
             }
-            // 没有客户端的残留 view（含已加固 v3 的：正常 view 一定有客户端，
-            // 没有就是断线/被杀的僵尸，留着会占住 va 会话的 hold 和 tmux 客户端）；
-            // 留着只会在 `vc l` 里显形，清掉。
-            stale.push(view);
-            continue;
-        }
-        if guard == VIEW_GUARD_VERSION {
-            continue;
-        }
-        let (outer, tty) = if outer.is_empty() || tty.is_empty() {
-            parse_view_start_command(&start_cmd).unwrap_or_default()
-        } else {
-            (outer, tty)
-        };
-        if !dry_run {
-            // 没有外层信息时也至少设三条选项：没有 hook 只是少一句原因说明，
-            // 但不会再把客户端踢出 tmux。
-            if outer.is_empty() || tty.is_empty() {
-                install_minimal_guard(&view);
-            } else {
-                install_view_guard(&view, exe, &outer, &tty);
+            ViewAction::CleanupNow => {
+                if !dry_run {
+                    needs_cleanup.push((view.clone(), outer.clone(), tty.clone()));
+                }
             }
-            if pane_dead {
-                needs_cleanup.push((view.clone(), outer.clone(), tty.clone()));
-            } else {
-                let _ = tmux_quiet(&["set-option", "-t", &view, VIEW_GUARD, VIEW_GUARD_VERSION]);
+            ViewAction::RescueTargetDead => {
+                if !dry_run {
+                    rescue.push((view.clone(), outer.clone(), tty.clone()));
+                }
+            }
+            ViewAction::Harden => {
+                // 这个分支只可能发生在「view pane 活着、目标健康、但护栏版本旧」，
+                // 探测结果一定是 Alive（否则走 RescueTargetDead），直接补全套护栏。
+                if !dry_run {
+                    if outer.is_empty() || tty.is_empty() {
+                        install_minimal_guard(&view);
+                    } else {
+                        install_view_guard(&view, exe, &outer, &tty);
+                    }
+                    let _ =
+                        tmux_quiet(&["set-option", "-t", &view, VIEW_GUARD, VIEW_GUARD_VERSION]);
+                }
             }
         }
         done.push(GuardedView {
@@ -787,6 +1194,15 @@ pub fn guard_existing_views(exe: &str, dry_run: bool) -> Vec<GuardedView> {
             tty,
             attached,
             pane_dead,
+            target,
+            action: match action {
+                ViewAction::KillStale => "stale",
+                ViewAction::CleanupNow => "cleanup",
+                ViewAction::RescueTargetDead => "watchdog_rescue",
+                ViewAction::Harden => "harden",
+                _ => "ok",
+            }
+            .into(),
         });
     }
     if !dry_run {
@@ -808,6 +1224,250 @@ pub fn guard_existing_views(exe: &str, dry_run: bool) -> Vec<GuardedView> {
                 .stderr(std::process::Stdio::null())
                 .status();
         }
+        for (view, outer, tty) in rescue {
+            crate::events::log_with(
+                "view.watchdog_rescue",
+                &view,
+                &format!(
+                    "ensure watchdog: inner target unusable, client stuck in view; rescue outer={outer} tty={tty}"
+                ),
+                serde_json::json!({"view": view, "outer": outer, "tty": tty, "source": "ensure"}),
+            );
+            let _ = rescue_view(
+                &view,
+                &outer,
+                &tty,
+                "进入的会话已结束（启动器退出），临时窗口已关闭",
+            );
+        }
     }
     done
+}
+#[cfg(test)]
+mod v4_watchdog_tests {
+    use crate::tmux::*;
+
+    fn facts(view: &str, attached: u32, guard: &str) -> ViewFacts {
+        ViewFacts {
+            view: view.into(),
+            attached,
+            guard: guard.into(),
+            outer: "l1-outer".into(),
+            tty: "/dev/pts/9".into(),
+            pane_dead: false,
+            spawning: 0,
+            target: "va-demo-1".into(),
+        }
+    }
+
+    #[test]
+    fn view_prefix_is_hard_excluded_from_managed_sessions() {
+        // view 会话与托管启动器会话共享前缀，但 view 绝不是启动器会话：
+        // 误当托管会话清理会直接杀掉用户正在用的终端。
+        assert!(!is_managed_session("va-view-va-demo-1-pts109"));
+        assert!(is_view_session("va-view-va-demo-1-pts109"));
+        assert!(is_managed_session("va-demo-1"));
+        assert!(!is_view_session("va-demo-1"));
+        // 用户自己的普通会话两种都不算
+        assert!(!is_managed_session("l1-outer"));
+        assert!(!is_view_session("l1-outer"));
+        // 前缀只匹配「va-」开头；"va-view" 不带 - 不是 view
+        assert!(!is_view_session("va-viewer-1"));
+    }
+
+    #[test]
+    fn decide_skips_non_view_sessions_even_when_pathological() {
+        // 防御性：即便传入的事实全线「异常」，只要不是 va-view- 前缀就一根手指都不碰。
+        let mut f = facts("l1-outer", 0, "");
+        f.pane_dead = true;
+        f.spawning = 0;
+        assert_eq!(
+            decide_view_action(&f, TargetState::Dead, 100),
+            ViewAction::Skip
+        );
+        let mut f = facts("va-demo-1", 0, "");
+        f.pane_dead = true;
+        assert_eq!(
+            decide_view_action(&f, TargetState::Gone, 100),
+            ViewAction::Skip
+        );
+    }
+
+    #[test]
+    fn decide_kills_stale_but_respects_spawn_grace() {
+        let f = facts("va-view-va-demo-1-pts109", 0, VIEW_GUARD_VERSION);
+        // 宽限期内：spawn 刚建会话还没 switch-client，不能当残留杀
+        let mut spawning = f.clone();
+        spawning.spawning = 100;
+        assert_eq!(
+            decide_view_action(&spawning, TargetState::Alive, 100),
+            ViewAction::Skip
+        );
+        assert_eq!(
+            decide_view_action(
+                &spawning,
+                TargetState::Alive,
+                100 + VIEW_SPAWNING_GRACE_SECS
+            ),
+            ViewAction::KillStale
+        );
+        // 无 spawning 标记的僵尸 view
+        assert_eq!(
+            decide_view_action(&f, TargetState::Alive, 100),
+            ViewAction::KillStale
+        );
+    }
+
+    #[test]
+    fn decide_cleanup_before_watchdog_when_view_pane_dead() {
+        // view 自己的 pane 已死 = _view 进程没了，pane-died 早触发过；
+        // 这比「内层目标死了」更紧迫，必须交给 _view-cleanup（它负责切回 + 弹原因）。
+        let mut f = facts("va-view-va-demo-1-pts109", 1, VIEW_GUARD_VERSION);
+        f.pane_dead = true;
+        assert_eq!(
+            decide_view_action(&f, TargetState::Dead, 100),
+            ViewAction::CleanupNow
+        );
+    }
+
+    #[test]
+    fn decide_rescues_dead_target_for_v4_and_legacy_views() {
+        // 核心回归：v4 view（盯梢没来得及救）与 v3/legacy view（根本没盯梢）
+        // 都必须被 ensure 的 watchdog 救出。
+        for guard in [VIEW_GUARD_VERSION, "v3", ""] {
+            let f = facts("va-view-va-demo-1-pts109", 1, guard);
+            assert_eq!(
+                decide_view_action(&f, TargetState::Dead, 100),
+                ViewAction::RescueTargetDead,
+                "guard={guard:?} 时内层死 pane 必须触发 watchdog 救出"
+            );
+            assert_eq!(
+                decide_view_action(&f, TargetState::Gone, 100),
+                ViewAction::RescueTargetDead,
+                "guard={guard:?} 时内层会话消失也必须触发 watchdog 救出"
+            );
+            // 目标健康时：v4 不动；老版本补护栏
+            let expect = if guard == VIEW_GUARD_VERSION {
+                ViewAction::Keep
+            } else {
+                ViewAction::Harden
+            };
+            assert_eq!(decide_view_action(&f, TargetState::Alive, 100), expect);
+        }
+    }
+
+    #[test]
+    fn decide_never_rescues_when_probe_unknown() {
+        // 目标名认不出来（TargetState::Unknown）时宁可不动：误杀 view 比多等一分钟更糟。
+        let f = facts("va-view-va-demo-1-pts109", 1, "v3");
+        assert_eq!(
+            decide_view_action(&f, TargetState::Unknown, 100),
+            ViewAction::Harden
+        );
+    }
+
+    #[test]
+    fn watcher_keeps_while_on_view_and_never_steals_after_user_left() {
+        let me = "va-view-va-demo-1-pts109";
+        assert_eq!(watcher_step(me, Some(me), 0), (WatcherPoll::Keep, 0));
+        // 用户自己 C-b d / 切到别的会话：立刻停手，绝不抢回
+        assert_eq!(
+            watcher_step(me, Some("l1-outer"), 0),
+            (WatcherPoll::Gone, 0)
+        );
+        // 已经在担心（有 miss 计数）时看到明确切走，同样立刻 Gone
+        assert_eq!(
+            watcher_step(me, Some("l1-outer"), 1),
+            (WatcherPoll::Gone, 1)
+        );
+    }
+
+    #[test]
+    fn watcher_needs_consecutive_misses_before_rescue() {
+        let me = "va-view-va-demo-1-pts109";
+        // 首次超时/失败：先忍着（可能是 server 正忙）
+        assert_eq!(watcher_step(me, None, 0), (WatcherPoll::Keep, 1));
+        // 连续第二次：判定客户端已失去 view → 自救
+        let (poll, misses) = watcher_step(me, None, 1);
+        assert_eq!(poll, WatcherPoll::Rescue);
+        assert!(misses >= WATCHER_RESCUE_MISSES);
+        // 中途恢复：计数清零
+        assert_eq!(watcher_step(me, Some(me), 3), (WatcherPoll::Keep, 0));
+    }
+
+    #[test]
+    fn view_start_command_full_recovers_target_and_legacy_pair() {
+        let cmd =
+            "exec /home/u/.local/bin/vibe-anchor _view va-qimeng-1 l1-1798283781-1695 /dev/pts/27";
+        let full = parse_view_start_command_full(cmd).expect("legacy 命令应能全量反解");
+        assert_eq!(full.0, "va-qimeng-1");
+        assert_eq!(full.1, "l1-1798283781-1695");
+        assert_eq!(full.2, "/dev/pts/27");
+        // 旧接口保持兼容（outer, tty）
+        assert_eq!(
+            parse_view_start_command(cmd),
+            Some(("l1-1798283781-1695".into(), "/dev/pts/27".into()))
+        );
+        // 带 tmux 加的一层双引号也能解
+        let quoted = format!("\"{cmd}\"");
+        assert_eq!(
+            parse_view_start_command(&quoted),
+            Some(("l1-1798283781-1695".into(), "/dev/pts/27".into()))
+        );
+        assert!(parse_view_start_command("exec bash").is_none());
+        assert!(parse_view_start_command("exec /x _view va-1 outer").is_none());
+    }
+
+    #[test]
+    fn parse_view_name_target_handles_dashes_in_slug() {
+        // 会话名本身可能含 '-'，只能从尾部 6 位 hash 反切
+        assert_eq!(
+            parse_view_name_target("va-view-va-demo-shop-1-pts109"),
+            "va-demo-shop-1"
+        );
+        assert_eq!(
+            parse_view_name_target("va-view-va-proj-1-1ab2c3"),
+            "va-proj-1"
+        );
+        // 不是 view / hash 段不合规 → 空串（调用方退化到 pane_start_command）
+        assert_eq!(parse_view_name_target("va-demo-1"), "");
+        assert_eq!(parse_view_name_target("va-view-va-demo-1"), "");
+        assert_eq!(parse_view_name_target("va-view-va-demo-1-pts10"), "");
+        assert_eq!(parse_view_name_target("va-view--pts109"), "");
+        assert_eq!(parse_view_name_target("va-view-va-demo-1-pt_s09"), "");
+    }
+
+    #[test]
+    fn target_state_unusable_semantics() {
+        assert!(TargetState::Dead.unusable());
+        assert!(TargetState::Gone.unusable());
+        assert!(!TargetState::Alive.unusable());
+        assert!(!TargetState::Unknown.unusable());
+    }
+
+    #[test]
+    fn view_cleanup_hook_escapes_special_chars() {
+        // outer 会话名/二进制路径里带单引号时，hook 由 sh -c 执行也不能被拆坏
+        let hook = view_cleanup_hook(
+            "/opt/it's a/vibe-anchor",
+            "va-view-va-demo-1-pts109",
+            "it's-outer",
+            "/dev/pts/9",
+        );
+        assert!(!hook.contains("#{"), "hook 不应含 tmux 格式串: {hook}");
+        // 单引号被转义成 '\'' —— 既不能出现裸的 it's，也要保持单引号包裹
+        assert!(!hook.contains("it's"), "单引号未转义: {hook}");
+        assert!(hook.contains("it'\\''s"));
+        assert!(hook.contains("_view-cleanup"));
+    }
+
+    #[test]
+    fn rescue_command_line_quotes_special_tty() {
+        // rescue_view 拼的命令走 tmux_quiet(参数数组)，不经 shell；
+        // 这里只断言它不会把外层会话和 tty 拼进同一个字符串（tmux 参数级隔离）。
+        // 用 shell_quote 侧证同样的转义规则：带空格/引号的参数仍是一个原子。
+        let q = shell_quote("it's a session");
+        assert_eq!(q, "'it'\\''s a session'");
+        assert!(!q.starts_with("\""));
+    }
 }

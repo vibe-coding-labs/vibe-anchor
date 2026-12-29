@@ -88,7 +88,22 @@ if [[ -n "$first_sess" && ( -z "$first_script" || "$first_sess" -lt "$first_scri
 check "restart 后补目标" "vibe-anchor-2" vc restart ""
 check "restart --launcher 后补启动器" "cc-agent,cc-agent-001" vc restart vibe-anchor-2 --launcher cc-agent
 check "restart 选项补全含 --launcher/--fresh/--resume-id/--arg/--env" "--launcher,--fresh,--resume-id,--arg,--env" vc restart vibe-anchor-2 --
+check "restart 选项补全含 --attach/--no-attach/--dry-run" "--attach,--no-attach,--dry-run" vc restart vibe-anchor-2 --
 check "restart --resume-id 后不补目标" "" vc restart vibe-anchor-2 --resume-id ""
+
+# switch：第一个位置参数同时补会话与启动器，--launcher 后只补启动器
+check "switch 后同时补会话与启动器" "vibe-anchor-2,cc-agent-001" vc switch ""
+check "switch 子命令出现在顶层补全" "switch" vc ""
+check "switch --launcher 后补启动器" "cc-agent,cc-agent-001" vc switch vibe-anchor-2 --launcher cc-agent
+check "switch 选项补全" "--launcher,--attach,--no-attach,--dry-run" vc switch vibe-anchor-2 --
+check "switch --resume-id 后不补目标" "" vc switch vibe-anchor-2 --resume-id ""
+
+# vcs：switch 的快捷名（曾指向 send），语义与 vc switch 完全一致
+check "vcs 后同时补会话与启动器" "vibe-anchor-2,cc-agent-001" vcs ""
+check "vcs 选项补全" "--launcher,--attach,--no-attach,--dry-run" vcs --
+check "vcs 前缀 c<TAB> 补启动器" "cc-agent,cc-agent-001" vcs c
+check "vcs --launcher 后补启动器" "cc-agent,cc-agent-001" vcs vibe-anchor-2 --launcher cc-agent
+check "vcs --resume-id 后不补目标" "" vcs vibe-anchor-2 --resume-id ""
 
 echo "completion e2e: $pass passed, $fail failed"
 [[ $fail -eq 0 ]]

@@ -105,6 +105,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Anchor(a)) => with_ctx(json, |ctx| cmd_anchor(ctx, a)),
         Some(Command::Run(a)) => with_ctx(json, |ctx| cmd_run(ctx, a)),
         Some(Command::Restart(a)) => with_ctx(json, |ctx| cmd_restart(ctx, a)),
+        Some(Command::Switch(a)) => with_ctx(json, |ctx| cmd_switch(ctx, a)),
         Some(Command::Kill(a)) => with_ctx(json, |ctx| cmd_kill(ctx, a)),
         Some(Command::Prompt(a)) => with_ctx(json, |ctx| cmd_prompt(ctx, a)),
         Some(Command::Ensure(a)) => with_ctx(json, |ctx| cmd_ensure(ctx, a)),
@@ -121,6 +122,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
         Some(Command::View(a)) => with_ctx(json, |ctx| cmd_view(ctx, a)),
         Some(Command::ViewCleanup(a)) => with_ctx(json, |ctx| cmd_view_cleanup(ctx, a)),
+        Some(Command::Rescue(a)) => cmd_rescue(a),
     }
 }
 
@@ -1366,6 +1368,10 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
         ("PATH".into(), launch::anchored_path()),
         ("LANG".into(), launch::anchored_lang()),
         ("TERM".into(), "tmux-256color".into()),
+        // 启动脚本尾部的兜底 `_rescue` 靠它找到 vibe-anchor；脚本里用的是
+        // `${VIBE_ANCHOR_BIN:-vibe-anchor}`，不注入时可能在 PATH 上找不到二进制，
+        // 兜底静默失效（看起来又变回「/exit 后只剩死画面」）。
+        ("VIBE_ANCHOR_BIN".into(), va_bin_path()),
     ];
     for k in ["HOME", "USER", "LOGNAME", "SHELL", "COLORTERM"] {
         if let Ok(v) = std::env::var(k) {
@@ -1458,6 +1464,19 @@ fn cmd_start(ctx: &mut Ctx, args: StartArgs) -> Result<i32, String> {
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 传给 `tmux new-session` 的 pane 命令：外层 shell 先在 pane 内同步设好
+/// `remain-on-exit`，再 exec 启动脚本。启动器秒退时（脚本报错 / 立刻 /exit / 崩溃）
+/// pane 也能留下 dead 画面，避免会话在 `set-option -w` 之前就被 tmux 销毁
+/// （那会让 `vc start` 报「解析 pane_pid 失败」，用户也没法 restart/reopen）。
+/// 路径里的空格、单引号、`$`、反引号都由 `sh_quote` / 双引号位置参数隔离。
+fn launch_pane_command(script: &str) -> String {
+    format!(
+        "exec sh -c {} sh {}",
+        util::sh_quote("tmux set-option -w remain-on-exit on; exec \"$0\" \"$@\""),
+        util::sh_quote(script),
+    )
+}
+
 pub(crate) fn tmux_start(
     ctx: &Ctx,
     name: &str,
@@ -1471,8 +1490,15 @@ pub(crate) fn tmux_start(
     hold: bool,
     script_path: &std::path::Path,
 ) -> Result<u32, String> {
-    // 用脚本文件 + 短命令，避免参数里的 -- 触发 tmux 选项解析
-    let cmd = format!("exec sh {}", util::sh_quote(&script_path.to_string_lossy()));
+    // 用脚本文件 + 短命令，避免参数里的 -- 触发 tmux 选项解析。
+    // 外层再包一条 shell：先**在 pane 内**同步设好 remain-on-exit，再 exec 启动脚本。
+    // 为什么不能只靠上面的 `set-option -g`：tmux server 是异步处理命令的，
+    // 启动器秒退（脚本报错、立刻 /exit、崩溃）时 new-session 还没返回，
+    // `set-option -g` 排在它后面执行，pane 先用旧值（off）死掉 → 整个会话被销毁，
+    // 用户看到 `vc start` 报「解析 pane_pid 失败」。pane 内那条命令一定先于
+    // 启动器执行（同一进程串行），所以无论多快退出都能留下 dead 画面供 restart/reopen。
+    let script = script_path.to_string_lossy();
+    let cmd = launch_pane_command(&script);
     let has_session = ctx.tmux.has_session(name);
     if has_session {
         return Err(format!("tmux 会话已存在：{name}"));
@@ -1482,6 +1508,10 @@ pub(crate) fn tmux_start(
     let _ = ctx
         .tmux
         .run(&["set-option", "-g", "history-limit", "50000"]);
+    // remain-on-exit 同理必须在 new-session 之前设全局：否则启动器秒退（脚本路径错、
+    // 立刻 /exit、崩溃）时 pane 先在内核里死掉，tmux 直接把会话销毁，后面再
+    // set-option -w 已经没得设，用户看到的就是「start 报解析 pane_pid 失败」。
+    let _ = ctx.tmux.run(&["set-option", "-g", "remain-on-exit", "on"]);
     // tmux 参数
     let mut args: Vec<String> = vec!["new-session".into(), "-d".into(), "-s".into(), name.into()];
     args.extend(["-x".into(), cols.to_string()]);
@@ -1567,6 +1597,10 @@ fn set_meta(
     ctx.tmux.set_opt(name, tmux::OPT_MODE, mode)?;
     ctx.tmux
         .set_opt(name, tmux::OPT_CREATED, &now_secs().to_string())?;
+    // 新一轮启动开始 = 上一轮的退出原因作废：清掉 `_rescue` 写的退出码/兜底标记，
+    // 否则 `vc l` 在刚起来的活会话上还显示「上次退出码 0」，看起来像它已经死了。
+    let _ = ctx.tmux.set_opt(name, tmux::OPT_LAUNCHER_EXIT, "");
+    let _ = ctx.tmux.set_opt(name, tmux::OPT_LAUNCHER_RESCUED, "");
     Ok(())
 }
 
@@ -1768,7 +1802,22 @@ const DETACH_HOOK_CMD: &str = r##"run-shell -b 's=#{session_name}; a=$(tmux disp
 const ATTACH_HINT_HOOK_CMD: &str = r##"display-message -d 6000 '离开：Ctrl-z 或 Ctrl-b d · 再进：vc <会话|短号|session-id前缀> · 关闭：vc k <会话> [<会话2>] · 回看：PageUp/PageDown' "##;
 
 /// detach hook / 其他 tmux run-shell 里需要调用的 vibe-anchor 可执行文件路径。
+/// 启动脚本里 `${VIBE_ANCHOR_BIN:-vibe-anchor}` 的取值：
+/// 1. 显式设置了 VIBE_ANCHOR_BIN（测试/打包/自编译场景自己指定）→ 原样透传；
+/// 2. 否则优先 `~/.local/bin/vibe-anchor`（用户安装的那一份，升级后仍有效）；
+/// 3. 再退回当前可执行文件（cargo run / target/debug 直接跑时就是它）。
+///
+/// 为什么不再只认 `~/.local/bin/vibe-anchor`：e2e（`target/debug/vibe-anchor`）和
+/// 开发环境里这一份往往不存在，而 PATH 是启动脚本自己 export 的 anchored_path（可能
+/// 不含 target/debug）——只写名字 `vibe-anchor` 会让兜底 `_rescue` 根本没被执行，
+/// 死画面又回到「没有任何解释」的老问题。
 fn va_bin_path() -> String {
+    if let Ok(p) = std::env::var("VIBE_ANCHOR_BIN") {
+        let p = p.trim();
+        if !p.is_empty() {
+            return p.to_string();
+        }
+    }
     let local = std::path::PathBuf::from(crate::util::home_dir()).join(".local/bin/vibe-anchor");
     if local.exists() {
         return local.to_string_lossy().to_string();
@@ -2579,9 +2628,20 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
             p.session
         ));
     }
+    if args.attach && args.no_attach {
+        return Err("--attach 和 --no-attach 不能同时使用".into());
+    }
     if args.fresh && args.resume_id.is_some() {
         return Err("--fresh 和 --resume-id 不能同时使用".into());
     }
+    // 是否顺手接管：--attach 强制进入；--no-attach 强制后台；
+    // 都没给时，交互式终端（tty）里默认进入，管道/脚本里保持后台，行为与 `vc <脚本>` 新建的一致。
+    let enter = restart_should_attach(
+        args.attach,
+        args.no_attach,
+        std::io::stdin().is_terminal(),
+        ctx.json,
+    );
     let dir = dir_of(&p);
     let name = p.session.clone();
     let old_launcher_name = if p.va_launcher.is_empty() {
@@ -2658,7 +2718,8 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
         None
     };
 
-    // 重新生成脚本（目录可能重新存在/脚本被清理）；STATUSBAR_LAUNCHER 随新启动器更新
+    // 重新生成脚本（目录可能重新存在/脚本被清理）；STATUSBAR_LAUNCHER 随新启动器更新。
+    // --dry-run 不写盘：只报告会做什么，避免「看一眼」也改现场。
     let script_path = launch::run_script_path(&name);
     let script = launch::render_script_env(
         &ctx.cfg,
@@ -2669,7 +2730,50 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
         &extra,
         &extra_env,
     );
-    launch::write_script(&script_path, &script)?;
+    if !args.dry_run {
+        launch::write_script(&script_path, &script)?;
+    }
+
+    if args.dry_run {
+        // 只报告「会做什么」：不写脚本、不动 tmux / registry
+        if ctx.json {
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "dry_run": true,
+                    "session": name,
+                    "dir": dir,
+                    "launcher": launcher.name,
+                    "launcher_from": old_launcher_name,
+                    "args": extra,
+                    "resumed_session_id": resumed_sid,
+                    "fresh": effective_fresh,
+                    "attached": enter,
+                    "pane_dead": p.pane_dead,
+                })
+            );
+        } else {
+            println!(
+                "[dry-run] 将重新拉起：{name}（{dir}） 启动器：{old_launcher_name} → {}（pane_dead={}）",
+                launcher.name, p.pane_dead
+            );
+            if let Some(sid) = &resumed_sid {
+                println!("  接续对话：--resume {sid}");
+            } else if effective_fresh {
+                println!("  接续对话：不接续（fresh）");
+            }
+            println!(
+                "  随后{}",
+                if enter {
+                    "接管会话（hold，退出后恢复进入前模式）"
+                } else {
+                    "保持后台（不进入）"
+                }
+            );
+        }
+        return Ok(0);
+    }
 
     events::log_with(
         "restart",
@@ -2706,6 +2810,8 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
         ("PATH".into(), launch::anchored_path()),
         ("LANG".into(), launch::anchored_lang()),
         ("TERM".into(), "tmux-256color".into()),
+        // 与 cmd_start 一致：脚本尾部的 `_rescue` 兜底要能找到二进制（详见 cmd_start）。
+        ("VIBE_ANCHOR_BIN".into(), va_bin_path()),
     ];
     for k in ["HOME", "USER", "LOGNAME", "SHELL", "COLORTERM"] {
         if let Ok(v) = std::env::var(k) {
@@ -2799,6 +2905,7 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
                 "args": extra,
                 "resumed_session_id": resumed_sid,
                 "fresh": effective_fresh,
+                "attached": enter,
             })
         );
     } else {
@@ -2816,6 +2923,125 @@ fn cmd_restart(ctx: &mut Ctx, args: RestartArgs) -> Result<i32, String> {
             println!("  接续对话：不接续（fresh）");
         }
     }
+    if !enter {
+        return Ok(0);
+    }
+    // 与 `cmd_attach` 同一套接管语义：先暂停该会话的 goal（human-attach），
+    // 再切 hold、进入 tmux（退出后恢复进入前的模式）。
+    let pane = ctx.tmux.find_session(&name).ok_or("重启后的会话不见了")?;
+    let sid = util::proc_session_id(pane.pane_pid);
+    let vg_args = human_attach_goal_args(&dir, &name, sid.as_deref(), pane.pane_pid, false);
+    let vg_refs: Vec<&str> = vg_args.iter().map(String::as_str).collect();
+    if let Ok(out) = run_vibe_goal(&vg_refs)
+        && !out.is_empty()
+    {
+        print!("{out}");
+    }
+    let cur_mode = ctx.tmux.get_opt(&name, tmux::OPT_MODE);
+    let prev = if cur_mode.is_empty() {
+        "auto".to_string()
+    } else {
+        cur_mode
+    };
+    attach_session(ctx, &name, true, false, Some(prev))
+}
+
+/// 纯函数：restart 结束后是否立刻接管会话。
+/// 显式 --attach / --no-attach 优先；都没给时只在「交互式终端且非 JSON 输出」时进入，
+/// 这样脚本/管道里 `vc restart <会话>` 的行为与 `vc k` + `vc <脚本>` 一致，不会卡住。
+pub(crate) fn restart_should_attach(
+    force_attach: bool,
+    force_no_attach: bool,
+    stdin_tty: bool,
+    json: bool,
+) -> bool {
+    if force_no_attach || json {
+        return false;
+    }
+    force_attach || stdin_tty
+}
+
+/// 解析 `vc switch` 的参数：谁是目标会话、谁是启动器。
+/// 纯函数：一律解析成 (会话目标, 启动器)。
+/// - `vc switch`（都没有）：会话 = 当前目录（`switch` 默认接管，所以没有启动器可换）
+/// - `vc switch 004`：第二个词不像启动器 → 当作会话目标，启动器取配置默认（再要点明）
+/// - `vc switch 004 --launcher B`：004 是会话，B 是新启动器
+/// - `vc switch cc-opendesign-004`：唯一一个词是可执行启动器 → 会话 = 当前目录
+/// - `vc switch 004 cc-opendesign-005`：脚本到脚本（换脚本），会话 = 当前目录
+fn switch_targets(
+    first: Option<String>,
+    launcher: Option<String>,
+    is_launcher: impl Fn(&str) -> bool,
+) -> Result<(String, Option<String>), String> {
+    match (first, launcher) {
+        // 明确给了 --launcher：位置参数就是会话目标
+        (Some(t), Some(l)) => Ok((t, Some(l))),
+        (Some(t), None) if is_launcher(&t) => Ok((".".to_string(), Some(t))),
+        (Some(t), None) => Ok((t, None)),
+        (None, Some(l)) => Ok((".".into(), Some(l))),
+        (None, None) => Ok((".".into(), None)),
+    }
+}
+
+fn cmd_switch(ctx: &mut Ctx, args: SwitchArgs) -> Result<i32, String> {
+    let (target, launcher) = switch_targets(args.target.clone(), args.launcher.clone(), |t| {
+        launcher_script_for(ctx, t).is_some()
+    })?;
+
+    // 目标已经是会话：直接用 restart 的原地换脚本 + 接管语义（一套实现，不重复）。
+    if resolve_target_quiet(ctx, &target)?.is_some() {
+        if launcher.is_none() {
+            return Err(format!(
+                "`vc switch {target}` 少给了新启动器：写成 `vc switch {target} --launcher <启动器>`，\
+或直接 `vc switch <启动器>`（在当前会话上换）"
+            ));
+        }
+        let restart = RestartArgs {
+            target,
+            launcher,
+            extra_args: args.extra_args,
+            fresh: args.fresh,
+            resume_id: args.resume_id,
+            envs: args.envs,
+            attach: args.attach,
+            no_attach: args.no_attach,
+            dry_run: args.dry_run,
+        };
+        return cmd_restart(ctx, restart);
+    }
+
+    // 目标不是已有会话：按「用这个启动器在当前目录新建并接管」处理（与 `vc <脚本>` 一致）。
+    let Some(l) = launcher else {
+        return Err(format!(
+            "找不到会话 `{target}`，全仓库也没有启动脚本叫这个名字；\
+换现有会话用 `vc switch <会话> --launcher <新启动器>`，新开会话用 `vc switch <启动器名>`"
+        ));
+    };
+    if args.resume_id.is_some() {
+        return Err("新开会话不能 --resume-id；先在已有会话上换脚本".into());
+    }
+    if args.dry_run {
+        return Err(format!(
+            "[dry-run] 当前目录没有会话，`vc switch` 将用 `{l}` 新建并接管；\
+确认现场后用 `vc new {l}`（或去掉 --dry-run）"
+        ));
+    }
+    let new_args = NewArgs {
+        launcher: Some(l),
+        dir: None,
+        extra_args: args.extra_args,
+        fresh: args.fresh,
+        resume_id: None,
+        // --attach/--dry-run 不传给 cmd_new（它没有这两个开关）：dry-run 在新建路径上
+        // 直接拒绝，attach 在交互终端里本来就会进入。
+        no_attach: args.no_attach || ctx.json,
+        second: false,
+        hold: false,
+        envs: args.envs,
+        name: None,
+    };
+    // 新建路径与 `vc <脚本>` 完全一致（cmd_new 自己决定是否进入）。
+    cmd_new(ctx, new_args)?;
     Ok(0)
 }
 
@@ -3443,8 +3669,18 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
     // 0) 给在用的老 view 补「不会被踢出外层 tmux」的护栏。护栏只在新版 `vc a` 那一刻挂上，
     //    而用户手上常有一批旧版创建、正在用的 view；它们一旦 pane 退出就会被 detach 出去。
     //    每分钟（ensure timer）扫一遍，把它们就地修好，不需要用户重新进入。
-    let guarded = tmux::guard_existing_views(&va_bin_path(), args.dry_run);
+    let guarded = tmux::guard_existing_views(&ctx.cfg.tmux.socket, &va_bin_path(), args.dry_run);
     for g in &guarded {
+        let tail = match g.action.as_str() {
+            "stale" => " 无客户端→已清残壳".to_string(),
+            "cleanup" => " pane=dead→已主动收尾".to_string(),
+            "watchdog_rescue" => format!(
+                " target {} 已结束→已救出（view 已清理）",
+                if g.target.is_empty() { "?" } else { &g.target }
+            ),
+            "harden" => " 已补 v4 护栏".to_string(),
+            _ => String::new(),
+        };
         report.push(format!(
             "{}view 加固 {}（outer={} tty={} attached={}{}）",
             if args.dry_run { "[dry-run] " } else { "" },
@@ -3452,11 +3688,7 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
             if g.outer.is_empty() { "?" } else { &g.outer },
             if g.tty.is_empty() { "?" } else { &g.tty },
             g.attached,
-            if g.pane_dead {
-                " pane=dead→已主动收尾"
-            } else {
-                ""
-            }
+            tail
         ));
     }
     // 先按 [limits] 清理（dead TTL / idle TTL / 内存 / 数量上限），再拉起缺失会话
@@ -3524,6 +3756,8 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
                 ("PATH".into(), launch::anchored_path()),
                 ("LANG".into(), launch::anchored_lang()),
                 ("TERM".into(), "tmux-256color".into()),
+                // 与 cmd_start 一致：脚本尾部的 `_rescue` 兜底要能找到二进制（详见 cmd_start）。
+                ("VIBE_ANCHOR_BIN".into(), va_bin_path()),
             ];
             for k in ["HOME", "USER", "LOGNAME", "SHELL"] {
                 if let Ok(v) = std::env::var(k) {
@@ -3585,6 +3819,8 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
             ("PATH".into(), launch::anchored_path()),
             ("LANG".into(), launch::anchored_lang()),
             ("TERM".into(), "tmux-256color".into()),
+            // 与 cmd_start 一致：脚本尾部的 `_rescue` 兜底要能找到二进制（详见 cmd_start）。
+            ("VIBE_ANCHOR_BIN".into(), va_bin_path()),
         ];
         for k in ["HOME", "USER", "LOGNAME", "SHELL"] {
             if let Ok(v) = std::env::var(k) {
@@ -3939,6 +4175,133 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
         ctx.tmux.outer_set_opt(view, tmux::VIEW_PHASE, "ended");
     }
     Ok(0)
+}
+
+/// `_rescue`：启动脚本里 `exec 启动器` 之后、下一个 `exec` 的兜底。
+///
+/// 为什么需要它（本 bug 的直接现场）：
+/// 1. `/exit`、崩溃、Ctrl-C 之后旧模板只剩 `exec <launcher>` —— pane 进程直接消失，
+///    `remain-on-exit` 留下的是**不带任何解释**的死画面，用户不知道发生了什么、更不知道
+///    怎么重开（本任务之前的 `vc reopen` 还没做，连入口都没有）。
+/// 2. tmux 的 `pane_dead_status` 只能拿到 0..255（`exit 300` → 44），且没有任何东西
+///    告诉我们这是「正常 /exit」还是崩溃；把退出码写进会话选项 `@va_launcher_exit` 后，
+///    `vc l` / `vc reopen` / ensure 都能读到准确值，也能看出「是不是走兜底退出的」。
+///
+/// 关键设计（与 T2 验收 #2「不阻塞 watcher 判定」相关）：
+/// - 本命令**很快就跑完**（只写两个 tmux option + 一行 stderr），不 sleep、不等按键：
+///   启动器已经死了，没有任何东西需要人类按键才继续；tmux 会在它退出后把 pane 置 dead，
+///   `_view` 里的进程内监视器（`inner_target_state` 只看 pane_dead）随即判定并 detach，
+///   用户看到的是「提示行 + 自动回外层」。
+/// - 不用 `exec` 包一层启动器、再在 shell 里写退出码：那样 pane_pid 指向 shell，
+///   `proc_session_id` / RSS / ensure 的进程语义全变，还会在启动器崩溃时兜底失效。
+///   这里启动器仍是原样 `exec`，本命令只处理「它退出之后」的那一瞬间。
+/// - 在启动器之后做 `exec`：一旦本命令运行，pane 里就是它而不是启动器，所以
+///   `wait_ready` / `status::classify` 看到的底部不再是 Claude 的输入框——这正是我们想要的
+///   「明确 dead 结局」，不会让 ensure 误判成 idle 而照常 prune（dead 分支先判 pane_dead）。
+fn cmd_rescue(args: RescueArgs) -> i32 {
+    // 会话名：启动脚本注入的 VIBE_ANCHOR_SESSION 一定存在；显式 --session 优先。
+    let session = args
+        .session
+        .clone()
+        .or_else(|| std::env::var("VIBE_ANCHOR_SESSION").ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    // 目录：用于记日志与给 `vc reopen` 提供「在哪个目录重开」（脚本里已 cd 到它）。
+    let dir = args
+        .dir
+        .clone()
+        .or_else(|| std::env::var("VIBE_ANCHOR_DIR").ok())
+        .unwrap_or_default();
+    // 退出码以启动脚本传回的为准；没传（旧模板把 $? 丢了、或 tmux 重写）时退回
+    // `pane_dead_status`：pane 已经 dead 就无法用它（rescue 运行时 pane 还活着），
+    // 但 tmux 至少把「当前 pane 的活进程」告诉我们，选项**写不上**也不会错。
+    let code = args.code;
+    let managed = !session.is_empty() && tmux::is_managed_session(&session);
+    if session.is_empty() {
+        // 没有会话名就无法写 tmux 选项；但退出码仍要原样传回去（否则用户看到的
+        // 「为什么退出」连码都没了）。
+        eprintln!("{}", rescue_unidentified_message(code));
+        return code;
+    }
+    // 只在托管会话上写选项：脚本理论上只会被托管会话执行，但若有人手工把脚本放进
+    // 普通 tmux 会话，别往别人的会话里塞 @va_*。
+    if managed {
+        if let Some(t) = Config::load().ok().map(|c| Tmux::from_config(&c)) {
+            // 写选项失败（会话刚被 kill / server 关闭）不影响退出码传递：兜底的职责
+            // 是「让用户知道发生了什么」并「原样退出」，不是保证 tmux 一定活着。
+            let _ = t.set_opt(&session, tmux::OPT_LAUNCHER_EXIT, &code.to_string());
+            let _ = t.set_opt(&session, tmux::OPT_LAUNCHER_RESCUED, "1");
+            // 外层客户端屏幕（status-line message）：内层 pane 的 stderr 在 remain-on-exit
+            // 画面里可能被顶出可见区，status-line 是用户离开 view 后唯一能看到的通知。
+            // 只做 `display-message`（3 秒），不 sleep、不阻塞 watcher。
+            let _ = t.run(&[
+                "display-message",
+                "-d",
+                "3000",
+                &rescue_status_line(&session, code),
+            ]);
+        }
+    }
+    eprintln!("{}", rescue_message(&rescue_ctx(&session, &dir, code)));
+    events::log_with(
+        "launcher.exit",
+        &session,
+        &format!("launcher exited code={code} dir={dir} (rescued by script tail)"),
+        json!({"code": code, "dir": dir}),
+    );
+    // 以**同一退出码**退出：pane 随即 dead，客户端由监视器救回外层；退出码也经
+    // `pane_dead_status` 原样可见（修 T1 时用户报的就是 /exit 后「卡死」，
+    // 一致语义才能让重启/准确保留退出码）。
+    code
+}
+
+/// 一行式 status-line 提示（`display-message` 只能显示单行：会话名 + 退出码 + 重开入口）。
+fn rescue_status_line(session: &str, code: i32) -> String {
+    format!(
+        "vibe-anchor: {session} 的启动器已退出（退出码 {code}）· 重开：vc reopen {session} · 列表：vc l"
+    )
+}
+
+/// 打印前的结构化输入（纯函数 `rescue_message` 的入参）。
+struct RescueCtx {
+    session: String,
+    code: i32,
+    reopen_cmd: String,
+    list_cmd: String,
+    close_cmd: String,
+}
+
+/// 纯函数：从原值构造 RescueCtx（做跨平台桌面与脚本共用，同时方便单测）。
+fn rescue_ctx(session: &str, dir: &str, code: i32) -> RescueCtx {
+    let reopen_cmd = if dir.is_empty() {
+        format!("vc reopen {session}")
+    } else {
+        format!("vc reopen {session}（或 vc start --dir {dir}）")
+    };
+    RescueCtx {
+        session: session.to_string(),
+        code,
+        reopen_cmd,
+        list_cmd: "vc l".to_string(),
+        close_cmd: format!("vc k {session}"),
+    }
+}
+
+/// 纯函数：单个 pane 会话上 `_rescue` 打印的提示文本。
+fn rescue_message(c: &RescueCtx) -> String {
+    format!(
+        "vibe-anchor: 会话 {} 的启动器已退出（退出码 {}）。/exit 或程序退出不是 bug；\n  重开同一个会话：{}\n  看看有哪些会话：{}    关闭这个会话：{}",
+        c.session, c.code, c.reopen_cmd, c.list_cmd, c.close_cmd
+    )
+}
+
+/// 纯函数：`_rescue` 拿不到会话名时的提示（仍把退出码原样报出）。
+fn rescue_unidentified_message(code: i32) -> String {
+    format!(
+        "vibe-anchor: 启动器已退出（退出码 {}）；该进程不在 vibe-anchor 托管的 tmux 会话里，没有会话可重开",
+        code
+    )
 }
 
 /// `_view-cleanup`：view 会话的 pane（`_view` 进程）退出后，由外层 tmux 的 `pane-died` hook
@@ -5198,21 +5561,22 @@ mod view_cleanup_tests {
 
 #[cfg(test)]
 mod view_guard_tests {
-    use super::*;
+    use crate::tmux::{self, VIEW_GUARD_VERSION, VIEW_SPAWNING_GRACE_SECS};
 
     #[test]
-    fn guard_version_is_at_least_v3() {
+    fn guard_version_is_at_least_v4() {
         // v2 没关 destroy-unattached，客户端一断线 view 立刻销毁、客户端被踢出外层 tmux。
-        // v3 才补齐；版本号一旦下调，ensure 会把老 view 误当作已加固而跳过。
-        assert_eq!(crate::tmux::VIEW_GUARD_VERSION, "v3");
-        assert!(crate::tmux::VIEW_SPAWNING_GRACE_SECS > 0);
+        // v3 才补齐；v4 加了内层死 pane 的看门狗（启动器 /exit 后自动救出）。
+        // 版本号一旦下调，ensure 会把老 view 误当作已加固而跳过。
+        assert_eq!(VIEW_GUARD_VERSION, "v4");
+        assert!(VIEW_SPAWNING_GRACE_SECS > 0);
     }
 
     #[test]
     fn view_cleanup_hook_has_no_template_expansion() {
         // hook 命令里绝不能出现 #{...}：tmux 在解析期就按外层会话上下文展开，
         // 会把 view 自己的 1 个窗口 / 会话名替换成外层的，条件判断全失效。
-        let hook = crate::tmux::view_cleanup_hook(
+        let hook = tmux::view_cleanup_hook(
             "/home/u/.local/bin/vibe-anchor",
             "va-view-va-demo-1-pts9",
             "l1-outer",
@@ -5344,6 +5708,48 @@ mod session_bridge_tests {
 mod restart_registry_tests {
     use super::*;
 
+    #[test]
+    fn restart_attach_policy() {
+        // 交互终端 + 没加开关：默认接管（等价 vck 后 vc）
+        assert!(restart_should_attach(false, false, true, false));
+        // 管道/脚本：默认后台，不挂住
+        assert!(!restart_should_attach(false, false, false, false));
+        // 显式 --attach 在非 tty 里也进入
+        assert!(restart_should_attach(true, false, false, false));
+        // 显式 --no-attach 在 tty 里也不进入
+        assert!(!restart_should_attach(false, true, true, false));
+        // JSON 输出只给脚本用，绝不接管
+        assert!(!restart_should_attach(true, false, true, true));
+    }
+
+    #[test]
+    fn switch_targets_parse() {
+        let is_l = |s: &str| matches!(s, "cc-opendesign-004" | "claude");
+        // 显式 --launcher：位置参数是会话
+        let (t, l) = switch_targets(
+            Some("va-x-1".into()),
+            Some("cc-opendesign-004".into()),
+            is_l,
+        )
+        .unwrap();
+        assert_eq!(
+            (t.as_str(), l.as_deref()),
+            ("va-x-1", Some("cc-opendesign-004"))
+        );
+        // 唯一词是启动器：在当前目录会话上换
+        let (t, l) = switch_targets(Some("cc-opendesign-004".into()), None, is_l).unwrap();
+        assert_eq!((t.as_str(), l.as_deref()), (".", Some("cc-opendesign-004")));
+        // 唯一词不是启动器：当作会话，缺启动器
+        let (t, l) = switch_targets(Some("va-x-1".into()), None, is_l).unwrap();
+        assert_eq!((t.as_str(), l.as_deref()), ("va-x-1", None));
+        // 什么都没有：当前目录、用配置默认启动器
+        let (t, l) = switch_targets(None, None, is_l).unwrap();
+        assert_eq!((t.as_str(), l.as_deref()), (".", None));
+        // 只给 --launcher：当前目录换
+        let (t, l) = switch_targets(None, Some("claude".into()), is_l).unwrap();
+        assert_eq!((t.as_str(), l.as_deref()), (".", Some("claude")));
+    }
+
     fn rec(launcher: &str, extra: &[&str], created_at: i64) -> SessionRec {
         SessionRec {
             session: "va-a-1".into(),
@@ -5433,5 +5839,42 @@ mod restart_registry_tests {
         assert_eq!(r.created_at, 100);
         assert_eq!(r.last_attached_at, 11);
         assert_eq!(r.last_sample_at, 33);
+    }
+}
+
+#[cfg(test)]
+mod launch_pane_command_tests {
+    use super::*;
+
+    #[test]
+    fn pane_command_quotes_simple_path() {
+        let c = launch_pane_command("/home/u/.local/state/vibe-anchor/run/va-demo-1.sh");
+        assert!(c.starts_with("exec sh -c "), "got {c}");
+        assert!(c.contains("tmux set-option -w remain-on-exit on; exec"));
+        assert!(
+            c.ends_with(" sh '/home/u/.local/state/vibe-anchor/run/va-demo-1.sh'"),
+            "got {c}"
+        );
+    }
+
+    #[test]
+    fn pane_command_survives_hostile_path() {
+        // 路径里同时带空格、单引号、$、反引号、分号：都必须留在单引号里原样到达启动脚本，
+        // 不能被外层 shell 展开成命令（否则等于在 tmux pane 里执行任意注入内容）。
+        let p = "/tmp/a b/it's `x` $(y);z.sh";
+        let c = launch_pane_command(p);
+        assert!(c.contains(r"'/tmp/a b/it'\''s `x` $(y);z.sh'"), "got {c}");
+        // 命令里只允许出现两次单引号开头（-c 脚本 + 脚本路径），没有多余未闭合引号
+        assert_eq!(c.matches("exec sh -c '").count(), 1, "got {c}");
+    }
+
+    #[test]
+    fn pane_command_sets_remain_on_exit_before_exec() {
+        let c = launch_pane_command("/x/s.sh");
+        let set_pos = c
+            .find("remain-on-exit on")
+            .expect("must set remain-on-exit");
+        let exec_pos = c.find("exec \"$0\"").expect("must exec script");
+        assert!(set_pos < exec_pos, "remain-on-exit 必须先于启动脚本：{c}");
     }
 }

@@ -399,13 +399,45 @@ pub fn render_script_env(
         }
     }
     s.push_str(&format!("cd {} || exit 1\n", sh_quote(dir)));
-    let mut cmd = format!("exec {}", sh_quote(launcher_cmd));
+    // 启动器命令行：命令本身也过 sh_quote（用户可能在 [launchers] 里写了带空格的路径）。
+    let mut cmd = sh_quote(launcher_cmd);
     for a in &all_args {
         cmd.push(' ');
         cmd.push_str(&sh_quote(a));
     }
-    s.push_str(&cmd);
-    s.push('\n');
+    if cfg.launch.wrap_exit {
+        // 尾部兜底（`launch.wrap_exit = true`，默认）：启动器（Claude Code `/exit`、崩溃、
+        // Ctrl-C）退出后，pane 不能只剩一块 remain-on-exit 死画面让人不知道发生了什么。
+        //
+        // 结构：启动器是脚本的**子进程**（不加 exec），脚本拿 `$?`（真实退出码）后再 exec
+        // `_rescue`。为什么故意让 pane_pid 指向这个脚本 shell、而不是让启动器 `exec` 占位：
+        // - 启动器 `exec` 后它会变成 pane_pid，tmux 随后直接 executor/re-exec 兜底 shell，
+        //   `pane_dead_status` 与 `pane_current_command` 的语义都会被打乱；脚本 shell 当
+        //   pane_pid 时，退出码经 `exit "$va_code"` 原样透传（实测 tmux 3.4 可正确读到），
+        //   且 `_rescue` 运行期间 pane 仍存活（`pane_dead=0`），`_view` 内 watcher 在
+        //   那一瞬看到的是「活着的兜底进程」，不会误判成启动器还活着。
+        // - 包一层函数 `_va_wrap`：Ctrl-C/Ctrl-\ 打进 pane 的进程组时只中断最外层的
+        //   shell 循环，`va_code=130` 照样进入兜底（用户看到的不是一块空白死画面）。
+        // - `VIBE_ANCHOR_BIN` 是启动方每次重建脚本注入的绝对路径；缺失/失效时
+        //   `${VIBE_ANCHOR_BIN:-vibe-anchor}` 失败后按原码退出，不阻塞收尾。
+        s.push_str("_va_wrap() {\n");
+        s.push_str("  \"$@\"\n");
+        s.push_str("  va_code=$?\n");
+        s.push_str(&format!(
+            "  exec \"${{VIBE_ANCHOR_BIN:-vibe-anchor}}\" _rescue --session {} --dir {} --code \"$va_code\"\n",
+            sh_quote(session),
+            sh_quote(dir)
+        ));
+        s.push_str("}\n");
+        s.push_str("_va_wrap ");
+        s.push_str(&cmd);
+        s.push('\n');
+    } else {
+        // 旧行为（`[launch] wrap_exit = false`）：直接 exec 启动器，退出后只剩死画面。
+        s.push_str("exec ");
+        s.push_str(&cmd);
+        s.push('\n');
+    }
     s
 }
 
@@ -461,7 +493,7 @@ mod tests {
         // 续跑参数本身在 render_script 里由 resume_args_for_launcher 决定，这里验证映射与 fresh 行为。
         let r = |name: &str, cmd: &str| render_script(&cfg, "va-t-1", &dir, name, cmd, &[]);
         let s_unk = r("weird-cli", "weird-cli");
-        assert!(s_unk.contains("exec 'weird-cli'"), "{s_unk}");
+        assert!(s_unk.contains("_va_wrap 'weird-cli'"), "{s_unk}");
         assert!(!s_unk.contains("--continue"));
         let s_fresh = render_script(
             &cfg,
@@ -708,7 +740,7 @@ mod tests {
             "{s}"
         );
         assert!(
-            s.contains("exec 'cc-commandcode-003' '--dangerously-skip-permissions' '--resume' '8631d46e-57b5-4381-8b7f-c925b8673651' '--continue'"),
+            s.contains("_va_wrap 'cc-commandcode-003' '--dangerously-skip-permissions' '--resume' '8631d46e-57b5-4381-8b7f-c925b8673651' '--continue'"),
             "{s}"
         );
         assert!(!s.contains("export FOO_BAR=\n"), "非法变量名不应写入，{s}");
@@ -812,5 +844,83 @@ mod tests {
             unsafe { std::env::set_var("CLAUDE_CODE_AUTO_COMPACT_WINDOW", v) };
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 验收 #1（wrap 开）：脚本必须先**真正执行启动器**，再以它的退出码进 `_rescue`；
+    /// 启动器不是 pane_pid（是脚本 shell 的子进程），`_rescue` 是脚本尾部唯一的 exec。
+    #[test]
+    fn wrap_exit_template_runs_launcher_then_rescue() {
+        let cfg = Config::default(); // wrap_exit 默认 true
+        let tmp = std::env::temp_dir().join(format!("va-wrap-on-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let d = tmp.to_string_lossy().to_string();
+        let s = render_script(
+            &cfg,
+            "va-wrap-1",
+            &d,
+            "cc-opendesign-008",
+            "cc-opendesign-008",
+            &["--model".to_string(), "x".to_string()],
+        );
+        // 启动器行真的在：`_va_wrap '<launcher>' … '--model' 'x'`（默认配置还会注入
+        // `--dangerously-skip-permissions`，所以按「行首 + 参数子串」两段断言）。
+        assert!(
+            s.lines()
+                .any(|l| l.starts_with("_va_wrap 'cc-opendesign-008'")
+                    && l.ends_with("'--model' 'x'")),
+            "启动器行缺失或参数不对：\n{s}"
+        );
+        // 启动器没有被 exec：它必须是脚本 shell 的子进程（才能拿到真实 $? 写 tombstone）
+        assert!(
+            !s.contains("exec 'cc-opendesign-008'"),
+            "启动器不该被 exec 抢走 pane_pid：\n{s}"
+        );
+        // 尾部的 _rescue 兜底：会话名 + 目录 + 退出码变量
+        assert!(
+            s.contains("exec \"${VIBE_ANCHOR_BIN:-vibe-anchor}\" _rescue"),
+            "缺少 _rescue 兜底：\n{s}"
+        );
+        assert!(s.contains("--session 'va-wrap-1'"), "{s}");
+        assert!(s.contains(&format!("--dir '{d}'")), "{s}");
+        assert!(s.contains("--code \"$va_code\""), "退出码未透传：\n{s}");
+        // 只有一条 exec：`_rescue` 之后脚本不可能再跑别的（防有人往尾部追加命令）
+        assert_eq!(
+            s.lines()
+                .filter(|l| l.trim_start().starts_with("exec "))
+                .count(),
+            1,
+            "尾部只应有一个 exec（_rescue）：\n{s}"
+        );
+        // 旧模板的`先 exec 启动器再兜底`是坏的（启动器根本没执行）：整个脚本文本里
+        // 不许出现「启动器的 exec 行」
+        assert!(
+            !s.contains("exec 'cc-opendesign-008'"),
+            "老 bug（启动器被 _rescue 顶替）复发：\n{s}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// 验收 #1（wrap 关）：`[launch] wrap_exit = false` 恢复旧模板——直接 exec 启动器，
+    /// 没有 `_va_wrap`、没有任何 `_rescue` 痕迹（旧行为/旧脚本的 diff 必须保持零）。
+    #[test]
+    fn wrap_exit_off_restores_legacy_template() {
+        let mut cfg = Config::default();
+        cfg.launch.wrap_exit = false;
+        let tmp = std::env::temp_dir().join(format!("va-wrap-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let d = tmp.to_string_lossy().to_string();
+        let s = render_script(&cfg, "va-wrap-2", &d, "cc-agent-001", "cc-agent-001", &[]);
+        // 启动器实际命令行带上启动器自身的默认参数（config 里 launcher 定义），
+        // 这里只断言 `exec '<launcher>'` 开头与尾部换行。
+        assert!(
+            s.lines().any(|l| l.starts_with("exec 'cc-agent-001'")),
+            "{s}"
+        );
+        assert!(!s.contains("_rescue"), "关掉开关还有 _rescue：\n{s}");
+        assert!(!s.contains("_va_wrap"), "关掉开关还有包装函数：\n{s}");
+        assert!(!s.contains("va_code"), "关掉开关还有退出码变量：\n{s}");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

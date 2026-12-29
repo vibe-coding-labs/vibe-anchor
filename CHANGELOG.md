@@ -7,6 +7,24 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- `vibe-anchor switch <new-script>` (alias `sw`) is the one-command form of "switch
+  this session's launch script": `vc switch cc-opendesign-004` swaps the current directory's
+  session to 004, `--resume`s the same conversation and attaches; `vc switch <session>
+  --launcher <B>` targets a specific session. A target that is not a session but names a launcher
+  creates one in the current directory (same as `vc <script>`), and `--fresh` / `--resume-id` /
+  `--arg` / `--env` / `--attach` / `--no-attach` / `--dry-run` work as on `restart`. It reuses
+  `restart`'s in-place switching rather than a second code path. Bash completion covers the
+  subcommand, the options, and both session and launcher candidates for the first argument;
+  `tests/restart_e2e.sh` asserts the session-switch, current-directory, missing-launcher error,
+  `--dry-run` no-op, unknown-target error and new-session paths.
+- `vibe-anchor restart` now attaches right after the restart in an interactive terminal,
+  so switching launchers is one command (`vc restart <session> --launcher cc-opendesign-004`)
+  instead of `vck <session>` followed by `vc <script>`. `--attach` / `-a` forces the attach
+  from scripts and pipes, `--no-attach` keeps a restart that never enters the session even on a
+  TTY, and `--dry-run` prints the target launcher, the resumed session id and the attach decision
+  without touching tmux or the registry. `--json` never attaches and reports `"attached"`.
+  Bash completion covers the new flags; `tests/restart_e2e.sh` asserts the non-TTY default
+  (stays background), the `--json`/`--attach` combination and the `--dry-run` no-op.
 - Documentation-placement convention across the whole guidance surface (vibe-goal `git`-side counterpart): continuation/kickoff prompts, slash command, `help`, plan/implement phase requirements and the report/retro/review templates now state where deliverables go — process artifacts stay in `.vibe-anchor/goal/sessions/<session_id>/`, long-lived docs go to `docs/<category>/YYYY-MM-DD-<slug>.md` with a `docs/README.md` index line, and `docs/` root holds only the index. This repo now follows it: `docs/README.md` index added, `session-isolation.md` moved to `docs/audits/2026-12-29-session-isolation.md`.
 - Session-isolation audit and multi-CLI support analysis (`docs/audits/2026-12-29-session-isolation.md`): the per-session goal chain is verified end to end (identity source, directory, lock, lookup, legacy claim, with the tests that cover each link), the same question is answered for Codex CLI, Gemini CLI, Qwen Code, OpenCode and Cursor CLI/Aider, and the conclusion is a per-protocol-family plan instead of one-by-one adapters. Codex CLI 0.153.4 was probed live: hooks share Claude's payload shape, `decision: "block"` continues the turn, `SessionStart` `additionalContext` reaches the model, and `codex resume` keeps the same session id.
 - `vibe-anchor restart <target>` in-place launcher switching: `--launcher/-l <name|@alias|cmd|path>`
@@ -28,6 +46,16 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- **`vcs` is now the shortcut for `switch` instead of `send`.** `vcs <script>` swaps the
+  current directory's session to that launcher in place (session-first, launcher-second:
+  `vcs <session>` needs `--launcher <script>`, `vcs <unknown>` fails like `vc switch`),
+  resumes the same conversation and attaches — the one-command form of "start the session
+  with another `cc-*` script and keep the dialogue". The old `send` behavior is still
+  available as `vc s` / `vibe-anchor send` (and the full `send` subcommand is unchanged);
+  only the `vcs` argv0 mapping, the completion entry and the docs moved. Bash completion
+  offers both session and launcher candidates for `vcs`, and `tests/restart_e2e.sh`
+  exercises the real argv0 path (switch in place, missing-launcher error, unknown target,
+  and that `vcs` and `vc switch` produce identical output).
 - Split the goal engine into the standalone [`vibe-goal`](https://github.com/vibe-coding-labs/vibe-goal)
   repository/binary (private during the split test). `vibe-anchor` no longer
   embeds the engine: `vibe-anchor goal …` delegates all arguments and the exit

@@ -125,28 +125,68 @@ pub fn short_slug_for_dir(dir: &str) -> String {
 }
 
 /// 某个托管会话对应的 Claude Code session_id（UUID）。
-/// 读取路径：/proc/<pane_pid>/fd 里指向 .../<uuid>/ 的目录/文件（claude 打开的任务/输出目录带 UUID）。
+/// 读取路径：/proc/<pid>/fd 里指向 .../<uuid>/ 的目录/文件（claude 打开的任务/输出目录带 UUID）。
+/// 扫的是「pid 本身 + 子孙（最多两层）」：`wrap_exit` 模板下 pane_pid 是启动脚本的外层
+/// shell、启动器是它的子进程，只看 pane_pid 的 fd 拿不到 claude 打开的 UUID。
+/// 收敛规则：某 uuid 出现 ≥2 次、或整棵树只出现一种 uuid → 它就是本会话的 sid；
+/// 多个不同 uuid 且都只出现 1 次 → 不猜（None）。
 /// 拿不到就返回 None，不影响其他匹配方式。
 pub fn proc_session_id(pane_pid: u32) -> Option<String> {
     if pane_pid == 0 {
         return None;
     }
-    let fd_dir = PathBuf::from(format!("/proc/{pane_pid}/fd"));
-    let rd = std::fs::read_dir(&fd_dir).ok()?;
-    let mut found: Option<String> = None;
-    for ent in rd.flatten() {
-        let link = match std::fs::read_link(ent.path()) {
-            Ok(t) => t.to_string_lossy().into_owned(),
-            Err(_) => continue,
+    let mut pids: Vec<u32> = vec![pane_pid];
+    // /proc/<pid>/task/<pid>/children 是普通文件（一行空格分隔的 pid），不是目录
+    let read_children = |p: u32| -> Vec<u32> {
+        std::fs::read_to_string(format!("/proc/{p}/task/{p}/children"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|s| s.parse::<u32>().ok())
+            .collect()
+    };
+    pids.extend(read_children(pane_pid));
+    // 第一层子进程的子孙（bash 包装/脚本里再 exec 出来的新进程会多一层）
+    let first_layer: Vec<u32> = pids.iter().copied().filter(|p| *p != pane_pid).collect();
+    for p in first_layer {
+        let kids = read_children(p);
+        pids.extend(kids);
+    }
+    let mut hits: Vec<String> = Vec::new();
+    for p in pids {
+        let Ok(rd) = std::fs::read_dir(format!("/proc/{p}/fd")) else {
+            continue;
         };
-        if let Some(u) = uuid_in_path(&link) {
-            match &found {
-                Some(prev) if prev != &u => return None, // 多个不同 UUID 不猜
-                _ => found = Some(u),
+        for ent in rd.flatten() {
+            let Ok(link) = std::fs::read_link(ent.path()) else {
+                continue;
+            };
+            if let Some(u) = uuid_in_path(&link.to_string_lossy()) {
+                hits.push(u);
             }
         }
     }
-    found
+    if hits.is_empty() {
+        return None;
+    }
+    // 按出现次数取最高者；并列第一且不是同一种 → 不猜
+    let best = hits
+        .iter()
+        .map(|u| hits.iter().filter(|x| x == &u).count())
+        .max()
+        .unwrap_or(0);
+    let mut top: Vec<&String> = hits
+        .iter()
+        .filter(|u| hits.iter().filter(|x| x == u).count() == best)
+        .collect();
+    top.dedup();
+    top.sort();
+    top.dedup();
+    if top.len() != 1 {
+        // 多个不同 uuid 且出现次数并列：若都只出现 1 次则不猜；
+        // 若并列 >1 次（同一启动器确实打开了多个 uuid 目录）同样不猜。
+        return None;
+    }
+    Some(top[0].clone())
 }
 
 /// 从任意路径字符串里提取第一个 UUID（8-4-4-4-12 十六进制）。

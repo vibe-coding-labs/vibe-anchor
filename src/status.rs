@@ -227,9 +227,19 @@ pub fn classify(pane: &PaneInfo, screen: &str) -> Status {
         .to_string();
 
     if pane.pane_dead {
-        let detail = match pane.dead_status {
-            Some(c) => format!("进程已退出（退出码 {c}）"),
-            None => "进程已退出".into(),
+        // 有 `_rescue` 写下的 @va_launcher_exit 时优先用它：tmux 的 pane_dead_status
+        // 只有 0..255 且不区分「正常 /exit」和「崩溃」，而 tombstone 是最权威的死因。
+        let detail = if let Some(c) = pane.va_launcher_exit {
+            if c == 0 {
+                "启动器正常退出（/exit）· vc reopen 可重开".into()
+            } else {
+                format!("启动器异常退出（退出码 {c}）· vc reopen 可重开")
+            }
+        } else {
+            match pane.dead_status {
+                Some(c) => format!("进程已退出（退出码 {c}）"),
+                None => "进程已退出".into(),
+            }
         };
         return Status {
             state: State::Dead,
@@ -402,6 +412,32 @@ mod tests {
         let st = classify(&p, "");
         assert_eq!(st.state, State::Dead);
         assert!(st.detail.contains('1'));
+    }
+
+    #[test]
+    fn dead_uses_rescue_tombstone() {
+        // `_rescue` 写下 @va_launcher_exit 后：dead 的 detail 变成人类可读的死因，
+        // 并明确指出重开入口（`vc l` 里直接能看到）。
+        let mut p = pane();
+        p.pane_dead = true;
+        p.dead_status = Some(0);
+        p.va_launcher_exit = Some(0);
+        p.va_launcher_rescued = true;
+        let st = classify(&p, "");
+        assert_eq!(st.state, State::Dead);
+        assert!(st.detail.contains("/exit"), "{}", st.detail);
+        assert!(st.detail.contains("vc reopen"), "{}", st.detail);
+        // 非零退出码：异常退出也带原因与重开入口
+        let mut q = pane();
+        q.pane_dead = true;
+        q.dead_status = Some(7);
+        q.va_launcher_exit = Some(7);
+        let st2 = classify(&q, "");
+        assert!(
+            st2.detail.contains('7') && st2.detail.contains("异常"),
+            "{}",
+            st2.detail
+        );
     }
 
     #[test]
