@@ -35,6 +35,12 @@ if ! command -v script >/dev/null 2>&1; then
   echo "SKIP: 没有 script（util-linux）"
   exit 0
 fi
+# script 要在真实的 pty 上跑（tmux/ensure 要看 client tty 才会判定「用户卡在死画面」）。
+# CI / 无终端环境默认 TERM=dumb，tmux 在这种终端上不会成为「真客户端」；脚本自己挑一个
+# 有 terminfo 的 xterm 系 TERM，避免依赖宿主的 TERM 设置。
+for want in xterm-256color xterm screen-256color; do
+  if infocmp "$want" >/dev/null 2>&1; then TERM="$want"; export TERM; break; fi
+done
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/va-rescue-e2e.XXXXXX")"
 INNER="va-rescue-$$-$RANDOM"
