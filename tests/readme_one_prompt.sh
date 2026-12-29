@@ -53,7 +53,7 @@ check_readme() {
   local head_line first_line
 
   if [ ! -f "$file" ]; then
-    no "$label：文件不存在"
+    no "${label}：文件不存在"
     return
   fi
 
@@ -61,23 +61,23 @@ check_readme() {
   first_line=$(line_of "$file" "$first_section")
 
   if [ -z "$head_line" ]; then
-    no "$label：找不到提示词标题「$heading」"
+    no "${label}：找不到提示词标题「${heading}」"
     return
   fi
-  ok "$label：提示词标题出现在第 $head_line 行"
+  ok "${label}：提示词标题出现在第 $head_line 行"
 
   if [ "$head_line" -gt "$TOP_LINES" ]; then
-    no "$label：提示词标题在第 $head_line 行，超出顶部 $TOP_LINES 行"
+    no "${label}：提示词标题在第 $head_line 行，超出顶部 $TOP_LINES 行"
   else
-    ok "$label：提示词标题在顶部 $TOP_LINES 行以内"
+    ok "${label}：提示词标题在顶部 $TOP_LINES 行以内"
   fi
 
   if [ -z "$first_line" ]; then
-    no "$label：找不到正文首节「$first_section」"
+    no "${label}：找不到正文首节「${first_section}」"
   elif [ "$head_line" -lt "$first_line" ]; then
-    ok "$label：提示词排在正文首节「$first_section」（第 $first_line 行）之前"
+    ok "${label}：提示词排在正文首节「${first_section}」（第 $first_line 行）之前"
   else
-    no "$label：提示词（第 $head_line 行）没有排在正文首节（第 $first_line 行）之前"
+    no "${label}：提示词（第 $head_line 行）没有排在正文首节（第 $first_line 行）之前"
   fi
 
   # 顶部窗口内必须出现一段 fenced text 代码块，且内容含三要素。
@@ -85,9 +85,9 @@ check_readme() {
   window=$(window_of "$file" "$TOP_LINES")
 
   if has_line "$window" '```text'; then
-    ok "$label：顶部窗口内有 \`\`\`text 代码块"
+    ok "${label}：顶部窗口内有 \`\`\`text 代码块"
   else
-    no "$label：顶部窗口内没有 \`\`\`text 代码块"
+    no "${label}：顶部窗口内没有 \`\`\`text 代码块"
   fi
 
   local needle
@@ -98,9 +98,9 @@ check_readme() {
     'vibe-anchor --version' \
     'vibe-anchor doctor'; do
     if contains "$window" "$needle"; then
-      ok "$label：提示词含「$needle」"
+      ok "${label}：提示词含「${needle}」"
     else
-      no "$label：提示词缺少「$needle」"
+      no "${label}：提示词缺少「${needle}」"
     fi
   done
 
@@ -108,9 +108,9 @@ check_readme() {
   body=$(body_of "$file" "$first_line")
   for needle in 'install.sh' 'vibe-anchor install'; do
     if contains "$body" "$needle"; then
-      ok "$label：正文仍保留手动安装说明（含「$needle」）"
+      ok "${label}：正文仍保留手动安装说明（含「${needle}」）"
     else
-      no "$label：正文安装说明被删掉了（缺少「$needle」）"
+      no "${label}：正文安装说明被删掉了（缺少「${needle}」）"
     fi
   done
 }
