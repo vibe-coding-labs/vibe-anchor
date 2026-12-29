@@ -26,7 +26,9 @@ jobs:
           - os: ubuntu-latest
             target: aarch64-unknown-linux-gnu
             cross: true
-          - os: macos-latest
+          # aarch64-apple-darwin 交叉编译自 intel 池：Apple SDK 自带 arm64 切片，
+          # 真正编译没问题，而 macOS arm64 hosted runner 排队/获取超时是常态。
+          - os: macos-15-intel
             target: aarch64-apple-darwin
             cross: false
           - os: macos-15-intel
