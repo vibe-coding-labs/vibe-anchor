@@ -17,6 +17,59 @@ va up --version v0.2.0 --force   # 指定版本 / 强制重装
 va up --dry-run --json           # 只看计划，机器可读
 ```
 
+## 自动更新（默认开启）
+
+`vibe-anchor` 自己会定时检查 GitHub Releases 并自更新，**默认开启**。
+
+```toml
+# ~/.config/vibe-anchor/config.toml
+[update]
+enabled = true        # 总开关（默认 true）
+interval_hours = 24   # 两次检查的最小间隔（默认 24；0 = 不做定时检查）
+auto_install = true   # 发现新版本直接安装（默认 true；false = 只提示，跑 `vc up`）
+```
+
+实现要点：
+
+- **不在命令路径上等网络**：每次 CLI 启动先读 `<state>/update-check.json`，只有「到期」且
+  没有正在跑的 tick 时才派生后台 `vc _tick`（stdin/stdout/stderr 全部丢弃、带
+  `VIBE_ANCHOR_INTERNAL=1` 防递归）；未到期 / 开关关闭零 IO。
+- **统一入口 `_tick`**：CLI 后台进程与 systemd `vibe-anchor-update.timer` 都调它。它先抢
+  `<state>/update-tick.lock`（O_EXCL，10 分钟过期可回收），抢到锁后**再判一次**是否到期，
+  避免并发请求；检查结果写 `update-check.json`（先写 `.tmp` 再 rename，读到半截 JSON 视为
+  「从未检查」）。
+- **失败不破坏**：网络/API 失败只落一条带 `error` 的状态与 `auto-update-check` 事件，**同样
+  按间隔节流**（网络故障时不会每分钟重试）；从不动二进制，`_tick` 永远退出 0，不会让 timer
+  单元变成 failed。
+- **自动安装复用 update 流程**：发现新版本且 `auto_install=true` 时调用
+  `update::run(version=<最新 tag>, force=true)`，即 SHA256SUMS 校验、`.prev` 备份、
+  `--version` 自检失败回滚，全部沿用 `update` 子命令。
+- **systemd**：`vibe-anchor install --systemd` 在自动更新开启时写
+  `vibe-anchor-update.service`（`ExecStart=<当前可选执行文件> _tick`）与
+  `vibe-anchor-update.timer`（`OnUnitActiveSec=interval_hours*3600s`）并
+  `enable --now`；关闭开关则不写、并删除旧单元、`disable --now`。
+- **可观测**：`vc config` 输出含 `[update]` 段（`enabled`/`interval_hours`/`auto_install` 与上次
+  检查时间）；`vc doctor` 显示 `auto-update` 行（开关、间隔、上次结果或失败原因）。
+
+环境变量（优先级高于配置文件）：
+
+| 变量 | 作用 |
+|------|------|
+| `VIBE_ANCHOR_AUTO_UPDATE=0\|off\|false\|no\|disable` | 临时关闭自动更新 |
+| `VIBE_ANCHOR_AUTO_UPDATE=1\|on\|true\|yes\|force` | 强制开启（即使配置写了 false） |
+| `VIBE_ANCHOR_UPDATE_INTERVAL_HOURS=N` | 覆盖检查间隔（小时） |
+
+手动验证（不污染真实安装）：
+
+```bash
+# 只看检查结果，输出 checked/current/latest/update_available
+VIBE_ANCHOR_STATE_DIR=/tmp/va-state va _tick --json
+# 关闭开关：零请求、不写状态文件
+VIBE_ANCHOR_AUTO_UPDATE=0 VIBE_ANCHOR_STATE_DIR=/tmp/va-state va _tick --json
+# 真实 GitHub 只读检查（不下载不替换）
+va update --check --json
+```
+
 ## 流程
 
 1. **查最新版本**：`GET https://api.github.com/repos/vibe-coding-labs/vibe-anchor/releases/latest`
@@ -60,8 +113,14 @@ va up --dry-run --json           # 只看计划，机器可读
   下载+替换后 `--version` 变为 9.9.9 且 `.prev` 保留旧版本、假 `install` 被调用；坏校验和
   中止且二进制仍是 9.9.9；API 不可达与资产 404 报错且二进制不变；`VIBE_ANCHOR_BASE_URL`
   别名生效、`--dry-run` URL 正确。
-- **CI**：`.github/workflows/ci.yml` 在 Linux 上跑 `tests/update_e2e.sh` 与
-  `tests/rescue_e2e.sh`。
+- **自动更新 e2e** `tests/auto_update_e2e.sh`：本地 `127.0.0.1` 假 release + 记录每个 GET
+  的静态服务，直接驱动 `_tick`。断言：首次 tick 请求 API 并自动安装到 9.9.9（`.prev` 为原
+  0.2.0、状态 `checked:true`）；紧接着再 tick 0 请求、`checked:false`；`VIBE_ANCHOR_AUTO_UPDATE=0`
+  0 请求且不写状态、二进制不变；API 不可达时退出 0、状态带 `error`、二进制不变、且失败同样
+  节流；`auto_install=false` 只提示不替换。
+- **真实链路**：`va update --check --json` 实测 `current/latest` 与退出码（已最新 0、有新版本 2）。
+- **CI**：`.github/workflows/ci.yml` 在 Linux 上跑 `tests/update_e2e.sh`、
+  `tests/auto_update_e2e.sh`、`tests/rescue_e2e.sh` 等。
 
 ## 边界与已知限制
 

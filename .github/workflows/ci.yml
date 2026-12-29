@@ -72,6 +72,10 @@ jobs:
         if: runner.os == 'Linux'
         run: bash tests/update_e2e.sh ./target/release/vibe-anchor
 
+      - name: Auto-update e2e test (background tick over 127.0.0.1)
+        if: runner.os == 'Linux'
+        run: bash tests/auto_update_e2e.sh ./target/release/vibe-anchor
+
       - name: README one-prompt placement check
         run: bash tests/readme_one_prompt.sh
 

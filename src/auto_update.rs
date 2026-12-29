@@ -1,0 +1,462 @@
+//! 自动更新的「调度层」：开关判定、按间隔缓存、后台 tick 与自动安装。
+//!
+//! 真正的下载/校验/替换在 `update.rs`（`vibe-anchor update` 子命令），
+//! 这里只负责决定「现在该不该去 GitHub 看一下」，并复用同一套检查与安装逻辑。
+//!
+//! 设计约束：
+//! - **默认开启**：`[update].enabled` 默认 true，连 GitHub Releases 检测新版本；
+//! - **不阻塞**：CLI 启动时的检查只做「到期就后台拉起 `vc _tick`」，绝不在用户命令路径上
+//!   等网络；真正的请求跑在独立子进程里（systemd update.timer 每分钟也会调它）；
+//! - **按间隔节流**：检查结果写 `<state>/update-check.json`，未到 `interval_hours` 不发请求；
+//! - **失败不破坏**：网络失败只记一条带 error 的状态与事件，不删旧状态、不换二进制；
+//!   自动安装复用 `update::run`（SHA256 校验 + `.prev` 备份 + `--version` 自检回滚）。
+//!
+//! 环境变量（优先级高于配置文件）：
+//!   VIBE_ANCHOR_AUTO_UPDATE=0|off|false|no        关闭自动更新
+//!   VIBE_ANCHOR_AUTO_UPDATE=1|on|true|yes|force   强制开启（即使配置写了 false）
+//!   VIBE_ANCHOR_UPDATE_INTERVAL_HOURS=N           覆盖检查间隔
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde_json::{Value, json};
+
+use crate::config::UpdateConfig;
+use crate::events;
+use crate::launch::state_dir;
+use crate::util::now_secs;
+
+pub const CHECK_FILE: &str = "update-check.json";
+pub const LOCK_FILE: &str = "update-tick.lock";
+/// 锁的过期时间：持锁进程崩溃不会永久卡住后续检查。
+const LOCK_STALE_SECS: i64 = 600;
+
+fn env_flag(names: &[&str]) -> Option<String> {
+    for n in names {
+        if let Ok(v) = std::env::var(n) {
+            let v = v.trim().to_ascii_lowercase();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// `VIBE_ANCHOR_AUTO_UPDATE` 的解析：显式关 → Some(false)，显式开 → Some(true)，未设 → None。
+pub fn env_override() -> Option<bool> {
+    let raw = env_flag(&["VIBE_ANCHOR_AUTO_UPDATE"])?;
+    match raw.as_str() {
+        "0" | "off" | "false" | "no" | "disable" | "disabled" => Some(false),
+        "1" | "on" | "true" | "yes" | "enable" | "enabled" | "force" => Some(true),
+        _ => None,
+    }
+}
+
+/// 最终生效的开关：环境变量显式设置优先，否则取配置（默认 true）。
+pub fn is_enabled(cfg: &UpdateConfig) -> bool {
+    env_override().unwrap_or(cfg.enabled)
+}
+
+/// 最终生效的检查间隔小时数：`VIBE_ANCHOR_UPDATE_INTERVAL_HOURS` 优先。
+pub fn interval_hours(cfg: &UpdateConfig) -> u64 {
+    env_flag(&["VIBE_ANCHOR_UPDATE_INTERVAL_HOURS"])
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(cfg.interval_hours)
+}
+
+pub fn check_path() -> PathBuf {
+    state_dir().join(CHECK_FILE)
+}
+
+/// 上次检查的落盘内容。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckState {
+    pub last_check: i64,
+    pub current: String,
+    pub latest: String,
+    pub update_available: bool,
+    pub latest_url: String,
+    /// 上次检查的失败信息（非空表示上次失败了）
+    pub error: String,
+    /// 上一次 tick 是否真的请求了 GitHub（false = 未到期/刚检查过）
+    pub checked: bool,
+}
+
+impl CheckState {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "last_check": self.last_check,
+            "current": self.current,
+            "latest": self.latest,
+            "update_available": self.update_available,
+            "latest_url": self.latest_url,
+            "error": self.error,
+            "checked": self.checked,
+        })
+    }
+
+    pub fn from_json(v: &Value) -> Option<Self> {
+        let last_check = v.get("last_check")?.as_i64()?;
+        let current = v.get("current")?.as_str()?.to_string();
+        let latest = v.get("latest")?.as_str()?.to_string();
+        let update_available = v
+            .get("update_available")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(false);
+        let latest_url = v
+            .get("latest_url")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let error = v
+            .get("error")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string();
+        let checked = v.get("checked").and_then(|x| x.as_bool()).unwrap_or(true);
+        Some(CheckState {
+            last_check,
+            current,
+            latest,
+            update_available,
+            latest_url,
+            error,
+            checked,
+        })
+    }
+}
+
+/// 读上次检查状态：文件缺失/损坏都视为「从未检查」（不会因此阻断 tick）。
+pub fn read_state(path: &Path) -> Option<CheckState> {
+    let text = fs::read_to_string(path).ok()?;
+    let v: Value = serde_json::from_str(&text).ok()?;
+    CheckState::from_json(&v)
+}
+
+/// 原子写状态：先写 `<file>.tmp` 再 rename，避免半截 JSON 被下次读到。
+pub fn write_state(path: &Path, st: &CheckState) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建状态目录失败 {}：{e}", parent.display()))?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, st.to_json().to_string())
+        .map_err(|e| format!("写入 {} 失败：{e}", tmp.display()))?;
+    fs::rename(&tmp, path).map_err(|e| format!("替换 {} 失败：{e}", path.display()))
+}
+
+/// 是否已到检查时间。规则：
+/// - 从未检查过 → 立即检查；
+/// - 有上次记录（无论成败；失败同样节流，避免网络故障时狂试）→ 距离上次 ≥ interval 小时；
+/// - `interval_hours = 0` 表示关闭定时检查（永不 due）。
+pub fn is_due(prev: Option<&CheckState>, interval: u64, now: i64) -> bool {
+    if interval == 0 {
+        return false;
+    }
+    let Some(st) = prev else {
+        return true;
+    };
+    let age = now.saturating_sub(st.last_check);
+    age >= (interval as i64).saturating_mul(3600)
+}
+
+/// tick 互斥锁：并发命令 / 定时器同时到期时，只让一个真的去请求 GitHub。
+/// 返回 `Some(guard)` 表示拿到锁；`None` 表示别的进程正在跑。
+pub struct TickLock {
+    path: PathBuf,
+}
+
+impl TickLock {
+    pub fn acquire(path: &Path) -> Option<TickLock> {
+        let now = now_secs();
+        // 过期锁（崩溃残留）直接删掉；10 分钟远超一次检查的耗时。
+        if let Ok(meta) = fs::metadata(path)
+            && let Ok(mtime) = meta.modified()
+        {
+            let age = mtime.elapsed().map(|d| d.as_secs() as i64).unwrap_or(0);
+            if age > LOCK_STALE_SECS {
+                let _ = fs::remove_file(path);
+            }
+        }
+        // create_new 是原子 O_EXCL：多个进程同时到达只有一个成功。
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "{now}");
+                Some(TickLock {
+                    path: path.to_path_buf(),
+                })
+            }
+            Err(_) => None,
+        }
+    }
+}
+
+impl Drop for TickLock {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+/// 检查结果（`update::check_latest` 的语义化摘要）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProbeOutcome {
+    pub current: String,
+    pub latest: String,
+    pub update_available: bool,
+    pub latest_url: String,
+}
+
+/// 调 GitHub Releases 检查是否有新版本（只读，不下载）。
+///
+/// 走 `update` 模块的纯检查函数而不是再起一个 `update` 子进程：
+/// 子进程启动又会触发自动更新检查，形成递归。
+pub fn probe() -> Result<ProbeOutcome, String> {
+    crate::update::check_latest().map(|o| ProbeOutcome {
+        current: o.current,
+        latest: o.latest,
+        update_available: o.update_available,
+        latest_url: o.asset_url,
+    })
+}
+
+/// 一次真正的 tick（`vc _tick` 调这里）：取锁 → 到期才请求 → 落状态 →（可选）自动安装。
+///
+/// 返回 `true` 表示确实发了请求（e2e/单测用它断言「未到期不发请求」）。
+/// 任何失败都吞掉并记事件：tick 是后台节流器，不能把 timer 单元弄成 failed。
+pub fn tick(cfg: &UpdateConfig) -> bool {
+    if !is_enabled(cfg) {
+        return false;
+    }
+    let interval = interval_hours(cfg);
+    let path = check_path();
+    let prev = read_state(&path);
+    let now = now_secs();
+    if !is_due(prev.as_ref(), interval, now) {
+        return false;
+    }
+    let lock_path = state_dir().join(LOCK_FILE);
+    let Some(_lock) = TickLock::acquire(&lock_path) else {
+        return false;
+    };
+    // 抢锁后再判一次：另一次 tick 可能刚写完状态。
+    let prev = read_state(&path);
+    if !is_due(prev.as_ref(), interval, now_secs()) {
+        return false;
+    }
+
+    let st = match probe() {
+        Ok(p) => CheckState {
+            last_check: now_secs(),
+            current: p.current,
+            latest: p.latest.clone(),
+            update_available: p.update_available,
+            latest_url: p.latest_url,
+            error: String::new(),
+            checked: false,
+        },
+        Err(e) => CheckState {
+            last_check: now_secs(),
+            current: env!("CARGO_PKG_VERSION").to_string(),
+            latest: String::new(),
+            update_available: false,
+            latest_url: String::new(),
+            error: e,
+            checked: false,
+        },
+    };
+    record(&st, true);
+    let ok = st.error.is_empty();
+    if ok && st.update_available && cfg.auto_install {
+        // 复用完整 update 流程：SHA256 校验、.prev 备份、--version 自检回滚。
+        // 用 --version 指定刚查到的 tag，省一次 API 请求，也避免检查与安装之间版本漂移。
+        // force=true：检查与安装之间安装目录可能已被用户手动换过版本，
+        // 对同一目标重复替换是幂等的（SHA256 仍会校验），不能因为「已是最新」就跳过自动安装。
+        let opts = crate::update::UpdateOptions {
+            version: Some(st.latest.clone()),
+            force: true,
+            ..Default::default()
+        };
+        match crate::update::run(&opts) {
+            Ok(_) => events::log(
+                "auto-update-install",
+                "",
+                &format!("已自动更新到 {}", st.latest),
+            ),
+            Err(e) => {
+                events::log("auto-update-install", "", &format!("自动更新失败：{e}"));
+                eprintln!("自动更新失败：{e}");
+            }
+        }
+    } else if ok && st.update_available {
+        println!(
+            "自动更新：发现新版本 {}（已关闭自动安装，运行 `vc up` 更新）",
+            st.latest
+        );
+    } else if !ok {
+        eprintln!("自动更新检查失败：{}", st.error);
+    }
+    true
+}
+
+/// 落盘 + 记事件（tick 与显式 `_tick` 共用）。
+pub fn record(st: &CheckState, checked: bool) {
+    let final_state = CheckState {
+        checked,
+        ..st.clone()
+    };
+    let _ = write_state(&check_path(), &final_state);
+    let st = &final_state;
+    events::log_with(
+        "auto-update-check",
+        "",
+        &format!(
+            "ok={} checked={} latest={} update_available={}",
+            st.error.is_empty(),
+            checked,
+            st.latest,
+            st.update_available
+        ),
+        json!({
+            "ok": st.error.is_empty(),
+            "checked": checked,
+            "current": st.current,
+            "latest": st.latest,
+            "update_available": st.update_available,
+            "error": st.error,
+        }),
+    );
+}
+
+/// CLI 启动时调：到期就拉起**独立后台** `vc _tick`，不在用户命令路径上等网络。
+/// 未到期 / 开关关闭 / 平台不支持 / 已有 tick 在跑都直接返回，不做任何 IO。
+pub fn spawn_background_if_due(cfg: &UpdateConfig) {
+    if !is_enabled(cfg) {
+        return;
+    }
+    // 只读一次状态文件判断是否到期：未到期就不派生进程（每 ~24h 才起一次）。
+    let prev = read_state(&check_path());
+    if !is_due(prev.as_ref(), interval_hours(cfg), now_secs()) {
+        return;
+    }
+    // 后台 tick 自己会抢锁；这里先探测一次锁，有 tick 在跑就不再派生，
+    // 避免并发（如脚本里连调多个 vc）拉起一串重复进程。
+    let lock_path = state_dir().join(LOCK_FILE);
+    if lock_path.exists() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    // 子进程输出丢弃：它是后台节流器，不能污染用户当前命令的 stdout。
+    cmd.arg("_tick")
+        .env(crate::INTERNAL_ENV, "1")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let _ = cmd.spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn st(last: i64, err: &str) -> CheckState {
+        CheckState {
+            last_check: last,
+            current: "0.2.0".into(),
+            latest: "v0.3.0".into(),
+            update_available: true,
+            latest_url: "http://x/y.tar.gz".into(),
+            error: err.into(),
+            checked: true,
+        }
+    }
+
+    /// 开关：默认开、显式关两条路径。
+    #[test]
+    fn enabled_defaults_on() {
+        assert!(is_enabled(&UpdateConfig::default()), "默认必须开启自动更新");
+        assert!(!is_enabled(&UpdateConfig {
+            enabled: false,
+            ..UpdateConfig::default()
+        }));
+    }
+
+    #[test]
+    fn is_due_respects_interval() {
+        let hour = 3600;
+        // 从未检查 → 立即
+        assert!(is_due(None, 24, 1_000_000));
+        // 刚检查过 → 不到期
+        assert!(!is_due(Some(&st(1_000_000, "")), 24, 1_000_000 + hour));
+        // 满 24 小时 → 到期
+        assert!(is_due(Some(&st(1_000_000, "")), 24, 1_000_000 + 24 * hour));
+        // 上次失败也节流（不会每 tick 重试）
+        assert!(!is_due(
+            Some(&st(1_000_000, "net down")),
+            1,
+            1_000_000 + 600
+        ));
+        assert!(is_due(
+            Some(&st(1_000_000, "net down")),
+            1,
+            1_000_000 + hour
+        ));
+        // interval=0 关闭定时检查
+        assert!(!is_due(None, 0, 1_000_000));
+    }
+
+    #[test]
+    fn state_roundtrips_and_corruption_is_ignored() {
+        let dir = std::env::temp_dir().join(format!("va-auf-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(CHECK_FILE);
+        let s = st(42, "");
+        write_state(&p, &s).unwrap();
+        assert_eq!(read_state(&p).unwrap(), s);
+        // 坏 JSON / 缺字段都视为从未检查
+        fs::write(&p, "{not json").unwrap();
+        assert_eq!(read_state(&p), None);
+        fs::write(&p, r#"{"last_check":1}"#).unwrap();
+        assert_eq!(read_state(&p), None);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_is_exclusive_and_stale_lock_is_reclaimed() {
+        let dir = std::env::temp_dir().join(format!("va-auf-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(LOCK_FILE);
+        let first = TickLock::acquire(&p).expect("首次拿锁");
+        assert!(TickLock::acquire(&p).is_none(), "同一时刻只允许一个 tick");
+        drop(first);
+        assert!(TickLock::acquire(&p).is_some(), "释放后可再次拿锁");
+        // 模拟崩溃残留的旧锁：超过 LOCK_STALE_SECS 应被回收
+        fs::write(&p, "1").unwrap();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(LOCK_STALE_SECS as u64 + 60);
+        filetime_set(&p, old);
+        assert!(TickLock::acquire(&p).is_some(), "过期锁应被回收后重新拿到");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 用 `touch -d` 设置 mtime（跨平台够用，测试环境总有 touch）。
+    fn filetime_set(p: &Path, t: std::time::SystemTime) {
+        let secs = t
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = std::process::Command::new("touch")
+            .args(["-d", &format!("@{secs}"), &p.to_string_lossy()])
+            .status();
+    }
+}

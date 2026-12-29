@@ -85,6 +85,29 @@ macOS x86_64/arm64），用 `SHA256SUMS` 校验，旧版本备份为 `vibe-ancho
 `VIBE_ANCHOR_API_URL`、`VIBE_ANCHOR_RELEASE_BASE_URL`、`VIBE_ANCHOR_BIN_PATH`、
 `VIBE_ANCHOR_GITHUB_TOKEN` 可覆盖默认值。
 
+### 自动更新（默认开启）
+
+vibe-anchor 在后台连接 GitHub Releases 检测新版本，并自动完成自更新。**默认开启**，不需要就关掉。
+
+```toml
+# ~/.config/vibe-anchor/config.toml
+[update]
+enabled = true        # 总开关
+interval_hours = 24   # 两次检查的最小间隔（0 = 不做定时检查）
+auto_install = true   # false = 只提示新版本，由你手动跑 `vc up`
+```
+
+- 命令行绝不等待网络：到期时只派生一个独立的 `vc _tick` 进程，由它按
+  `<state>/update-check.json` 节流（每个 `interval_hours` 最多一次请求；失败只记日志，
+  永远不会让你的命令失败）。
+- `vibe-anchor install --systemd` 会同时装 `vibe-anchor-update.timer`，周期就是
+  `interval_hours`；把 `enabled` 关掉会删除这两个单元并停掉 timer。
+- 随时关闭：配置里 `[update] enabled = false`，或单个 shell 里
+  `VIBE_ANCHOR_AUTO_UPDATE=0`（也可 `1/on/true/yes/force` 强制打开）；
+  `VIBE_ANCHOR_UPDATE_INTERVAL_HOURS=N` 覆盖间隔。
+- 自动安装复用 `update` 流程：`SHA256SUMS` 校验、备份 `vibe-anchor.prev`、新二进制跑不起来
+  自动回滚。`vc config` 与 `vc doctor` 能看到开关、间隔和上次检查结果。
+
 ### 从源码安装
 
 ```bash

@@ -140,6 +140,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::View(a)) => with_ctx(json, |ctx| cmd_view(ctx, a)),
         Some(Command::ViewCleanup(a)) => with_ctx(json, |ctx| cmd_view_cleanup(ctx, a)),
         Some(Command::Rescue(a)) => cmd_rescue(a),
+        Some(Command::Tick) => with_ctx(json, |ctx| cmd_tick(ctx)),
     }
 }
 
@@ -3913,9 +3914,19 @@ fn cmd_rename(ctx: &mut Ctx, args: RenameArgs) -> Result<i32, String> {
 // install / autostart / recover / doctor / config
 // ---------------------------------------------------------------------------
 
-fn cmd_install(_ctx: &mut Ctx, args: InstallArgs) -> Result<i32, String> {
-    let msgs = templates::install(args.link_aliases, args.shell_hook, args.systemd)?;
-    if _ctx.json {
+fn cmd_install(ctx: &mut Ctx, args: InstallArgs) -> Result<i32, String> {
+    // 自动更新开关从配置/环境变量解析后传进去：关了就只装 ensure.timer，
+    // 不再装/启用 update timer（否则用户在配置里关了，后台却还在查）。
+    let auto_update = crate::auto_update::is_enabled(&ctx.cfg.update);
+    let auto_update_interval = crate::auto_update::interval_hours(&ctx.cfg.update);
+    let msgs = templates::install_with(
+        args.link_aliases,
+        args.shell_hook,
+        args.systemd,
+        auto_update,
+        auto_update_interval,
+    )?;
+    if ctx.json {
         println!("{}", json!({"ok": true, "steps": msgs}));
     } else {
         for m in &msgs {
@@ -4271,6 +4282,39 @@ fn cmd_rescue(args: RescueArgs) -> i32 {
     // `pane_dead_status` 原样可见（修 T1 时用户报的就是 /exit 后「卡死」，
     // 一致语义才能让重启/准确保留退出码）。
     code
+}
+
+/// `_tick`：自动更新的显式入口（systemd update.timer 每分钟调它，按 interval 节流）。
+/// 无论开关关闭、未到期还是网络失败，都退出 0 —— 它只是节流器，不能因检查失败
+/// 让 timer 单元进入 failed 状态。到期且发现新版本时按配置自动安装。
+fn cmd_tick(ctx: &mut Ctx) -> Result<i32, String> {
+    let enabled = crate::auto_update::is_enabled(&ctx.cfg.update);
+    let interval = crate::auto_update::interval_hours(&ctx.cfg.update);
+    let checked = crate::auto_update::tick(&ctx.cfg.update);
+    if ctx.json {
+        let st = crate::auto_update::read_state(&crate::auto_update::check_path());
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "checked": checked,
+                "enabled": enabled,
+                "interval_hours": interval,
+                "current": st.as_ref().map(|s| s.current.clone()),
+                "latest": st.as_ref().map(|s| s.latest.clone()),
+                "update_available": st.as_ref().map(|s| s.update_available),
+            })
+        );
+    } else if checked {
+        match crate::auto_update::read_state(&crate::auto_update::check_path()) {
+            Some(s) if !s.error.is_empty() => eprintln!("vibe-anchor _tick：检查失败：{}", s.error),
+            Some(s) if s.update_available => {
+                println!("自动更新：最新版本 {}", s.latest)
+            }
+            _ => {}
+        }
+    }
+    Ok(0)
 }
 
 /// 一行式 status-line 提示（`display-message` 只能显示单行：会话名 + 退出码 + 重开入口）。
@@ -4745,6 +4789,31 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
         true,
         launch::state_dir().display().to_string(),
     ));
+    // 自动更新：开关、间隔、上次检查结果
+    let au_on = crate::auto_update::is_enabled(&ctx.cfg.update);
+    let au_interval = crate::auto_update::interval_hours(&ctx.cfg.update);
+    let au_last = crate::auto_update::read_state(&crate::auto_update::check_path());
+    let au_detail = if !au_on {
+        "已关闭（[update].enabled=false 或 VIBE_ANCHOR_AUTO_UPDATE=0）".to_string()
+    } else {
+        match au_last {
+            Some(s) if !s.error.is_empty() => {
+                format!("开启（每 {}h 检查；上次失败：{}）", au_interval, s.error)
+            }
+            Some(s) => format!(
+                "开启（每 {}h 检查；最新 {}；{}）",
+                au_interval,
+                if s.latest.is_empty() { "-" } else { &s.latest },
+                if s.update_available {
+                    "有新版本，运行 vc up"
+                } else {
+                    "已是最新"
+                }
+            ),
+            None => format!("开启（每 {}h 检查；尚未检查过）", au_interval),
+        }
+    };
+    lines.push(("auto-update".into(), au_on, au_detail));
     // 老版本只装过「恢复 mode」的 hook；新版还要在最后一个客户端离开时按会话恢复 goal，
     // 缺 human-detach 或未传 --session（旧版按目录、会误恢复同目录其他会话）都视为过期。
     let hook_cmd = ctx
@@ -4845,6 +4914,13 @@ fn cmd_config(ctx: &mut Ctx) -> Result<i32, String> {
                     "default": ctx.cfg.default,
                     "tmux": ctx.cfg.tmux,
                     "launchers": ctx.cfg.launchers,
+                    "update": {
+                        "enabled": crate::auto_update::is_enabled(&ctx.cfg.update),
+                        "interval_hours": crate::auto_update::interval_hours(&ctx.cfg.update),
+                        "auto_install": ctx.cfg.update.auto_install,
+                        "last_check": crate::auto_update::read_state(&crate::auto_update::check_path())
+                            .map(|s| s.to_json()),
+                    },
                 }
             })
         );
@@ -4883,6 +4959,12 @@ rows = {}
 # Claude 家族启动器注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW（上下文接近该 token 数自动 compact；0=关闭）
 auto_compact_window = {}
 
+[update]
+# 自动更新（默认开启）：连 GitHub Releases 检测新版本；VIBE_ANCHOR_AUTO_UPDATE=0 可关
+enabled = {}
+interval_hours = {}
+auto_install = {}
+
 [launchers]
 # 名字 = PATH 上的命令或绝对路径，可写 @别名 使用
 # my-fast = "cc-opencode"
@@ -4898,7 +4980,10 @@ auto_compact_window = {}
         cfg.tmux.socket,
         cfg.tmux.cols,
         cfg.tmux.rows,
-        cfg.limits.auto_compact_window
+        cfg.limits.auto_compact_window,
+        crate::auto_update::is_enabled(&cfg.update),
+        cfg.update.interval_hours,
+        cfg.update.auto_install
     )
 }
 

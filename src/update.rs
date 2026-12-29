@@ -485,6 +485,42 @@ fn tmp_dir() -> PathBuf {
     ))
 }
 
+/// `--check` 的只读检查结果（自动更新的 tick 也走这里，不经过子命令，避免递归）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckOutcome {
+    pub current: String,
+    pub latest: String,
+    pub tag: String,
+    pub update_available: bool,
+    pub asset: String,
+    pub asset_url: String,
+}
+
+/// 只读检查：拉 GitHub Releases 的 latest，比较版本。不下载、不替换。
+pub fn check_latest() -> Result<CheckOutcome, String> {
+    let repo = repo();
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let release = fetch_latest(&repo)?;
+    let latest = release.version().to_string();
+    let newer = cmp_versions(&latest, &current) == Ordering::Greater;
+    let triple = host_target()?;
+    let asset = asset_name(release.version(), &triple);
+    let base = release_base(
+        env_var(&["VIBE_ANCHOR_RELEASE_BASE_URL", "VIBE_ANCHOR_BASE_URL"]).as_deref(),
+        &repo,
+        &release.tag,
+    );
+    let asset_url = asset_url(&base, &asset);
+    Ok(CheckOutcome {
+        current,
+        latest,
+        tag: release.tag,
+        update_available: newer,
+        asset,
+        asset_url,
+    })
+}
+
 /// 入口：返回进程退出码。
 /// `--check`：已是最新 0、有新版本 2（便于脚本判断）、出错 1。
 pub fn run(opts: &UpdateOptions) -> Result<i32, String> {
@@ -655,6 +691,7 @@ fn install_into(dir: &Path, url: &str, asset: &str, target: &Path) -> Result<Pat
     // 判据用 `--version`（任何历史版本都有），不用只在新版里存在的新参数。
     let version = match Command::new(target)
         .arg("--version")
+        .env(crate::INTERNAL_ENV, "1")
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
@@ -673,7 +710,13 @@ fn install_into(dir: &Path, url: &str, asset: &str, target: &Path) -> Result<Pat
     };
     println!("新版本：{version}");
     println!("刷新软链 / 补全 / shell hook（vibe-anchor install）");
-    match Command::new(target).arg("install").output() {
+    // 子进程带 INTERNAL_ENV：否则 install 进程启动时的自动更新 tick 会再查一次，
+    // 刚更新完就发起网络请求既无意义又可能递归（update → install → tick）。
+    match Command::new(target)
+        .arg("install")
+        .env(crate::INTERNAL_ENV, "1")
+        .output()
+    {
         Ok(o) if o.status.success() => {
             let out = String::from_utf8_lossy(&o.stdout);
             for line in out.lines().filter(|l| !l.trim().is_empty()) {

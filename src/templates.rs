@@ -33,6 +33,34 @@ Unit=vibe-anchor-ensure.service
 WantedBy=timers.target
 "#;
 
+/// 自动更新 service：每分钟跑一次 `va _tick`，由后者按 `[update].interval_hours` 节流。
+/// 节流在程序里而不是 systemd 的 `OnUnitActiveSec`，是为了让 CLI 启动时的检查与
+/// 定时器共用同一份 `<state>/update-check.json`，不会各查一次。
+const UPDATE_SERVICE: &str = r#"[Unit]
+Description=vibe-anchor auto-update check (throttled by [update].interval_hours)
+After=default.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/va _tick
+Environment=PATH=%h/.local/bin:%h/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+"#;
+
+/// `%INTERVAL%` 由 `update_unit_files_with_interval` 按 `[update].interval_hours` 替换：
+/// timer 周期与程序内节流用同一份配置，避免「timer 每 60s 醒一次、程序里又判一遍」。
+const UPDATE_TIMER: &str = r#"[Unit]
+Description=vibe-anchor auto-update timer (period from [update].interval_hours)
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=%INTERVAL%s
+AccuracySec=30s
+Unit=vibe-anchor-update.service
+
+[Install]
+WantedBy=timers.target
+"#;
+
 const ATTACH_SERVICE: &str = r#"[Unit]
 Description=vibe-anchor attach %h %i (detached tmux client)
 After=default.target
@@ -155,10 +183,14 @@ fn write_file(path: &Path, content: &str) -> Result<(), String> {
     std::fs::write(path, content).map_err(|e| format!("写入失败 {}：{e}", path.display()))
 }
 
-pub fn install(
+/// 安装/刷新用户侧文件；`auto_update_enabled` 决定是否写入并启用 update timer，
+/// `auto_update_interval_hours` 决定 timer 周期（来自 `[update].interval_hours`）。
+pub fn install_with(
     link_aliases: bool,
     shell_hook: bool,
     install_systemd: bool,
+    auto_update_enabled: bool,
+    auto_update_interval_hours: u64,
 ) -> Result<Vec<String>, String> {
     let mut msg = Vec::new();
     let self_exe = std::env::current_exe().map_err(|e| format!("取当前可执行文件路径失败：{e}"))?;
@@ -245,7 +277,32 @@ pub fn install(
     }
 
     if install_systemd {
+        // 单元内容由纯函数生成（单测可直接断言「开→写、关→删」与单元里的命令/周期）。
         let unit_dir = PathBuf::from(home_dir()).join(".config/systemd/user");
+        let update_units = update_unit_files_with_interval(
+            &self_exe.display().to_string(),
+            auto_update_enabled,
+            auto_update_interval_hours,
+        );
+        for (name, content) in &update_units {
+            write_file(&unit_dir.join(name), content)?;
+        }
+        if !update_units.is_empty() {
+            msg.push(format!(
+                "写入 {} 下的 update service/timer（自动更新已开启）",
+                unit_dir.display()
+            ));
+        }
+        let update_on = auto_update_enabled;
+        if !update_on {
+            for name in ["vibe-anchor-update.service", "vibe-anchor-update.timer"] {
+                let p = unit_dir.join(name);
+                if p.exists() {
+                    let _ = std::fs::remove_file(&p);
+                    msg.push(format!("移除 {name}（自动更新已关闭）"));
+                }
+            }
+        }
         let svc = ENSURE_SERVICE.replace("%h/.local/bin/va", &self_exe.display().to_string());
         write_file(&unit_dir.join("vibe-anchor-ensure.service"), &svc)?;
         write_file(&unit_dir.join("vibe-anchor-ensure.timer"), ENSURE_TIMER)?;
@@ -264,8 +321,63 @@ pub fn install(
             Ok(s) => msg.push(format!("启用 systemd timer 失败（退出码 {:?}），可手动执行：systemctl --user enable --now vibe-anchor-ensure.timer", s.code())),
             Err(e) => msg.push(format!("systemctl 不可用（{e}），跳过启用；请手动执行 systemctl --user enable --now vibe-anchor-ensure.timer")),
         }
+        if update_on {
+            match Command::new("systemctl")
+                .args(["--user", "enable", "--now", "vibe-anchor-update.timer"])
+                .status()
+            {
+                Ok(s) if s.success() => msg.push("自动更新 timer 已启用".into()),
+                Ok(s) => msg.push(format!("启用自动更新 timer 失败（退出码 {:?}），可手动执行：systemctl --user enable --now vibe-anchor-update.timer", s.code())),
+                Err(e) => msg.push(format!("systemctl 不可用（{e}），跳过自动更新 timer")),
+            }
+        } else {
+            let _ = Command::new("systemctl")
+                .args(["--user", "disable", "--now", "vibe-anchor-update.timer"])
+                .status();
+        }
     }
     Ok(msg)
+}
+
+/// 自动更新单元文件（纯函数，便于单测）。开关开启返回 service + timer；
+/// 关闭返回空列表（调用方据此不写、还要删掉旧单元）。
+pub fn update_unit_files(self_exe: &str, enabled: bool) -> Vec<(String, String)> {
+    update_unit_files_with_interval(
+        self_exe,
+        enabled,
+        crate::config::UpdateConfig::default().interval_hours,
+    )
+}
+
+/// 同 `update_unit_files`，周期小时数来自配置（`[update].interval_hours`）。
+/// `interval_hours = 0`（关闭定时检查）时用 24h 兜底，避免写非法周期；
+/// 真正「不检查」由 `_tick` 内部的 `is_due` 保证。
+pub fn update_unit_files_with_interval(
+    self_exe: &str,
+    enabled: bool,
+    interval_hours: u64,
+) -> Vec<(String, String)> {
+    if !enabled {
+        return Vec::new();
+    }
+    let hours = if interval_hours == 0 {
+        24
+    } else {
+        interval_hours
+    };
+    let period =
+        // 小于 1h 的粒度不支持（配置单位就是小时）；1h 以上按秒渲染，systemd 两种都认。
+        format!("{}", hours.saturating_mul(3600));
+    vec![
+        (
+            "vibe-anchor-update.service".to_string(),
+            UPDATE_SERVICE.replace("%h/.local/bin/va", self_exe),
+        ),
+        (
+            "vibe-anchor-update.timer".to_string(),
+            UPDATE_TIMER.replace("%INTERVAL%", &period),
+        ),
+    ]
 }
 
 /// 为某个会话安装 detached attach 服务（关机重启后把会话重新挂回）。
@@ -288,8 +400,74 @@ pub fn install_attach_service(session: &str) -> Result<String, String> {
         "已安装 {}（restart: {}）",
         unit_path.display(),
         match st {
-            Ok(s) => format!("{}", if s.success() { "ok" } else { "失败" }),
+            Ok(s) => (if s.success() { "ok" } else { "失败" }).to_string(),
             Err(e) => e.to_string(),
         }
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 自动更新开启：生成 service + timer，service 跑 `_tick` 且执行的是传入的二进制。
+    #[test]
+    fn update_units_generated_when_enabled() {
+        let units = update_unit_files("/opt/x/bin/vibe-anchor", true);
+        assert_eq!(units.len(), 2, "开启时必须写 service 与 timer 两个单元");
+        let svc = &units[0].1;
+        assert_eq!(units[0].0, "vibe-anchor-update.service");
+        assert!(
+            svc.contains("ExecStart=/opt/x/bin/vibe-anchor _tick"),
+            "service 必须执行 _tick：{svc}"
+        );
+        assert!(svc.contains("Type=oneshot"), "tick 是一次性任务");
+        let timer = &units[1].1;
+        assert_eq!(units[1].0, "vibe-anchor-update.timer");
+        assert!(timer.contains("Unit=vibe-anchor-update.service"));
+        // 默认（无配置）周期 24h：86400s
+        assert!(
+            timer.contains("OnUnitActiveSec=86400s"),
+            "timer 周期应来自默认配置 24h：{timer}"
+        );
+    }
+
+    /// 自动更新关闭：不生成任何单元（调用方因此不会写文件，并会删除旧单元）。
+    #[test]
+    fn update_units_skipped_when_disabled() {
+        assert!(
+            update_unit_files("/opt/x/bin/vibe-anchor", false).is_empty(),
+            "关闭自动更新时不应生成 update 单元"
+        );
+    }
+}
+
+#[cfg(test)]
+mod red_t2 {
+    //! RED：timer 周期必须来自配置（非写死 60s），service 必须跑自动安装模式的 tick。
+    use super::*;
+
+    #[test]
+    fn timer_period_comes_from_config() {
+        let units = update_unit_files_with_interval("/opt/x/bin/vibe-anchor", true, 6);
+        let timer = &units[1].1;
+        assert!(
+            timer.contains("OnUnitActiveSec=21600s"),
+            "interval_hours=6 时 timer 周期应为 21600s：{timer}"
+        );
+        assert!(!timer.contains("OnUnitActiveSec=60s"), "不应写死 60s");
+        // 0 = 不做定时检查：周期兜底 24h（真正的「不检查」由 is_due 保证）
+        let units = update_unit_files_with_interval("/opt/x/bin/vibe-anchor", true, 0);
+        assert!(units[1].1.contains("OnUnitActiveSec=86400s"));
+    }
+
+    #[test]
+    fn timer_period_follows_default_24h() {
+        let units = update_unit_files_with_interval("/opt/x/bin/vibe-anchor", true, 24);
+        let timer = &units[1].1;
+        assert!(
+            timer.contains("OnUnitActiveSec=86400s"),
+            "默认 24h=86400s：{timer}"
+        );
+    }
 }

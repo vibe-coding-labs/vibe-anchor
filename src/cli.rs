@@ -222,6 +222,9 @@ pub enum Command {
     /// 再以它的状态退出，让 pane 变成 dead 画面，而不是让客户端贴着空 pane）
     #[command(name = "_rescue", hide = true)]
     Rescue(RescueArgs),
+    /// 自动更新检查（内部：由后台 timer 每分钟驱动，按间隔节流）
+    #[command(name = "_tick", hide = true)]
+    Tick,
 }
 
 #[derive(Args, Debug, Clone)]

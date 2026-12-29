@@ -44,7 +44,7 @@
 
 ### guides
 
-- [2026-12-30 自动更新机制](guides/2026-12-30-auto-update.md) — `vibe-anchor update` 如何检查 GitHub Releases、校验 SHA256SUMS、原子替换并回滚，环境变量覆盖项与 e2e/CI 验证方式。
+- [2026-12-30 自动更新机制](guides/2026-12-30-auto-update.md) — `vibe-anchor update` 如何检查 GitHub Releases、校验 SHA256SUMS、原子替换并回滚；以及默认开启的后台自动更新（`[update]` 开关、`_tick` 节流、systemd update.timer、环境变量与 e2e/CI 验证方式）。
 
 ### notes
 

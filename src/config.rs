@@ -23,11 +23,20 @@
 //! wrap_exit = true           # 启动器退出后包一层 _rescue：记录退出码+重开提示再退出
 //! auto_compact_window = 150000 # Claude 家族注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW（0=关闭）
 //!
+//! [update]
+//! enabled = true             # 自动更新开关（默认开）：连 GitHub Releases 检测新版本
+//! interval_hours = 24        # 两次自动检查的最小间隔小时数（0 = 关闭自动检查，仅手动 vc up）
+//! auto_install = true        # 发现新版本时自动下载安装（false = 只提示，手动 vc up）
+//!
 //! [launchers]
 //! # 名字 = PATH 上的命令，或绝对路径
 //! cc-opencode = "cc-opencode"
 //! cc-agent = "cc-agent"
 //! cc-code = "cc-code"
+//!
+//! 自动更新的环境变量覆盖（优先级高于配置文件）：
+//!   VIBE_ANCHOR_AUTO_UPDATE=0/off/false/no  关闭自动更新
+//!   VIBE_ANCHOR_UPDATE_INTERVAL_HOURS=N     覆盖检查间隔
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
@@ -46,6 +55,30 @@ pub struct Config {
     pub limits: Limits,
     /// 启动脚本层兜底（[launch] 表）
     pub launch: LaunchLayer,
+    /// 自动更新（[update] 表）
+    pub update: UpdateConfig,
+}
+
+/// `[update]`：自动更新开关。默认开启——连 GitHub Releases 检测新版本并自更新。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct UpdateConfig {
+    /// 自动更新总开关（默认 true）；`VIBE_ANCHOR_AUTO_UPDATE=0` 可覆盖为关
+    pub enabled: bool,
+    /// 两次自动检查之间的最小间隔小时数（默认 24）；0 = 不做定时检查（仍可手动 vc up）
+    pub interval_hours: u64,
+    /// 发现新版本时直接下载安装（默认 true）；false = 只提示有新版本
+    pub auto_install: bool,
+}
+
+impl Default for UpdateConfig {
+    fn default() -> Self {
+        UpdateConfig {
+            enabled: true,
+            interval_hours: 24,
+            auto_install: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -135,6 +168,7 @@ impl Default for Config {
             env: HashMap::new(),
             limits: Limits::default(),
             launch: LaunchLayer::default(),
+            update: UpdateConfig::default(),
         }
     }
 }
@@ -152,10 +186,10 @@ impl Default for TmuxConfig {
 }
 
 pub fn config_path() -> PathBuf {
-    if let Ok(p) = std::env::var("VIBE_ANCHOR_CONFIG") {
-        if !p.trim().is_empty() {
-            return PathBuf::from(p);
-        }
+    if let Ok(p) = std::env::var("VIBE_ANCHOR_CONFIG")
+        && !p.trim().is_empty()
+    {
+        return PathBuf::from(p);
     }
     let base = std::env::var("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -304,6 +338,30 @@ mod tests {
             cfg.limits.auto_compact_window, d.limits.auto_compact_window,
             "examples/config.toml 的 auto_compact_window 应与默认值一致"
         );
+        assert_eq!(
+            cfg.update, d.update,
+            "examples/config.toml 的 [update] 应与默认值一致"
+        );
+    }
+
+    /// 自动更新默认开启：配置缺省 / 空 [update] 段都必须落到 enabled=true。
+    #[test]
+    fn update_defaults_on() {
+        let d = UpdateConfig::default();
+        assert!(d.enabled, "自动更新默认必须开启");
+        assert_eq!(d.interval_hours, 24);
+        assert!(d.auto_install);
+        // 配置只写 interval 时 enabled 仍默认 true（serde(default) 逐字段填充）
+        let cfg: Config = toml::from_str("[update]\ninterval_hours = 6\n").unwrap();
+        assert!(cfg.update.enabled);
+        assert_eq!(cfg.update.interval_hours, 6);
+        // 显式关闭
+        let cfg: Config = toml::from_str("[update]\nenabled = false\n").unwrap();
+        assert!(!cfg.update.enabled);
+        // 老配置文件没有 [update] 段也照样能解析、默认开启
+        let cfg: Config = toml::from_str("[default]\nlauncher = \"claude\"\n").unwrap();
+        assert!(cfg.update.enabled);
+        assert_eq!(cfg.update, UpdateConfig::default());
     }
 
     #[test]

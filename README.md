@@ -77,6 +77,31 @@ specific release, `--force` reinstalls the latest, `--dry-run` only prints the p
 `VIBE_ANCHOR_REPO`, `VIBE_ANCHOR_API_URL`, `VIBE_ANCHOR_RELEASE_BASE_URL`,
 `VIBE_ANCHOR_BIN_PATH` and `VIBE_ANCHOR_GITHUB_TOKEN` override the defaults.
 
+### Auto-update (on by default)
+
+vibe-anchor checks GitHub Releases in the background and updates itself. It is **on by
+default**; leave it alone unless you want it off.
+
+```toml
+# ~/.config/vibe-anchor/config.toml
+[update]
+enabled = true        # master switch
+interval_hours = 24   # minimum hours between checks (0 = no scheduled checks)
+auto_install = true   # false = only report the new version, run `vc up` yourself
+```
+
+- The CLI never blocks on the network: when a check is due, it spawns a detached `vc _tick`
+  that throttles itself through `<state>/update-check.json` (one request per
+  `interval_hours`, failures are logged but never fail your command).
+- `vibe-anchor install --systemd` also installs `vibe-anchor-update.timer`, whose period is
+  `interval_hours`; turning `enabled` off removes those units and stops the timer.
+- Turn it off at any time with `[update] enabled = false` or for one shell with
+  `VIBE_ANCHOR_AUTO_UPDATE=0` (also `1/on/true/yes/force` to force it back on);
+  `VIBE_ANCHOR_UPDATE_INTERVAL_HOURS=N` overrides the interval.
+- Installs reuse the `update` flow: SHA256SUMS verification, `vibe-anchor.prev` backup and
+  rollback if the new binary cannot run. `vc config` and `vc doctor` show the switch,
+  the interval and the last check result.
+
 ### From source
 
 ```bash

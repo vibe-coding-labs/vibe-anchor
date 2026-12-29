@@ -32,3 +32,10 @@ dead_ttl_secs = 3600           # 已退出会话保留多久后被 prune
 idle_ttl_secs = 0              # idle 且 detached 的保留秒数（0 = 不按时间清理）
 max_memory_mb = 0              # 托管 claude 进程 RSS 总和上限（0 = 不限）
 auto_compact_window = 150000   # Claude 家族注入 CLAUDE_CODE_AUTO_COMPACT_WINDOW（0 = 关闭）
+
+[update]
+# 自动更新（默认开启）：连 GitHub Releases 检测新版本并自更新。
+# 环境变量 VIBE_ANCHOR_AUTO_UPDATE=0 可临时关闭；VIBE_ANCHOR_UPDATE_INTERVAL_HOURS=N 覆盖间隔。
+enabled = true                 # 总开关
+interval_hours = 24            # 两次自动检查的最小间隔小时数（0 = 不做定时检查）
+auto_install = true            # 发现新版本直接安装（false = 只提示，运行 `vc up` 手动更新）
