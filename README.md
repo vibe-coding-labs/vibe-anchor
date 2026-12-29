@@ -9,6 +9,20 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+## One-prompt install (copy this into Claude Code)
+
+```text
+Install vibe-anchor and vibe-goal on this machine for me.
+1. Run the vibe-anchor release installer: curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
+   (set VIBE_ANCHOR_VERSION=v0.2.0 to pin a version; it runs `vibe-anchor install --systemd` and verifies SHA256SUMS).
+2. Install the standalone goal engine `vibe-goal`:
+   git clone https://github.com/vibe-coding-labs/vibe-goal.git && cd vibe-goal && ./install.sh
+   (during the split test the repo is private, so use SSH/`gh` auth or an existing local checkout; it installs ~/.local/bin/vibe-goal and runs `vibe-goal install` to add the /vibe-goal slash command plus Stop/SessionStart hooks, idempotent).
+3. Confirm `vibe-anchor --version`, `vibe-goal --version`, `vibe-anchor doctor` and `vibe-anchor goal status` succeed, then report the output.
+```
+
+Copy the whole block above, paste it into Claude Code, and it installs, verifies and reports a health check. Manual installs and self-update (`vc up`) are documented under [Install](#install).
+
 ---
 
 ## What it does
@@ -31,19 +45,7 @@
 
 ## Install
 
-### One-prompt install for Claude
-
-Copy this prompt into Claude Code; it will download and verify the release binary, run `vibe-anchor install`, install the standalone `vibe-goal` engine (which wires the `/vibe-goal` slash command and hooks), and report a health check:
-
-```text
-Install vibe-anchor and vibe-goal on this machine for me.
-1. Run the vibe-anchor release installer: curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
-   (set VIBE_ANCHOR_VERSION=v0.2.0 to pin a version; it runs `vibe-anchor install --systemd` and verifies SHA256SUMS).
-2. Install the standalone goal engine `vibe-goal`:
-   git clone https://github.com/vibe-coding-labs/vibe-goal.git && cd vibe-goal && ./install.sh
-   (during the split test the repo is private, so use SSH/`gh` auth or an existing local checkout; it installs ~/.local/bin/vibe-goal and runs `vibe-goal install` to add the /vibe-goal slash command plus Stop/SessionStart hooks, idempotent).
-3. Confirm `vibe-anchor --version`, `vibe-goal --version`, `vibe-anchor doctor` and `vibe-anchor goal status` succeed, then report the output.
-```
+The one-line path for Claude is the copy-paste block at the very top of this README; it downloads the verified release, runs `vibe-anchor install`, and installs the standalone `vibe-goal` engine (which wires the `/vibe-goal` slash command and hooks).
 
 ### From a release (prebuilt binary)
 

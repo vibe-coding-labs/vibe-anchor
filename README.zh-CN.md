@@ -9,6 +9,20 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md)
 
+## 一键安装（复制粘贴给 Claude Code）
+
+```text
+帮我把 vibe-anchor 和 vibe-goal 安装到这台机器上：
+1. 执行 vibe-anchor 安装脚本：curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
+   （需要固定版本时加 VIBE_ANCHOR_VERSION=v0.2.0；脚本会自动校验 SHA256SUMS 并运行 `vibe-anchor install --systemd`）。
+2. 安装独立 goal 引擎 `vibe-goal`：
+   git clone https://github.com/vibe-coding-labs/vibe-goal.git && cd vibe-goal && ./install.sh
+   （拆分测试期间该仓库为私有，需要 SSH/`gh` 登录态或用已有本地检出；脚本安装 ~/.local/bin/vibe-goal 并运行 `vibe-goal install` 写入 /vibe-goal 斜线命令与 Stop/SessionStart hooks，幂等）。
+3. 确认 `vibe-anchor --version`、`vibe-goal --version`、`vibe-anchor doctor` 和 `vibe-anchor goal status` 通过，并把输出结果告诉我。
+```
+
+把上面整段复制给 Claude Code，它会下载并校验 release 二进制、执行 `vibe-anchor install`、安装独立 goal 引擎，并回报体检结果。手动安装与自动更新（`vc up`）见下文 [安装到本机](#安装到本机已执行)。
+
 ---
 
 Rust 编写的单文件 CLI（零运行时依赖，除系统 `tmux` 与 `python3`+Pillow 仅用于出图）。
@@ -40,19 +54,7 @@ vibe-anchor 是以 [MIT License](LICENSE) 发布的开源项目。欢迎提 issu
 
 ## 安装到本机（已执行）
 
-### 一键复制给 Claude 的安装提示词
-
-把下面这段直接粘贴给 Claude Code，它会下载并校验 release 二进制、执行 `vibe-anchor install`、安装独立 goal 引擎 `vibe-goal`（由它写入 `/vibe-goal` 斜线命令与 hooks），并回报体检结果：
-
-```text
-帮我把 vibe-anchor 和 vibe-goal 安装到这台机器上：
-1. 执行 vibe-anchor 安装脚本：curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
-   （需要固定版本时加 VIBE_ANCHOR_VERSION=v0.2.0；脚本会自动校验 SHA256SUMS 并运行 `vibe-anchor install --systemd`）。
-2. 安装独立 goal 引擎 `vibe-goal`：
-   git clone https://github.com/vibe-coding-labs/vibe-goal.git && cd vibe-goal && ./install.sh
-   （拆分测试期间该仓库为私有，需要 SSH/`gh` 登录态或用已有本地检出；脚本安装 ~/.local/bin/vibe-goal 并运行 `vibe-goal install` 写入 /vibe-goal 斜线命令与 Stop/SessionStart hooks，幂等）。
-3. 确认 `vibe-anchor --version`、`vibe-goal --version`、`vibe-anchor doctor` 和 `vibe-anchor goal status` 通过，并把输出结果告诉我。
-```
+给 Claude 的复制粘贴入口就是本 README 最顶部那一块 —— 它会下载并校验 release 二进制、执行 `vibe-anchor install`、安装独立 goal 引擎（写入 `/vibe-goal` 斜线命令与 hooks），并回报体检结果。下面是等价的手动步骤。
 
 ### 从 Release 安装（预编译二进制）
 
