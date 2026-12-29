@@ -4,9 +4,33 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.2.0] - 2026-12-30
+
+Headline: every subcommand has a short alias, and the binary can update itself
+from GitHub Releases (`vc up`). Ships the `update` command, the alias invariant
+test, the update/rescue e2e suites in CI, and the website version bump.
 
 ### Added
+- `vibe-anchor update` (alias `up`) checks GitHub Releases through
+  `https://api.github.com/repos/<repo>/releases/latest` (`VIBE_ANCHOR_API_URL` can
+  override it; `VIBE_ANCHOR_GITHUB_TOKEN` / `GH_TOKEN` is sent to the API only),
+  downloads `vibe-anchor-<version>-<target-triple>.tar.gz` for the host platform
+  (Linux x86_64/aarch64 gnu or musl, macOS x86_64/aarch64; `VIBE_ANCHOR_TARGET`
+  overrides), verifies it against `SHA256SUMS`, backs up the old binary as
+  `<bin>.prev`, swaps the new one in atomically (write `<bin>.new` + rename), then
+  re-runs `install` to refresh symlinks/completion and rolls back if the new binary
+  cannot even run. `--check` exits 0 when current, 2 when a newer release exists;
+  `--version`, `--force`, `--dry-run` and `--json` are supported. HTTP goes through
+  `curl` exactly like `install.sh`; `VIBE_ANCHOR_RELEASE_BASE_URL` and
+  `VIBE_ANCHOR_BIN_PATH` point the downloads and the replaced file elsewhere.
+- Every user-visible subcommand has a short alias (see README "Shorter forms"):
+  `start`=`st`, `restart`=`re`, `anchor`=`an`, `run`=`ru`, `ensure`=`en`,
+  `rename`=`mv`, `install`=`i`, `autostart`=`as`, `recover`=`rec`,
+  `reconcile`=`rc`, `keep`=`kp`, `prune`=`pr`, `goal`=`go`, `doctor`=`doc`,
+  `events`=`e`, `config`=`cfg`, `update`=`up`. A unit test walks
+  `Cli::command()` and fails when a visible subcommand has no alias or when two
+  share one; bash completion knows all of them (`vc st`, `vc ev --`, `vc 2` only
+  completes session numbers instead of mixing in subcommands).
 - `vibe-anchor switch <new-script>` (alias `sw`) is the one-command form of "switch
   this session's launch script": `vc switch cc-opendesign-004` swaps the current directory's
   session to 004, `--resume`s the same conversation and attaches; `vc switch <session>
@@ -88,5 +112,6 @@ adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Bilingual README (English default + 简体中文) and the
   [project website](https://vibe-coding-labs.github.io/vibe-anchor/).
 
-[Unreleased]: https://github.com/vibe-coding-labs/vibe-anchor/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/vibe-coding-labs/vibe-anchor/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/vibe-coding-labs/vibe-anchor/releases/tag/v0.2.0
 [0.1.0]: https://github.com/vibe-coding-labs/vibe-anchor/releases/tag/v0.1.0

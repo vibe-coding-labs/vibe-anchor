@@ -47,7 +47,7 @@ vibe-anchor 是以 [MIT License](LICENSE) 发布的开源项目。欢迎提 issu
 ```text
 帮我把 vibe-anchor 和 vibe-goal 安装到这台机器上：
 1. 执行 vibe-anchor 安装脚本：curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
-   （需要固定版本时加 VIBE_ANCHOR_VERSION=v0.1.0；脚本会自动校验 SHA256SUMS 并运行 `vibe-anchor install --systemd`）。
+   （需要固定版本时加 VIBE_ANCHOR_VERSION=v0.2.0；脚本会自动校验 SHA256SUMS 并运行 `vibe-anchor install --systemd`）。
 2. 安装独立 goal 引擎 `vibe-goal`：
    git clone https://github.com/vibe-coding-labs/vibe-goal.git && cd vibe-goal && ./install.sh
    （拆分测试期间该仓库为私有，需要 SSH/`gh` 登录态或用已有本地检出；脚本安装 ~/.local/bin/vibe-goal 并运行 `vibe-goal install` 写入 /vibe-goal 斜线命令与 Stop/SessionStart hooks，幂等）。
@@ -61,11 +61,27 @@ vibe-anchor 是以 [MIT License](LICENSE) 发布的开源项目。欢迎提 issu
 curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
 
 # 固定版本 / 自定义安装目录
-VIBE_ANCHOR_VERSION=v0.1.0 VIBE_ANCHOR_INSTALL_DIR=~/.local/bin \
+VIBE_ANCHOR_VERSION=v0.2.0 VIBE_ANCHOR_INSTALL_DIR=~/.local/bin \
   bash -c "$(curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh)"
 ```
 
 安装前会用 release 的 `SHA256SUMS` 校验压缩包，再安装到 `~/.local/bin/vibe-anchor`。
+
+### 更新
+
+```bash
+vibe-anchor update --check   # 已是最新退出 0，有新版本退出 2
+vibe-anchor update           # 下载 → 校验 SHA256SUMS → 替换二进制 → 自动重跑 install
+vc up                        # 同上，短别名
+```
+
+`update` 请求 `https://api.github.com/repos/vibe-coding-labs/vibe-anchor/releases/latest`，
+按平台选择 `vibe-anchor-<版本>-<target-triple>.tar.gz`（Linux x86_64/aarch64 的 gnu 或 musl、
+macOS x86_64/arm64），用 `SHA256SUMS` 校验，旧版本备份为 `vibe-anchor.prev`，新二进制跑不起来
+会自动回滚。`--version v0.2.0` 装指定版本，`--force` 重装最新版，`--dry-run` 只打印计划，
+`--json` 输出机器可读结果。走 `curl`，与 `install.sh` 一致；`VIBE_ANCHOR_REPO`、
+`VIBE_ANCHOR_API_URL`、`VIBE_ANCHOR_RELEASE_BASE_URL`、`VIBE_ANCHOR_BIN_PATH`、
+`VIBE_ANCHOR_GITHUB_TOKEN` 可覆盖默认值。
 
 ### 从源码安装
 
@@ -133,6 +149,8 @@ vibe-anchor 本质是「把任意终端 TUI 程序锚在 tmux 里 + 多会话/�
 
 ### 更短的写法（日常）
 
+每个用户可见子命令都有短别名，用法与全名完全一样：
+
 ```bash
 cd ~/github/foo
 vibe-claude            # 当前目录只绑定了 1 个会话 → 直接接管；否则进 TUI
@@ -147,6 +165,21 @@ vcp / vcc / vcg        # = prompt / capture / global
 vce                    # = events（可观测性事件日志）
 vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话（list/ensure 每次也会自动静默对账）
 ```
+
+完整别名表（前缀同样可用：`vc sta<TAB>` 能补出 `start`）：
+
+| 子命令 | 别名 | 子命令 | 别名 | 子命令 | 别名 |
+|---|---|---|---|---|---|
+| `list` | `ls` `l` | `global` | `g` | `start` | `st` |
+| `new` | `n` | `attach` | `a` | `anchor` | `an` |
+| `release` | `r` | `detach` | `d` | `send` | `s` |
+| `capture` | `c` | `switch` | `sw` | `kill` | `k` |
+| `prompt` | `p` | `run` | `ru` | `restart` | `re` |
+| `ensure` | `en` | `rename` | `mv` | `install` | `i` |
+| `autostart` | `as` | `recover` | `rec` | `reconcile` | `rc` |
+| `keep` | `kp` | `prune` | `pr` | `goal` | `go` |
+| `doctor` | `doc` | `events` | `e` | `config` | `cfg` |
+| `update` | `up` | | | | |
 
 ### 只想换个启动脚本（例如从 cc-opendesign-008 切到 cc-opendesign-004）？
 

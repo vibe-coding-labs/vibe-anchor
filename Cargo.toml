@@ -1,6 +1,6 @@
 [package]
 name = "vibe-anchor"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "Anchor your AI coding CLI sessions in tmux — survive SSH disconnects, run 24/7, take over and hand back anytime."
 license = "MIT"

@@ -1,0 +1,927 @@
+//! 自动更新：从 GitHub Releases 检查新版本、下载当前平台归档、校验 SHA256，
+//! 替换本地已安装的二进制后自动执行 `install` 刷新软链与补全。
+//!
+//! HTTP 一律走 `curl` 子进程（与 `install.sh` 一致，不引入 TLS 依赖）；
+//! 平台归档的命名与 `.github/workflows/release.yml` 打包规则保持一致：
+//! `vibe-anchor-<版本>-<target-triple>.tar.gz` + `SHA256SUMS`。
+//!
+//! 可覆盖的环境变量：
+//!   VIBE_ANCHOR_REPO             仓库（默认 vibe-coding-labs/vibe-anchor）
+//!   VIBE_ANCHOR_API_URL          releases/latest 的 JSON 地址（e2e/镜像用）
+//!   VIBE_ANCHOR_RELEASE_BASE_URL 归档下载基址（也认 VIBE_ANCHOR_BASE_URL）
+//!   VIBE_ANCHOR_BIN_PATH         要替换的二进制路径（默认当前可执行文件）
+//!   VIBE_ANCHOR_TARGET           强制指定 target-triple
+//!   VIBE_ANCHOR_TARGET_LIBC      Linux 下用 gnu（默认）还是 musl
+//!   VIBE_ANCHOR_CURL             curl 可执行文件（测试注入假 curl 用）
+//!   VIBE_ANCHOR_GITHUB_TOKEN     可选 GitHub token（只发给 api.github.com，避开 API 限流）
+
+use std::cmp::Ordering;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use serde_json::json;
+
+pub const DEFAULT_REPO: &str = "vibe-coding-labs/vibe-anchor";
+
+#[derive(Debug, Clone, Default)]
+pub struct UpdateOptions {
+    /// 只检查是否有新版本，不下载
+    pub check: bool,
+    /// 已是最新也重新下载安装
+    pub force: bool,
+    /// 安装指定版本（v0.2.0 / 0.2.0）
+    pub version: Option<String>,
+    /// 只打印计划，不下载不替换
+    pub dry_run: bool,
+    /// 指定要替换的二进制（默认 VIBE_ANCHOR_BIN_PATH 或当前可执行文件）
+    pub bin: Option<String>,
+    /// 输出 JSON
+    pub json: bool,
+}
+
+/// GitHub Releases 的 latest 响应里我们关心的部分。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub tag: String,
+    pub assets: Vec<String>,
+}
+
+impl Release {
+    /// `v0.2.0` → `0.2.0`
+    pub fn version(&self) -> &str {
+        self.tag.strip_prefix('v').unwrap_or(&self.tag)
+    }
+}
+
+fn env_var(names: &[&str]) -> Option<String> {
+    for n in names {
+        if let Ok(v) = std::env::var(n) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+pub fn repo() -> String {
+    env_var(&["VIBE_ANCHOR_REPO"]).unwrap_or_else(|| DEFAULT_REPO.to_string())
+}
+
+/// API 地址：默认 GitHub 官方 releases/latest。
+pub fn api_url(override_url: Option<&str>, repo: &str) -> String {
+    match override_url.map(str::trim) {
+        Some(u) if !u.is_empty() => u.to_string(),
+        _ => format!("https://api.github.com/repos/{repo}/releases/latest"),
+    }
+}
+
+/// 归档下载基址：`<base>/<tag>/<asset>`，默认 GitHub 释放下载地址。
+pub fn release_base(override_base: Option<&str>, repo: &str, tag: &str) -> String {
+    match override_base.map(str::trim) {
+        Some(b) if !b.is_empty() => format!("{}/{tag}", b.trim_end_matches('/')),
+        _ => format!("https://github.com/{repo}/releases/download/{tag}"),
+    }
+}
+
+pub fn asset_url(base: &str, name: &str) -> String {
+    format!("{base}/{name}")
+}
+
+/// 归档名：与 release.yml 的打包规则一致。
+pub fn asset_name(version: &str, triple: &str) -> String {
+    format!("vibe-anchor-{version}-{triple}.tar.gz")
+}
+
+/// 平台映射：(os, arch, libc) → Rust target triple。未知平台返回 None。
+pub fn target_triple(os: &str, arch: &str, libc: &str) -> Option<&'static str> {
+    let arch = match arch {
+        "x86_64" | "amd64" => "x86_64",
+        "aarch64" | "arm64" => "aarch64",
+        _ => return None,
+    };
+    match (os, arch) {
+        ("linux", "x86_64") if libc == "musl" => Some("x86_64-unknown-linux-musl"),
+        ("linux", "aarch64") if libc == "musl" => Some("aarch64-unknown-linux-musl"),
+        ("linux", "x86_64") => Some("x86_64-unknown-linux-gnu"),
+        ("linux", "aarch64") => Some("aarch64-unknown-linux-gnu"),
+        ("macos", "x86_64") => Some("x86_64-apple-darwin"),
+        ("macos", "aarch64") => Some("aarch64-apple-darwin"),
+        _ => None,
+    }
+}
+
+/// 本机该怎么更新：VIBE_ANCHOR_TARGET 显式指定优先，否则按 OS/ARCH/LIBC 推断。
+pub fn host_target() -> Result<String, String> {
+    if let Some(t) = env_var(&["VIBE_ANCHOR_TARGET"]) {
+        return Ok(t);
+    }
+    let libc = env_var(&["VIBE_ANCHOR_TARGET_LIBC"]).unwrap_or_default();
+    target_triple(std::env::consts::OS, std::env::consts::ARCH, &libc)
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "不支持的平台：{}/{}（可用 VIBE_ANCHOR_TARGET=<triple> 指定，或从源码安装）",
+                std::env::consts::OS,
+                std::env::consts::ARCH
+            )
+        })
+}
+
+/// 版本号归一化成 `v<版本>`；`v0.2.0`、`0.2.0` 都接受。
+pub fn normalize_tag(raw: &str) -> Result<String, String> {
+    let t = raw.trim();
+    let t = t.strip_prefix('v').unwrap_or(t);
+    let ok = !t.is_empty()
+        && t.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && t.chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+    if !ok {
+        return Err(format!(
+            "版本号不合法：{raw}（要 v0.2.0 或 0.2.0 这种形式）"
+        ));
+    }
+    Ok(format!("v{t}"))
+}
+
+fn split_version(v: &str) -> (Vec<u64>, Option<String>) {
+    let s = v.trim();
+    let s = s
+        .strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s);
+    let (core, pre) = match s.split_once('-') {
+        Some((c, p)) => (c, Some(p.to_string())),
+        None => (s, None),
+    };
+    let nums = core
+        .split('.')
+        .map(|p| p.parse::<u64>().unwrap_or(0))
+        .collect::<Vec<_>>();
+    (nums, pre)
+}
+
+/// 语义化版本比较：主版本三段数字升序；预发布（-alpha）低于同版本正式版。
+pub fn cmp_versions(a: &str, b: &str) -> Ordering {
+    let (na, pa) = split_version(a);
+    let (nb, pb) = split_version(b);
+    for i in 0..3 {
+        let x = na.get(i).copied().unwrap_or(0);
+        let y = nb.get(i).copied().unwrap_or(0);
+        match x.cmp(&y) {
+            Ordering::Equal => continue,
+            o => return o,
+        }
+    }
+    match (pa, pb) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(x), Some(y)) => x.cmp(&y),
+    }
+}
+
+/// 解析 GitHub releases/latest 响应。
+pub fn parse_latest_json(body: &str) -> Result<Release, String> {
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("解析 GitHub API 响应失败：{e}"))?;
+    let tag = v
+        .get("tag_name")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "GitHub API 响应缺少 tag_name".to_string())?;
+    normalize_tag(tag)?;
+    let tag = if tag.starts_with('v') {
+        tag.to_string()
+    } else {
+        format!("v{tag}")
+    };
+    let assets = v
+        .get("assets")
+        .and_then(|a| a.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Release { tag, assets })
+}
+
+/// 在 SHA256SUMS 里找某个资产名的校验和（`条数: hash  name` 或 `hash *name`）。
+pub fn find_checksum(sums: &str, name: &str) -> Option<String> {
+    for line in sums.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(file)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        let file = file.trim_start_matches('*');
+        if file == name && hash.len() == 64 && hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+/// 计算文件 SHA256（与 install.sh 一样借系统工具，不引入加密依赖）。
+pub fn sha256_file(path: &Path) -> Result<String, String> {
+    let tools: &[&[&str]] = &[&["sha256sum"], &["shasum", "-a", "256"]];
+    let mut last_err = String::from("找不到 sha256sum 或 shasum");
+    for tool in tools {
+        match Command::new(tool[0]).args(&tool[1..]).arg(path).output() {
+            Ok(out) if out.status.success() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let hash = stdout
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if hash.len() == 64 {
+                    return Ok(hash);
+                }
+                last_err = format!("{} 输出异常：{}", tool[0], stdout.trim());
+            }
+            Ok(out) => {
+                last_err = format!(
+                    "{} 失败：{}",
+                    tool[0],
+                    String::from_utf8_lossy(&out.stderr).trim()
+                );
+            }
+            Err(e) => last_err = format!("{} 不可用：{e}", tool[0]),
+        }
+    }
+    Err(last_err)
+}
+
+/// 校验文件是否匹配 SHA256SUMS 中对应条目；不匹配直接返回错误（调用方必须中止替换）。
+pub fn verify_checksum(file: &Path, sums_path: &Path) -> Result<String, String> {
+    let name = file
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let sums = fs::read_to_string(sums_path).map_err(|e| format!("读取 SHA256SUMS 失败：{e}"))?;
+    let expected =
+        find_checksum(&sums, &name).ok_or_else(|| format!("SHA256SUMS 中没有 {name} 的条目"))?;
+    let actual = sha256_file(file)?;
+    if expected != actual {
+        return Err(format!(
+            "SHA256 校验失败：{name} expected={expected} actual={actual}"
+        ));
+    }
+    Ok(actual)
+}
+
+fn curl_bin() -> String {
+    env_var(&["VIBE_ANCHOR_CURL"]).unwrap_or_else(|| "curl".to_string())
+}
+
+fn run_curl(args: &[String]) -> Result<std::process::Output, String> {
+    Command::new(curl_bin()).args(args).output().map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "找不到 {}（自动更新需要 curl；或设 VIBE_ANCHOR_CURL 指向它）",
+                curl_bin()
+            )
+        } else {
+            format!("执行 curl 失败：{e}")
+        }
+    })
+}
+
+fn fetch_latest(repo: &str) -> Result<Release, String> {
+    let url = api_url(env_var(&["VIBE_ANCHOR_API_URL"]).as_deref(), repo);
+    let mut args: Vec<String> = vec![
+        "-fsSL".into(),
+        "--max-time".into(),
+        "30".into(),
+        "-H".into(),
+        "Accept: application/vnd.github+json".into(),
+        "-H".into(),
+        "User-Agent: vibe-anchor-update".into(),
+    ];
+    // 可选：GitHub API 对未认证请求限流（每 IP 每小时 60 次）；
+    // 设置后只作用于 api.github.com（curl 不会把 Authorization 带到重定向后的下载地址）。
+    if let Some(tok) = env_var(&["VIBE_ANCHOR_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]) {
+        args.push("-H".into());
+        args.push(format!("Authorization: Bearer {tok}"));
+    }
+    args.push(url.clone());
+    let out = run_curl(&args)?;
+    if !out.status.success() {
+        return Err(format!(
+            "请求 {} 失败：{}",
+            url,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    parse_latest_json(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// 探测资产是否存在（HEAD 请求；404 等失败返回 false）。
+fn asset_exists(url: &str) -> bool {
+    run_curl(&[
+        "-fsSLI".into(),
+        "-o".into(),
+        "/dev/null".into(),
+        "--max-time".into(),
+        "30".into(),
+        url.to_string(),
+    ])
+    .map(|o| o.status.success())
+    .unwrap_or(false)
+}
+
+/// 从 `<repo>/releases/latest` 的重定向地址解析最新 tag（GitHub 会 302 到 /releases/tag/<tag>）。
+fn latest_tag_from_redirect(repo: &str) -> Result<String, String> {
+    let url = env_var(&["VIBE_ANCHOR_LATEST_REDIRECT_URL"])
+        .unwrap_or_else(|| format!("https://github.com/{repo}/releases/latest"));
+    let out = run_curl(&[
+        "-fsSLI".into(),
+        "-o".into(),
+        "/dev/null".into(),
+        "-w".into(),
+        "%{url_effective}".into(),
+        "--max-time".into(),
+        "30".into(),
+        url.clone(),
+    ])?;
+    if !out.status.success() {
+        return Err(format!("无法解析最新 release 版本（{url}）"));
+    }
+    let eff = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    let tag = eff.rsplit('/').next().unwrap_or("");
+    normalize_tag(tag).map_err(|_| format!("无法解析最新 release tag（{eff}）"))
+}
+
+fn download(url: &str, dest: &Path) -> Result<(), String> {
+    let out = run_curl(&[
+        "-fsSL".into(),
+        "--retry".into(),
+        "3".into(),
+        "--max-time".into(),
+        "300".into(),
+        "-o".into(),
+        dest.to_string_lossy().into_owned(),
+        url.to_string(),
+    ])?;
+    if !out.status.success() {
+        return Err(format!(
+            "下载 {} 失败：{}",
+            url,
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+    Ok(())
+}
+
+/// 解开归档并找到里面的 vibe-anchor 可执行文件。
+fn extract_binary(archive: &Path, dir: &Path) -> Result<PathBuf, String> {
+    let status = Command::new("tar")
+        .arg("-C")
+        .arg(dir)
+        .arg("-xzf")
+        .arg(archive)
+        .status()
+        .map_err(|e| format!("解压失败（需要 tar）：{e}"))?;
+    if !status.success() {
+        return Err(format!(
+            "解压 {} 失败（tar 退出码 {status}）",
+            archive.display()
+        ));
+    }
+    find_named(dir, "vibe-anchor")
+        .ok_or_else(|| format!("归档里没有 vibe-anchor 可执行文件：{}", archive.display()))
+}
+
+fn find_named(dir: &Path, name: &str) -> Option<PathBuf> {
+    let rd = fs::read_dir(dir).ok()?;
+    for ent in rd.flatten() {
+        let p = ent.path();
+        if p.is_dir() {
+            if let Some(f) = find_named(&p, name) {
+                return Some(f);
+            }
+        } else if p.file_name().is_some_and(|n| n == name) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+fn set_executable(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perm = fs::metadata(path)
+            .map_err(|e| format!("读取权限失败：{e}"))?
+            .permissions();
+        perm.set_mode(0o755);
+        fs::set_permissions(path, perm).map_err(|e| format!("设置执行权限失败：{e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+/// 替换目标二进制：先把旧文件留一份 `<目标>.prev`（便于回滚），再原子 rename 覆盖。
+/// 先写 `<目标>.new` 再 rename，避免运行中的二进制被就地写入（Linux 会 ETXTBSY）。
+/// `path` 后追加后缀（保留原名全部字符，不替换扩展名）。
+fn suffix_path(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.to_path_buf();
+    let mut name = p.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(suffix);
+    p.set_file_name(name);
+    p
+}
+
+fn replace_binary(new_bin: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
+    if let Some(parent) = target.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("创建目录失败 {}：{e}", parent.display()))?;
+    }
+    // 备份命名不能直接 with_extension("prev")：`vibe-anchor` 没有扩展名时没问题，
+    // 但带点的文件名（如 /tmp/va-upd-smoke/vibe-anchor）会得到 `vibe-anchor.prev`，
+    // 而不带点的 `vibe-anchor` 会被 with_extension 换成 `vibe-anchor/prev` 这种怪路径。
+    let prev = suffix_path(target, ".prev");
+    if target.exists() {
+        fs::copy(target, &prev).map_err(|e| format!("备份旧版本失败 {}：{e}", prev.display()))?;
+    }
+    let tmp = suffix_path(target, ".new");
+    fs::copy(new_bin, &tmp).map_err(|e| {
+        format!(
+            "写入新版本失败 {}：{e}（权限不足可用 sudo 重跑）",
+            tmp.display()
+        )
+    })?;
+    set_executable(&tmp)?;
+    fs::rename(&tmp, target).map_err(|e| format!("替换 {} 失败：{e}", target.display()))?;
+    Ok(if prev.exists() { Some(prev) } else { None })
+}
+
+fn resolve_target_bin(explicit: Option<&str>) -> Result<PathBuf, String> {
+    if let Some(b) = explicit {
+        return crate::util::normalize_abs(b);
+    }
+    if let Some(p) = env_var(&["VIBE_ANCHOR_BIN_PATH"]) {
+        return crate::util::normalize_abs(&p);
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("取当前可执行文件路径失败：{e}"))?;
+    fs::canonicalize(&exe).map_err(|e| format!("解析 {} 失败：{e}", exe.display()))
+}
+
+fn tmp_dir() -> PathBuf {
+    std::env::temp_dir().join(format!(
+        "vibe-anchor-update-{}-{}",
+        std::process::id(),
+        crate::util::now_secs()
+    ))
+}
+
+/// 入口：返回进程退出码。
+/// `--check`：已是最新 0、有新版本 2（便于脚本判断）、出错 1。
+pub fn run(opts: &UpdateOptions) -> Result<i32, String> {
+    let repo = repo();
+    let current = env!("CARGO_PKG_VERSION").to_string();
+    let explicit_tag = opts.version.as_deref().map(normalize_tag).transpose()?;
+    let release = match &explicit_tag {
+        Some(tag) => Release {
+            tag: tag.clone(),
+            assets: Vec::new(),
+        },
+        None => fetch_latest(&repo)?,
+    };
+    let latest = release.version().to_string();
+    let newer = cmp_versions(&latest, &current) == Ordering::Greater;
+
+    let triple = host_target()?;
+    let asset = asset_name(release.version(), &triple);
+    let base = release_base(
+        env_var(&["VIBE_ANCHOR_RELEASE_BASE_URL", "VIBE_ANCHOR_BASE_URL"]).as_deref(),
+        &repo,
+        &release.tag,
+    );
+    let url = asset_url(&base, &asset);
+
+    if opts.check {
+        if opts.json {
+            println!(
+                "{}",
+                json!({
+                    "ok": true,
+                    "current": current,
+                    "latest": latest,
+                    "tag": release.tag,
+                    "update_available": newer,
+                    "asset": asset,
+                    "url": url,
+                })
+            );
+        } else {
+            println!("当前版本：v{current}");
+            println!(
+                "最新版本：{}（{}）",
+                release.tag,
+                if newer {
+                    "有新版本"
+                } else {
+                    "已是最新"
+                }
+            );
+            if newer {
+                println!("运行 `vibe-anchor update` 更新（或 `vc up`）。");
+            }
+        }
+        // 有新版本 → 2（脚本可据此自动更新）；已是最新 → 0。
+        return Ok(if newer { 2 } else { 0 });
+    }
+
+    let do_install = opts.force || newer || explicit_tag.is_some();
+    if !do_install {
+        if opts.json {
+            println!(
+                "{}",
+                json!({"ok": true, "current": current, "latest": latest, "update_available": false, "installed": false})
+            );
+        } else {
+            println!("已是最新版：v{current}（如需重装：vibe-anchor update --force）");
+        }
+        return Ok(0);
+    }
+
+    if !release.assets.is_empty() {
+        if !release.assets.iter().any(|a| a == &asset) {
+            return Err(format!(
+                "release {} 没有当前平台产物 {asset}（可用 --version 指定其他版本，或 VIBE_ANCHOR_TARGET 指定三元组）",
+                release.tag
+            ));
+        }
+    } else if !asset_exists(&url) && explicit_tag.is_none() {
+        // GitHub API 偶尔被限流/响应精简时 assets 可能为空：先用 HEAD 确认，
+        // 仍 404 再看 releases/latest 重定向解析出的 tag（比如 latest 指向别的 tag）。
+        let tag = latest_tag_from_redirect(&repo)?;
+        return run(&UpdateOptions {
+            version: Some(tag),
+            ..opts.clone()
+        });
+    }
+
+    let target = resolve_target_bin(opts.bin.as_deref())?;
+    if opts.dry_run {
+        let plan = json!({
+            "ok": true,
+            "current": current,
+            "latest": latest,
+            "tag": release.tag,
+            "asset": asset,
+            "url": url,
+            "bin": target.to_string_lossy(),
+            "dry_run": true,
+            "installed": false,
+        });
+        if opts.json {
+            println!("{plan}");
+        } else {
+            println!("将下载：{url}");
+            println!("将替换：{}", target.display());
+            if target.exists() {
+                println!(
+                    "旧版本会备份为：{}",
+                    target.with_extension("prev").display()
+                );
+            }
+        }
+        return Ok(0);
+    }
+
+    let dir = tmp_dir();
+    fs::create_dir_all(&dir).map_err(|e| format!("创建临时目录失败 {}：{e}", dir.display()))?;
+    let result = install_into(&dir, &url, &asset, &target);
+    let _ = fs::remove_dir_all(&dir);
+    let installed = result?;
+
+    if opts.json {
+        println!(
+            "{}",
+            json!({
+                "ok": true,
+                "current": current,
+                "latest": latest,
+                "tag": release.tag,
+                "asset": asset,
+                "url": url,
+                "bin": target.to_string_lossy(),
+                "installed": true,
+                "prev": installed.to_string_lossy(),
+            })
+        );
+    }
+    Ok(0)
+}
+
+/// 下载 → 校验 → 解压 → 替换 → 刷新安装（软链/补全/shell hook）。
+fn install_into(dir: &Path, url: &str, asset: &str, target: &Path) -> Result<PathBuf, String> {
+    let archive = dir.join(asset);
+    let sums = dir.join("SHA256SUMS");
+    println!("下载 {url}");
+    download(url, &archive)?;
+    let sums_url = asset_url(
+        url.rsplit_once('/').map(|x| x.0).unwrap_or(url),
+        "SHA256SUMS",
+    );
+    download(&sums_url, &sums)?;
+    let hash = verify_checksum(&archive, &sums)?;
+    println!("SHA256 校验通过：{asset} ({hash})");
+
+    let bin = extract_binary(&archive, dir)?;
+    // 首次装到新路径时没有旧版本可备份，prev 为 None。
+    let prev = replace_binary(&bin, target)?;
+    let prev_label = match &prev {
+        Some(p) => p.display().to_string(),
+        None => "（无旧版本）".to_string(),
+    };
+    println!("已替换 {}（旧版本备份：{prev_label}）", target.display());
+
+    // 安全预案：新二进制若连 `--version` 都跑不起来（架构/动态库不兼容、被截断），
+    // 自动回滚到刚备份的旧版本并报错，避免把能用的安装彻底弄坏。
+    // 自检必须在刷新软链之前做：一旦 install 把软链指向坏二进制，回滚就失去意义了。
+    // 判据用 `--version`（任何历史版本都有），不用只在新版里存在的新参数。
+    let version = match Command::new(target)
+        .arg("--version")
+        .output()
+        .ok()
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .filter(|v| v.contains("vibe-anchor"))
+    {
+        Some(v) => v,
+        None => {
+            if let Some(p) = &prev {
+                let _ = fs::copy(p, target);
+                let _ = set_executable(target);
+            }
+            return Err(format!(
+                "新版本无法运行（`--version` 失败），已回滚：{prev_label}"
+            ));
+        }
+    };
+    println!("新版本：{version}");
+    println!("刷新软链 / 补全 / shell hook（vibe-anchor install）");
+    match Command::new(target).arg("install").output() {
+        Ok(o) if o.status.success() => {
+            let out = String::from_utf8_lossy(&o.stdout);
+            for line in out.lines().filter(|l| !l.trim().is_empty()) {
+                println!("{line}");
+            }
+        }
+        Ok(o) => println!(
+            "警告：install 刷新失败（{}），可手动运行 `vibe-anchor install`",
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) => println!("警告：install 刷新失败（{e}），可手动运行 `vibe-anchor install`"),
+    }
+    Ok(prev.unwrap_or_else(|| target.to_path_buf()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    /// 改进程级环境变量的测试必须串行（cargo test 默认并行跑）。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn platform_mapping_covers_gnu_musl_and_macos() {
+        assert_eq!(
+            target_triple("linux", "x86_64", ""),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            target_triple("linux", "amd64", ""),
+            Some("x86_64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            target_triple("linux", "aarch64", ""),
+            Some("aarch64-unknown-linux-gnu")
+        );
+        assert_eq!(
+            target_triple("linux", "x86_64", "musl"),
+            Some("x86_64-unknown-linux-musl")
+        );
+        assert_eq!(
+            target_triple("linux", "aarch64", "musl"),
+            Some("aarch64-unknown-linux-musl")
+        );
+        assert_eq!(
+            target_triple("macos", "x86_64", ""),
+            Some("x86_64-apple-darwin")
+        );
+        assert_eq!(
+            target_triple("macos", "aarch64", ""),
+            Some("aarch64-apple-darwin")
+        );
+        assert_eq!(
+            target_triple("macos", "arm64", ""),
+            Some("aarch64-apple-darwin")
+        );
+        assert_eq!(target_triple("windows", "x86_64", ""), None);
+        assert_eq!(target_triple("linux", "riscv64", ""), None);
+    }
+
+    #[test]
+    fn url_and_asset_follow_release_layout() {
+        assert_eq!(
+            asset_name("0.2.0", "x86_64-unknown-linux-gnu"),
+            "vibe-anchor-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+        assert_eq!(
+            release_base(None, "vibe-coding-labs/vibe-anchor", "v0.2.0"),
+            "https://github.com/vibe-coding-labs/vibe-anchor/releases/download/v0.2.0"
+        );
+        // 覆盖基址（e2e 指到 127.0.0.1 本地静态服务）去掉尾部斜杠再拼 tag
+        assert_eq!(
+            release_base(Some("http://127.0.0.1:9/rel/"), "o/r", "v0.2.0"),
+            "http://127.0.0.1:9/rel/v0.2.0"
+        );
+        assert_eq!(
+            api_url(None, "o/r"),
+            "https://api.github.com/repos/o/r/releases/latest"
+        );
+        assert_eq!(
+            api_url(Some("http://127.0.0.1:9/latest.json"), "o/r"),
+            "http://127.0.0.1:9/latest.json"
+        );
+        assert_eq!(
+            asset_url(
+                "http://127.0.0.1:9/rel/v0.2.0",
+                "vibe-anchor-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+            ),
+            "http://127.0.0.1:9/rel/v0.2.0/vibe-anchor-0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+        );
+    }
+
+    #[test]
+    fn version_compare_and_normalize() {
+        assert_eq!(normalize_tag("0.2.0").unwrap(), "v0.2.0");
+        assert_eq!(normalize_tag("v0.2.0").unwrap(), "v0.2.0");
+        assert!(normalize_tag("abc").is_err());
+        assert_eq!(cmp_versions("0.2.0", "0.1.0"), Ordering::Greater);
+        assert_eq!(cmp_versions("v0.2.0", "0.2.0"), Ordering::Equal);
+        assert_eq!(cmp_versions("0.1.0", "0.2.0"), Ordering::Less);
+        assert_eq!(cmp_versions("0.10.0", "0.9.0"), Ordering::Greater);
+        assert_eq!(cmp_versions("0.2.0-alpha", "0.2.0"), Ordering::Less);
+        assert_eq!(cmp_versions("0.2.0", "0.2.0-beta"), Ordering::Greater);
+    }
+
+    #[test]
+    fn github_token_is_only_added_when_set() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 环境里没有 token 时不带 Authorization 头
+        for k in ["VIBE_ANCHOR_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
+            unsafe { std::env::remove_var(k) };
+        }
+        assert!(env_var(&["VIBE_ANCHOR_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"]).is_none());
+        unsafe { std::env::set_var("VIBE_ANCHOR_GITHUB_TOKEN", "  ") };
+        assert!(
+            env_var(&["VIBE_ANCHOR_GITHUB_TOKEN"]).is_none(),
+            "空白 token 视为未设置"
+        );
+        unsafe { std::env::set_var("VIBE_ANCHOR_GITHUB_TOKEN", "t0ken") };
+        assert_eq!(
+            env_var(&["VIBE_ANCHOR_GITHUB_TOKEN"]).as_deref(),
+            Some("t0ken")
+        );
+        unsafe { std::env::remove_var("VIBE_ANCHOR_GITHUB_TOKEN") };
+    }
+
+    #[test]
+    fn latest_tag_from_redirect_url_parsing() {
+        // 模拟 curl -w '%{url_effective}' 输出：GitHub 会把 /releases/latest 302 到 /releases/tag/vX
+        let eff = "https://github.com/vibe-coding-labs/vibe-anchor/releases/tag/v0.1.0";
+        assert_eq!(
+            normalize_tag(eff.rsplit('/').next().unwrap()).unwrap(),
+            "v0.1.0"
+        );
+        let eff = "https://github.com/vibe-coding-labs/vibe-anchor/releases/tag/v0.2.0";
+        assert_eq!(
+            normalize_tag(eff.rsplit('/').next().unwrap()).unwrap(),
+            "v0.2.0"
+        );
+    }
+
+    #[test]
+    fn parse_latest_json_reads_tag_and_assets() {
+        let body = r#"{"tag_name":"v0.2.0","assets":[{"name":"vibe-anchor-0.2.0-x86_64-unknown-linux-gnu.tar.gz"},{"name":"SHA256SUMS"}]}"#;
+        let r = parse_latest_json(body).unwrap();
+        assert_eq!(r.tag, "v0.2.0");
+        assert_eq!(r.version(), "0.2.0");
+        assert_eq!(r.assets.len(), 2);
+        assert!(r.assets.iter().any(|a| a == "SHA256SUMS"));
+        assert!(parse_latest_json(r#"{"assets":[]}"#).is_err());
+        assert!(parse_latest_json("not json").is_err());
+    }
+
+    #[test]
+    fn checksum_lookup_supports_both_sum_formats() {
+        let sums = "aaaa\n\
+            0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  vibe-anchor-0.2.0-x86_64-unknown-linux-gnu.tar.gz\n\
+            fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210 *SHA256SUMS\n";
+        assert_eq!(
+            find_checksum(sums, "vibe-anchor-0.2.0-x86_64-unknown-linux-gnu.tar.gz").as_deref(),
+            Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+        );
+        assert_eq!(
+            find_checksum(sums, "SHA256SUMS").as_deref(),
+            Some("fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210")
+        );
+        assert_eq!(find_checksum(sums, "nope.tar.gz"), None);
+    }
+
+    #[test]
+    fn sha256_file_matches_known_vector_and_detects_mismatch() {
+        let dir = std::env::temp_dir().join(format!("va-sha-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        fs::write(&f, "abc").unwrap();
+        // 空文件 → e3b0c442...；"abc" → ba7816bf...
+        assert_eq!(
+            sha256_file(&f).unwrap(),
+            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+        let sums = dir.join("SHA256SUMS");
+        fs::write(&sums, format!("{}  a.txt\n", "0".repeat(64))).unwrap();
+        let err = verify_checksum(&f, &sums).unwrap_err();
+        assert!(err.contains("SHA256 校验失败"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 假 curl：API 返回 JSON；资产写成垃圾字节；SHA256SUMS 给出错误哈希。
+    /// 覆盖「下载后校验不过必须中止、不能替换二进制」。
+    #[test]
+    fn bad_checksum_aborts_before_replacing_binary() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("va-upd-badsum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let fake_curl = dir.join("curl");
+        fs::write(
+            &fake_curl,
+            r#"#!/bin/sh
+out=""; url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    -fsSL|--retry|--max-time|-H) shift 2 ;;
+    *) url="$1"; shift ;;
+  esac
+done
+case "$url" in
+  *SHA256SUMS) printf '0000000000000000000000000000000000000000000000000000000000000000  %s\n' "vibe-anchor-9.9.9-x86_64-unknown-linux-gnu.tar.gz" > "$out" ;;
+  *.tar.gz) printf 'garbage' > "$out" ;;
+  *) printf '{"tag_name":"v9.9.9","assets":[]}' ;;
+esac
+"#,
+        )
+        .unwrap();
+        set_executable(&fake_curl).unwrap();
+
+        let target = dir.join("vibe-anchor");
+        fs::write(&target, "OLD-BINARY").unwrap();
+        set_executable(&target).unwrap();
+
+        unsafe {
+            std::env::set_var("VIBE_ANCHOR_CURL", &fake_curl);
+            std::env::set_var("VIBE_ANCHOR_TARGET", "x86_64-unknown-linux-gnu");
+            std::env::set_var("VIBE_ANCHOR_BIN_PATH", &target);
+            std::env::remove_var("VIBE_ANCHOR_RELEASE_BASE_URL");
+            std::env::remove_var("VIBE_ANCHOR_BASE_URL");
+            std::env::remove_var("VIBE_ANCHOR_API_URL");
+        }
+        let opts = UpdateOptions {
+            version: Some("v9.9.9".into()),
+            json: true,
+            ..Default::default()
+        };
+        let err = run(&opts).unwrap_err();
+        assert!(err.contains("SHA256 校验失败"), "{err}");
+        // 关键：旧二进制原封不动，也没有 .prev/.new 残留
+        assert_eq!(fs::read_to_string(&target).unwrap(), "OLD-BINARY");
+        assert!(!suffix_path(&target, ".new").exists());
+        assert!(!suffix_path(&target, ".prev").exists());
+        unsafe {
+            std::env::remove_var("VIBE_ANCHOR_CURL");
+            std::env::remove_var("VIBE_ANCHOR_TARGET");
+            std::env::remove_var("VIBE_ANCHOR_BIN_PATH");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

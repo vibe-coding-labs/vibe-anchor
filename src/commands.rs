@@ -120,6 +120,23 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Doctor(a)) => with_ctx(json, |ctx| cmd_doctor(ctx, a)),
         Some(Command::Events(a)) => with_ctx(json, |ctx| cmd_events(ctx, a)),
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
+        Some(Command::Update(a)) => {
+            let opts = crate::update::UpdateOptions {
+                check: a.check,
+                force: a.force,
+                version: a.version.clone(),
+                dry_run: a.dry_run,
+                bin: a.bin.clone(),
+                json: json || a.json,
+            };
+            match crate::update::run(&opts) {
+                Ok(code) => code,
+                Err(e) => {
+                    eprintln!("vibe-anchor update：{e}");
+                    1
+                }
+            }
+        }
         Some(Command::View(a)) => with_ctx(json, |ctx| cmd_view(ctx, a)),
         Some(Command::ViewCleanup(a)) => with_ctx(json, |ctx| cmd_view_cleanup(ctx, a)),
         Some(Command::Rescue(a)) => cmd_rescue(a),
@@ -834,7 +851,7 @@ pub(crate) fn list_column_widths(
     };
     let floor_of = |i: usize| -> usize { floors[i].max(util::display_width(headers[i])) };
     let avail = term_w.saturating_sub(overhead);
-    let mut total: usize = widths.iter().sum();
+    let total: usize = widths.iter().sum();
     // 收缩优先级：DIR → DETAIL → LAST → LAUNCHER → SESSION → 其余；TIME/STATE 列尽量不动
     let shrink_order: Vec<usize> = {
         let mut v: Vec<usize> = (0..n).collect();
@@ -4520,6 +4537,7 @@ pub(crate) fn view_cleanup_is_abnormal_ex(phase: &str, inner_attach_status: Opti
     }
 }
 
+#[cfg(test)]
 pub(crate) fn view_cleanup_is_abnormal(phase: &str) -> bool {
     view_cleanup_is_abnormal_ex(phase, None)
 }
@@ -4532,7 +4550,6 @@ fn cmd_reconcile(ctx: &mut Ctx, args: ReconcileArgs) -> Result<i32, String> {
     let panes = ctx.tmux.list_panes();
     let mut report: Vec<String> = Vec::new();
     let mut renamed = 0;
-    let mut changed_reg = false;
     let mut claims: Vec<(String, String)> = Vec::new();
     for p in panes.iter().filter(|p| p.is_managed()) {
         let real = if !p.current_path.is_empty() {
@@ -4563,7 +4580,6 @@ fn cmd_reconcile(ctx: &mut Ctx, args: ReconcileArgs) -> Result<i32, String> {
                 }
             }
         });
-        changed_reg = true;
         ctx.reload_registry();
     }
     // registry 中记录但 tmux 无会话 / pane dead

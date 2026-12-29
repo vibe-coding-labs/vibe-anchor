@@ -129,6 +129,7 @@ pub enum Command {
     #[command(alias = "g")]
     Global(GlobalArgs),
     /// 启动一个新锚定会话（或用 --resume/--continue 续跑该目录最近的 Claude 会话）
+    #[command(alias = "st")]
     Start(StartArgs),
     /// 日常入口：在当前目录用某个快捷启动器起会话；同目录已有会话则直接接管
     /// 例：vibe-anchor new cc-opencode-001
@@ -152,10 +153,13 @@ pub enum Command {
     #[command(alias = "c")]
     Capture(CaptureArgs),
     /// 把会话当前屏幕渲染成 PNG 并打印路径
+    #[command(alias = "an")]
     Anchor(AnchorArgs),
     /// 先发 /compact 压缩会话，再在空闲时发任务文本
+    #[command(alias = "ru")]
     Run(RunArgs),
     /// 让会话在原 tmux 会话内重新拉起（同目录 key 不变；--launcher 可原地切换启动脚本并续跑同一对话）
+    #[command(alias = "re")]
     Restart(RestartArgs),
     /// 原地换启动脚本：`vc switch cc-opendesign-004` 直接在当前会话上换成 004 并接管
     /// （等价 `restart <当前会话> --launcher 004`；目标省略 = 当前目录唯一会话，给了目标就换那个会话；
@@ -169,29 +173,45 @@ pub enum Command {
     #[command(alias = "p")]
     Prompt(PromptArgs),
     /// 确保每个有 registry 记录的目录都有会话活着（systemd timer 调用；幂等）
+    #[command(alias = "en")]
     Ensure(EnsureArgs),
     /// 重命名会话（只改展示，不改目录 key）
+    #[command(alias = "mv")]
     Rename(RenameArgs),
     /// 安装别名（va → 当前程序）、shell hook、systemd ensure timer
+    #[command(alias = "i")]
     Install(InstallArgs),
     /// 把某目录的会话做成「开机自动 detached attach」systemd unit（进程重启后仍在 Tmux）
+    #[command(alias = "as")]
     Autostart(AutostartArgs),
     /// 查看重启后的现场：registry 中记录 vs tmux 中实际存活
+    #[command(alias = "rec")]
     Recover,
     /// 对账：目录改名后自动认领会话（@va_dir 更新为进程实际 cwd）；报告/清理孤儿会话
+    #[command(alias = "rc")]
     Reconcile(ReconcileArgs),
     /// 保活：检测会话是否停摆（/goal paused、长时间无输出）并重新发提示继续跑
+    #[command(alias = "kp")]
     Keep(KeepArgs),
     /// 清理：按 [limits] 配置清理已退出/空闲过久/超内存的会话（ensure 也会自动执行）
+    #[command(alias = "pr")]
     Prune(PruneArgs),
     /// goal 模式（委托独立二进制 vibe-goal）：plan/approve/start/status/evidence/achieve/block/pause/resume/extend/abandon/clear/hook/install
+    #[command(alias = "go")]
     Goal(GoalArgs),
     /// 环境体检：tmux、claude、快捷启动器、systemd linger、Pillow 等
+    #[command(alias = "doc")]
     Doctor(DoctorArgs),
     /// 查看可观测性事件日志（谁在什么时候做了什么导致会话变化）
+    #[command(alias = "e")]
     Events(EventsArgs),
     /// 打印当前生效的配置路径与内容
+    #[command(alias = "cfg")]
     Config,
+    /// 自动更新：检查 GitHub Releases 的新版本（--check 只看）、下载当前平台归档、
+    /// 校验 SHA256 后替换本地安装的二进制并自动刷新软链/补全
+    #[command(alias = "up")]
+    Update(UpdateArgs),
     /// 内部：外层 tmux 里的临时 view 会话入口（由 attach 自动调用）
     #[command(name = "_view", hide = true)]
     View(ViewArgs),
@@ -595,6 +615,28 @@ pub struct EventsArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct UpdateArgs {
+    /// 输出 JSON（覆盖全局 --json，放在别处也是同一效果）
+    #[arg(long)]
+    pub json: bool,
+    /// 只检查是否有新版本（已是最新退出 0，有新版本退出 2；不下载不替换）
+    #[arg(long)]
+    pub check: bool,
+    /// 已是最新也重新下载安装
+    #[arg(long)]
+    pub force: bool,
+    /// 安装指定版本，如 v0.2.0 或 0.2.0
+    #[arg(long)]
+    pub version: Option<String>,
+    /// 只显示将要下载的地址与目标路径，不下载不替换
+    #[arg(long)]
+    pub dry_run: bool,
+    /// 要替换的二进制路径（默认 VIBE_ANCHOR_BIN_PATH 或当前可执行文件）
+    #[arg(long)]
+    pub bin: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct DoctorArgs {
     /// 安装缺失的 tmux 全局 hook（client-detached 自动恢复 mode）
     #[arg(long)]
@@ -612,6 +654,38 @@ mod tests {
 
     fn v(items: &[&str]) -> Vec<String> {
         items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 不变量：每个用户可见子命令都必须有短别名，且主名/别名互不冲突。
+    /// 漏加别名、加重复别名（如两个子命令都用 `c`）都会在这里失败。
+    #[test]
+    fn every_visible_subcommand_has_a_unique_alias() {
+        use std::collections::HashSet;
+        let mut names: HashSet<String> = HashSet::new();
+        let mut aliases: HashSet<String> = HashSet::new();
+        for sc in Cli::command().get_subcommands() {
+            let name = sc.get_name().to_string();
+            if sc.is_hide_set() {
+                // 内部子命令（_view/_view-cleanup/_rescue）不要求别名，但也不许和用户命令撞名
+                assert!(names.insert(name.clone()), "隐藏命令 `{name}` 重名");
+                continue;
+            }
+            let its = sc.get_all_aliases().collect::<Vec<_>>();
+            assert!(
+                !its.is_empty(),
+                "子命令 `{name}` 没有短别名：给命令加 #[command(alias = \"..\")]"
+            );
+            assert!(names.insert(name.clone()), "子命令名 `{name}` 重复");
+            for a in its {
+                assert!(a.len() <= 4, "`{name}` 的别名 `{a}` 太长（最多 4 个字符）");
+                assert!(!names.contains(a), "`{name}` 的别名 `{a}` 与子命令名冲突");
+                assert!(aliases.insert(a.to_string()), "别名 `{a}` 被多个子命令共用");
+            }
+        }
+        // 最常见的短名不能被隐藏命令或新别名占用
+        for core in ["a", "l", "k", "n", "s", "p", "c", "d", "r", "g", "sw"] {
+            assert!(!names.contains(core), "短名 `{core}` 被当成了子命令名");
+        }
     }
 
     #[test]

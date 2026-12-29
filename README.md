@@ -38,7 +38,7 @@ Copy this prompt into Claude Code; it will download and verify the release binar
 ```text
 Install vibe-anchor and vibe-goal on this machine for me.
 1. Run the vibe-anchor release installer: curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
-   (set VIBE_ANCHOR_VERSION=v0.1.0 to pin a version; it runs `vibe-anchor install --systemd` and verifies SHA256SUMS).
+   (set VIBE_ANCHOR_VERSION=v0.2.0 to pin a version; it runs `vibe-anchor install --systemd` and verifies SHA256SUMS).
 2. Install the standalone goal engine `vibe-goal`:
    git clone https://github.com/vibe-coding-labs/vibe-goal.git && cd vibe-goal && ./install.sh
    (during the split test the repo is private, so use SSH/`gh` auth or an existing local checkout; it installs ~/.local/bin/vibe-goal and runs `vibe-goal install` to add the /vibe-goal slash command plus Stop/SessionStart hooks, idempotent).
@@ -52,11 +52,28 @@ Install vibe-anchor and vibe-goal on this machine for me.
 curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh | bash
 
 # pin a version and/or customize the install directory
-VIBE_ANCHOR_VERSION=v0.1.0 VIBE_ANCHOR_INSTALL_DIR=~/.local/bin \
+VIBE_ANCHOR_VERSION=v0.2.0 VIBE_ANCHOR_INSTALL_DIR=~/.local/bin \
   bash -c "$(curl -fsSL https://github.com/vibe-coding-labs/vibe-anchor/releases/latest/download/install.sh)"
 ```
 
 The release installer verifies the archive against the release `SHA256SUMS` before installing `~/.local/bin/vibe-anchor`.
+
+### Update
+
+```bash
+vibe-anchor update --check   # exits 0 when current, 2 when a newer release exists
+vibe-anchor update           # download → verify SHA256SUMS → swap the binary → re-run `install`
+vc up                        # same thing, short alias
+```
+
+`update` reads `https://api.github.com/repos/vibe-coding-labs/vibe-anchor/releases/latest`,
+picks `vibe-anchor-<version>-<target-triple>.tar.gz` for your platform (Linux x86_64/aarch64
+gnu or musl, macOS x86_64/arm64), checks it against `SHA256SUMS`, keeps the old binary as
+`vibe-anchor.prev`, and rolls back if the new one cannot run. `--version v0.2.0` installs a
+specific release, `--force` reinstalls the latest, `--dry-run` only prints the plan,
+`--json` prints machine-readable output. It goes through `curl`, same as `install.sh`;
+`VIBE_ANCHOR_REPO`, `VIBE_ANCHOR_API_URL`, `VIBE_ANCHOR_RELEASE_BASE_URL`,
+`VIBE_ANCHOR_BIN_PATH` and `VIBE_ANCHOR_GITHUB_TOKEN` override the defaults.
 
 ### From source
 
@@ -133,6 +150,8 @@ vibe-anchor is essentially "anchor any terminal TUI in tmux + multi-session mana
 
 ### Shorter forms
 
+Every user-visible subcommand has a short alias — type it exactly like the full name:
+
 ```bash
 cd ~/github/foo
 vibe-claude            # exactly 1 session here → attach directly; otherwise open the TUI
@@ -147,6 +166,21 @@ vcp / vcc / vcg        # = prompt / capture / global
 vce                    # = events (observability event log)
 vibe-claude reconcile  # re-claim sessions after a directory rename, report stray/orphan sessions
 ```
+
+Full alias table (prefix-matching also works: `vc sta<TAB>` completes `start`):
+
+| Command | Alias | Command | Alias | Command | Alias |
+|---|---|---|---|---|---|
+| `list` | `ls` `l` | `global` | `g` | `start` | `st` |
+| `new` | `n` | `attach` | `a` | `anchor` | `an` |
+| `release` | `r` | `detach` | `d` | `send` | `s` |
+| `capture` | `c` | `switch` | `sw` | `kill` | `k` |
+| `prompt` | `p` | `run` | `ru` | `restart` | `re` |
+| `ensure` | `en` | `rename` | `mv` | `install` | `i` |
+| `autostart` | `as` | `recover` | `rec` | `reconcile` | `rc` |
+| `keep` | `kp` | `prune` | `pr` | `goal` | `go` |
+| `doctor` | `doc` | `events` | `e` | `config` | `cfg` |
+| `update` | `up` | | | | |
 
 ### Switching the launch script in place?
 

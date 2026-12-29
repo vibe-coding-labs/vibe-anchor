@@ -14,9 +14,9 @@ _va_bin() {
 # 子命令及别名
 _va_subcommands() {
   printf '%s\n' \
-    list ls l global g start new n attach a release r detach d send s capture c anchor run \
-    restart switch sw kill k prompt p ensure rename install autostart recover reconcile keep \
-    goal doctor config help
+    list ls l global g start st new n attach a release r detach d send s capture c anchor an run ru \
+    restart re switch sw kill k prompt p ensure en rename mv install i autostart as recover rec \
+    reconcile rc keep kp prune pr goal go doctor doc events e config cfg update up help
 }
 
 # 启动器列表：PATH 与 ~/.local/bin 里的内置 AI CLI（claude/codex/opencode/gemini/…）与 cc-*（跳过 .bak）
@@ -148,7 +148,7 @@ _va_targets() {
 # 子命令名前缀（用于判断某个词是不是已知子命令）
 _va_is_subcmd() {
   case "$1" in
-    list|ls|l|global|g|start|new|n|attach|a|release|r|detach|d|send|s|capture|c|anchor|run|restart|switch|sw|kill|k|prompt|p|ensure|rename|install|autostart|recover|reconcile|keep|prune|goal|doctor|config|help) return 0 ;;
+    list|ls|l|global|g|start|st|new|n|attach|a|release|r|detach|d|send|s|capture|c|anchor|an|run|ru|restart|re|switch|sw|kill|k|prompt|p|ensure|en|rename|mv|install|i|autostart|as|recover|rec|reconcile|rc|keep|kp|prune|pr|goal|go|doctor|doc|events|e|config|cfg|update|up|help) return 0 ;;
   esac
   return 1
 }
@@ -284,7 +284,7 @@ _va_complete() {
       return 0
       ;;
     --launcher|-l)
-      if [[ "$sub" == "start" || "$sub" == "new" || "$sub" == "prompt" ]]; then
+      if [[ "$sub" == "start" || "$sub" == "st" || "$sub" == "new" || "$sub" == "n" || "$sub" == "prompt" || "$sub" == "p" ]]; then
         COMPREPLY=($(compgen -W "$(_va_launchers "$cur")" -- "$cur"))
         return 0
       fi
@@ -296,12 +296,24 @@ _va_complete() {
     if [[ "$cur" == -* ]]; then
       COMPREPLY=($(compgen -W "--json -t --tui --help --version -h -V" -- "$cur"))
     else
-      # 子命令用 compgen 按前缀过滤；目标由 _va_targets 自己过滤（含纯数字按序号后缀）。
-      # 像 UUID（>=4 位十六进制/连字符）时只补 session-id，不再混入子命令与目录。
+      # 纯数字是会话短号（vc 2 = 第 2 个会话），只补目标，不混子命令：
+      # 否则 vc 2<TAB> 会冒出 run/ru/re 这类同前缀子命令。
+      # 像 UUID（>=4 位十六进制/连字符）时只补 session-id，同样不混子命令与目录。
+      # 其余（含空输入）先补会话/启动器目标（用户最常用），再补子命令。
       local t
       local -a _cands=()
       case "$cur" in
-        ""|-*) ;;
+        ""|*[!0-9]*) ;;
+        *)
+          while IFS= read -r t; do
+            [[ -n "$t" ]] && _cands+=("$t")
+          done < <(_va_targets "$cur")
+          COMPREPLY=("${_cands[@]}")
+          return 0
+          ;;
+      esac
+      case "$cur" in
+        -*) ;;
         *[!0-9a-fA-F-]*) ;;
         *)
           if [[ ${#cur} -ge 4 ]]; then
@@ -315,7 +327,7 @@ _va_complete() {
       esac
       while IFS= read -r t; do
         [[ -n "$t" ]] && _cands+=("$t")
-      done < <(compgen -W "$(_va_subcommands)" -- "$cur"; _va_attach_targets "$cur")
+      done < <(_va_attach_targets "$cur"; compgen -W "$(_va_subcommands)" -- "$cur")
       COMPREPLY=("${_cands[@]}")
     fi
     return 0
@@ -324,7 +336,7 @@ _va_complete() {
   # 子命令之后的补全
   local sub_cmd=""
   case "$sub" in
-    new|n|start)
+    new|n|start|st)
       # 第一个位置参数是启动器
       local pos=0 j
       local skip_next=0
@@ -347,7 +359,7 @@ _va_complete() {
         return 0
       fi
       ;;
-    restart)
+    restart|re)
       # 选项：--launcher/-l 后补启动器；--resume-id/--arg/--env 后不补；否则补目标或选项
       case "$prev" in
         --launcher|-l)
@@ -423,7 +435,7 @@ _va_complete() {
       fi
       return 0
       ;;
-    attach|a|release|r|detach|d|send|s|capture|c|anchor|run|kill|k|rename|prompt|p|autostart|keep|recover|reconcile|ensure)
+    attach|a|release|r|detach|d|send|s|capture|c|anchor|an|run|ru|kill|k|rename|mv|prompt|p|autostart|as|keep|kp|recover|rec|reconcile|rc|ensure|en)
       # 第一个位置参数：会话/目录（若还没给）
       local pos=0 j
       for ((j = i + 1; j < COMP_CWORD; j++)); do
@@ -435,7 +447,7 @@ _va_complete() {
         esac
       done
       if [[ $pos -eq 0 || "$sub" == "kill" || "$sub" == "k" ]]; then
-        if [[ "$sub" == "rename" ]]; then
+        if [[ "$sub" == "rename" || "$sub" == "mv" ]]; then
           COMPREPLY=($(compgen -W "$(_va_targets "$cur")" -- "$cur"))
           return 0
         fi
@@ -451,27 +463,44 @@ _va_complete() {
         fi
         return 0
       fi
-      if [[ "$sub" == "rename" ]]; then
+      if [[ "$sub" == "rename" || "$sub" == "mv" ]]; then
         return 0
       fi
       ;;
-    goal)
+    goal|go)
       if [[ $COMP_CWORD -eq $((i + 1)) ]]; then
         COMPREPLY=($(compgen -W "plan task-add approve start status current evidence achieve block pause resume extend abandon clear hook install uninstall help json" -- "$cur"))
         return 0
       fi
       return 0
       ;;
-    doctor)
+    doctor|doc)
       if [[ "$cur" == -* ]]; then
         COMPREPLY=($(compgen -W "--fix --json" -- "$cur"))
       fi
       return 0
       ;;
-    install)
+    install|i)
       if [[ "$cur" == -* ]]; then
         COMPREPLY=($(compgen -W "--systemd --shell-hook --link-aliases" -- "$cur"))
       fi
+      return 0
+      ;;
+    events|e)
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "--session -s --tail -n --json" -- "$cur"))
+      elif [[ -n "$prev" && "$prev" != -* ]]; then
+        COMPREPLY=($(compgen -W "$(_va_targets "$cur")" -- "$cur"))
+      fi
+      return 0
+      ;;
+    update|up)
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "--check --json --force --dry-run --version --bin" -- "$cur"))
+      fi
+      return 0
+      ;;
+    config|cfg)
       return 0
       ;;
     list|ls|l)

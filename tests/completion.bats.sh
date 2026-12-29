@@ -41,6 +41,12 @@ run_comp() {
   _va_complete
 }
 
+check_not() {
+  local name="$1" bad="$2"; shift 2
+  run_comp "$@"
+  if printf '%s\n' "${COMPREPLY[@]}" | grep -qx -- "$bad"; then fail=$((fail+1)); echo "  ✗ [$name] 不应出现：$bad（实际：${COMPREPLY[*]:0:5}）"; else pass=$((pass+1)); echo "  ✓ $name"; fi
+}
+
 check() {
   local name="$1" expect="$2"; shift 2
   run_comp "$@"
@@ -104,6 +110,39 @@ check "vcs 选项补全" "--launcher,--attach,--no-attach,--dry-run" vcs --
 check "vcs 前缀 c<TAB> 补启动器" "cc-agent,cc-agent-001" vcs c
 check "vcs --launcher 后补启动器" "cc-agent,cc-agent-001" vcs vibe-anchor-2 --launcher cc-agent
 check "vcs --resume-id 后不补目标" "" vcs vibe-anchor-2 --resume-id ""
+
+# 8) 子命令短别名：每个用户可见子命令都应有别名，且补全表/分派都要认
+# 顶层候选：新别名出现在空 TAB 的候选列表里
+check "顶层候选含新别名 st/an/up 等" "st,an,ru,re,en,mv,i,as,rec,rc,kp,pr,go,doc,e,cfg,update,up" vc ""
+# start 的别名 st 后补启动器（与 start/new 一致）
+check "vc st 后补启动器" "claude,cc-agent-001" vc st ""
+check "vc st 前缀补启动器" "cc-agent,cc-agent-001" vc st cc-agent
+check "vc st --launcher 后补启动器" "cc-agent,cc-agent-001" vc st --launcher cc-agent
+# restart 的别名 re 后补目标
+check "vc re 后补会话" "vibe-anchor-2" vc re ""
+# rename 的别名 mv 后只补目标
+check "vc mv 后补会话" "vibe-anchor-2" vc mv ""
+# attach/kill 风格子命令的别名（an/ru）后补目标
+check "vc an 后补会话" "vibe-anchor-2" vc an ""
+check "vc ru 后补会话" "vibe-anchor-2" vc ru ""
+# goal 的别名 go：位置参数补 goal 自身子命令
+check "vc go 后补 goal 子命令" "plan,task-add,start,status,current,evidence,achieve,block,extend,abandon,clear,help" vc go ""
+# install 的别名 i / doctor 的别名 doc：选项
+check "vc i -- 补 install 选项" "--systemd,--shell-hook,--link-aliases" vc i --
+check "vc doc -- 补 doctor 选项" "--fix,--json" vc doc --
+# events 的别名 e
+check "vc e -- 补 events 选项" "--session,--tail,--json" vc e --
+# config 的别名 cfg：无候选
+check_not "vc cfg 后不补子命令" "plan" vc cfg ""
+# update 预留别名 up：选项
+check "vc up -- 补 update 选项" "--check,--json,--force,--dry-run" vc up --
+# 纯数字短号只补会话，不混子命令/目录
+run_comp vc 2
+if printf '%s\n' "${COMPREPLY[@]}" | grep -qx "vibe-anchor-2" && ! printf '%s\n' "${COMPREPLY[@]}" | grep -qx "va-"; then
+  pass=$((pass+1)); echo "  ✓ 纯数字短号只补会话短写"
+else
+  fail=$((fail+1)); echo "  ✗ 纯数字短号补全异常：${COMPREPLY[*]:0:5}"
+fi
 
 echo "completion e2e: $pass passed, $fail failed"
 [[ $fail -eq 0 ]]

@@ -61,6 +61,14 @@ jobs:
         if: runner.os == 'Linux'
         run: bash tests/restart_e2e.sh ./target/release/vibe-anchor
 
+      - name: Rescue e2e test (launcher exit / view watchdog)
+        if: runner.os == 'Linux'
+        run: bash tests/rescue_e2e.sh ./target/release/vibe-anchor
+
+      - name: Update e2e test (fake GitHub releases over 127.0.0.1)
+        if: runner.os == 'Linux'
+        run: bash tests/update_e2e.sh ./target/release/vibe-anchor
+
       - name: Smoke test binary
         run: ./target/release/vibe-anchor --version
 

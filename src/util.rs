@@ -221,22 +221,6 @@ pub fn parse_session_name(name: &str) -> Option<(&str, usize)> {
     Some((slug, n))
 }
 
-pub fn human_duration(secs: i64) -> String {
-    if secs < 0 {
-        return "-".into();
-    }
-    if secs < 60 {
-        return format!("{secs}s");
-    }
-    if secs < 3600 {
-        return format!("{}m", secs / 60);
-    }
-    if secs < 86400 {
-        return format!("{}h{}m", secs / 3600, (secs % 3600) / 60);
-    }
-    format!("{}d{}h", secs / 86400, (secs % 86400) / 3600)
-}
-
 /// 相对时间：x 分钟前 / x 小时 x 分钟前 / x 天 x 小时 x 分钟前。
 pub fn human_ago(secs: i64) -> String {
     if secs < 0 {

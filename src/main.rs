@@ -12,6 +12,7 @@ mod templates;
 mod term;
 mod tmux;
 mod tui;
+mod update;
 mod util;
 
 use clap::Parser;

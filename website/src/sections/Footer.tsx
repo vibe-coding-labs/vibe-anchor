@@ -9,7 +9,7 @@ export default function Footer() {
           <a href="https://github.com/vibe-coding-labs/vibe-anchor" target="_blank" rel="noreferrer">
             GitHub 仓库
           </a>
-          <span>v0.1.0</span>
+          <span>v0.2.0</span>
           <span>Rust 开源 CLI · 本地运行 · 零外部资源</span>
         </span>
       </div>
