@@ -6030,7 +6030,10 @@ mod launch_pane_command_tests {
         let good = "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-c237a5de-...scope";
         let judge = |cg: &str| cg.contains(".service/") && !cg.contains("tmux-spawn-");
         assert!(judge(bad), "service control-group 应判为危险");
-        assert!(!judge(good), "tmux-spawn scope 是 tmux 自己的派生 scope，不该报警");
+        assert!(
+            !judge(good),
+            "tmux-spawn scope 是 tmux 自己的派生 scope，不该报警"
+        );
         // 实测：本机内层 server 当前归属（tmux 3.4 自动收编）
         let real = "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-c237a5de-6276-4ef6-a662-4c1e56b5c957.scope";
         assert!(!judge(real));

@@ -1721,7 +1721,10 @@ mod v4_watchdog_tests {
         );
         assert!(res.is_ok(), "会话回来后必须接上，实际：{res:?}");
         assert_eq!(seen, 6, "应在第 6 次尝试成功");
-        assert!(slept_total > 1000, "应真的等待过重建窗口，实际 {slept_total}ms");
+        assert!(
+            slept_total > 1000,
+            "应真的等待过重建窗口，实际 {slept_total}ms"
+        );
         assert!(slept_total <= ATTACH_BUDGET_MS, "总等待不得超预算");
     }
 
@@ -1766,10 +1769,17 @@ mod v4_watchdog_tests {
             &mut || now.get(),
         );
         let err = res.expect_err("预算耗尽必须报错");
-        assert!(err.contains("can't find session"), "错误应含 stderr 原因：{err}");
+        assert!(
+            err.contains("can't find session"),
+            "错误应含 stderr 原因：{err}"
+        );
         assert!(err.contains(&format!("n{seen}")), "应带最后一次原因：{err}");
         // 预算 2s / 间隔 0.5s ⇒ 4 次等待 + 首次 + 收尾最后一次，不会无限打转
         assert!(seen <= 6, "预算内尝试次数过多：{seen}");
-        assert!(now.get() <= 2_000 + ATTACH_RETRY_INTERVAL_MS, "超预算：{}", now.get());
+        assert!(
+            now.get() <= 2_000 + ATTACH_RETRY_INTERVAL_MS,
+            "超预算：{}",
+            now.get()
+        );
     }
 }

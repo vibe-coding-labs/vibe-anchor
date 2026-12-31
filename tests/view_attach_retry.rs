@@ -11,7 +11,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 fn script_path(name: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests").join(name)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join(name)
 }
 
 fn bin_path() -> Option<PathBuf> {
