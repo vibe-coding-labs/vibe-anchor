@@ -42,6 +42,7 @@
 ### ops
 
 - [2027-01-01 反复重启缓解与恢复手册](ops/2027-01-01-mce-core5-mitigation-runbook.md) — core 5 隔离服务、rasdaemon、mce-health-check.sh、内核 7.0.0-56 升级、BIOS/CPU 硬件后续与回滚步骤。
+- [2027-01-01 MCE 复发监控告警方案与彻底修复结论](ops/2027-01-01-mce-monitoring-alerting.md) — 会否复发/彻底修复条件、001 本机 timer + 关机标记 + 002 外部看门狗 + 飞书告警组件清单、告警后处理步骤与自测命令。
 
 ### guides
 

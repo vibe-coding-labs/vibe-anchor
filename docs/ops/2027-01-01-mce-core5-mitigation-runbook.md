@@ -3,6 +3,7 @@
 - 日期：2027-01-01
 - 适用主机：`local-server-001`（192.168.1.83，ASUS TUF GAMING X570-PLUS (WI-FI)，BIOS 4204）
 - 根因报告见 [2027-01-01-repeated-reboot-mce-rootcause.md](../audits/2027-01-01-repeated-reboot-mce-rootcause.md)
+- 复发监控与告警方案见 [2027-01-01-mce-monitoring-alerting.md](2027-01-01-mce-monitoring-alerting.md)（mce-watch / mce-peer-watch / 飞书告警 / 自测命令）
 
 ## 已实施的软件侧缓解（2027-01-01）
 
