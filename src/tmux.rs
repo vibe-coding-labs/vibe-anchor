@@ -56,6 +56,18 @@ pub const WATCHER_POLL_MS: u64 = 1000;
 /// 连续多少次「探测到目标不可用」才真动手（detach / 救出）。
 pub const WATCHER_RESCUE_MISSES: u32 = 2;
 
+/// `_view` 里等内层会话「回来」的总时间预算（毫秒）。
+///
+/// 内层 tmux server 重启 / `ensure` 重建会话期间，`attach-session` 会以退出码 1
+/// 立刻失败（stderr `no sessions` / `can't find session`）。旧实现只做 3 次共 <1 秒的
+/// 重试就放弃，于是正好落在这段窗口里的 `vc` 就把人弹回外层，用户看到的就是
+/// 「进入会话后立刻退出」。把预算拉到 10 秒，覆盖会话重建 + 一次 ensure 轮询。
+pub const ATTACH_BUDGET_MS: u64 = 10_000;
+
+/// `_view` 重试 attach 的间隔（毫秒）；预算内至少能试
+/// `ATTACH_BUDGET_MS / ATTACH_RETRY_INTERVAL_MS + 1` 次。
+pub const ATTACH_RETRY_INTERVAL_MS: u64 = 500;
+
 /// 进程内监视器的句柄：attach 返回后置 finished 让线程自行退出。
 struct StuckWatchdog {
     #[allow(dead_code)]
@@ -360,21 +372,128 @@ impl Tmux {
     /// `detach-client -t <本客户端 tty>`，让 attach 立刻返回，上层（`_view` / 直接
     /// attach 的 `vc a`）随即走既有收尾路径把人切回原窗口。
     pub fn attach_session_raw(&self, target: &str) -> Result<(), String> {
+        // 必须接管终端（stdin/stdout 继承），所以只能用 output() 不行；这里手动把
+        // stderr 抓出来（stdout 仍留给终端）：tmux 对「会话不存在 / server 已退出 /
+        // 被别的东西占着」只在 stderr 上说话，退出码一律是 1。丢掉它就只剩一个
+        // 无法诊断的「退出码 1」——2027-01-01 那次「进入会话后立刻弹回」正是被它掩盖：
+        // 真实原因是内层 tmux server 在 attach 窗口里重启了（stderr `no sessions`），
+        // 而事件里只留下「tmux attach 退出码 1」。
         let mut c = self.cmd();
         c.args(["attach-session", "-t", target]);
         c.env_remove("TMUX").env_remove("TMUX_PANE");
         let watchdog = self.spawn_inner_stuck_watchdog(target);
-        let st = c.status().map_err(|e| format!("tmux attach 失败：{e}"))?;
+        c.stderr(std::process::Stdio::piped());
+        let child = c.spawn().map_err(|e| format!("tmux attach 失败：{e}"))?;
+        let out = child
+            .wait_with_output()
+            .map_err(|e| format!("tmux attach 等待失败：{e}"))?;
         if let Some(w) = watchdog {
             w.finished.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        if st.success() {
-            Ok(())
+        if out.status.success() {
+            return Ok(());
+        }
+        let code = out.status.code().unwrap_or(-1);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let reason = attach_failure_reason(&stderr);
+        if reason.is_empty() {
+            Err(format!("tmux attach 退出码 {code}"))
         } else {
-            Err(format!("tmux attach 退出码 {}", st.code().unwrap_or(-1)))
+            Err(format!("tmux attach 退出码 {code}：{reason}"))
         }
     }
+}
 
+/// 从 tmux attach 的 stderr 里抽出「一句话原因」，给事件日志和用户提示用。
+///
+/// tmux 3.4 的常见输出：`no sessions`（server 刚起/所有会话刚没）、
+/// `can't find session: va-xxx`（会话不存在）、`no server running on <socket>`、
+/// `[server exited]`（attach 期间 server 死了）、`can't find client: /dev/pts/N`。
+/// 取最后一条非空且最能说明死因的行（tmux 常在结尾打 `[server exited]`，那才是最贴切的）。
+pub fn attach_failure_reason(stderr: &str) -> String {
+    let lines: Vec<&str> = stderr
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect();
+    // 优先用最能说明死因的那行；都没有就退回最后一行。
+    if let Some(l) = lines
+        .iter()
+        .rev()
+        .find(|l| l.contains("server exited") || l.contains("no server"))
+    {
+        return (*l).to_string();
+    }
+    lines.last().copied().unwrap_or("").to_string()
+}
+
+/// attach 失败算不算「等一会儿就会好」。
+///
+/// 内层 server 重启 / ensure 刚把会话重建完的瞬间，tmux 的 stderr 只会是
+/// `no sessions`、`can't find session: xxx`、`no server running ...`、`[server exited]`。
+/// 这些都属于瞬时，应当等会话回来再 attach，而不是立刻放弃把人弹回外层。
+/// 只有退出码、没有 stderr（`tmux attach 退出码 1` 后面没有原因）时无法诊断，也按瞬时
+/// 处理：等待有预算上限，多等一会最多浪费 10 秒，比「刚进去就被弹回」好。
+/// 其余（`can't find client`、`open terminal failed`、可执行文件都找不到）不属于瞬时，
+/// 再等也不会变好，别白白占着 view。
+pub fn attach_failure_is_transient(reason: &str) -> bool {
+    let r = reason.to_ascii_lowercase();
+    r.contains("no sessions")
+        || r.contains("can't find session")
+        || r.contains("no server running")
+        || r.contains("server exited")
+        // 没有 stderr 可诊断的裸退出码 1
+        || r.trim_end().ends_with("退出码 1")
+}
+
+/// 在时间预算内反复尝试 `attach`，直到成功、遇到非瞬时失败、或预算耗尽（返回最后一次错误）。
+///
+/// 抽成独立函数是为了能离线测：`sleep` 与时钟都可注入，不需要真的起 tmux。
+/// 语义：
+/// - 第 1 次立刻试，不等待；
+/// - 失败且属于瞬时（会话/server 正被重建）→ 等 `interval` 再试，直到 `deadline`；
+/// - 失败且非瞬时（配置错、tty 被占）→ 立刻放弃，别让用户白等；
+/// - 成功 → 立即返回。
+pub fn attach_with_budget<T, F, S>(
+    budget_ms: u64,
+    interval_ms: u64,
+    mut attempt: F,
+    mut sleep: S,
+    now_ms: &mut T,
+) -> Result<(), String>
+where
+    T: FnMut() -> u64,
+    F: FnMut(u32) -> Result<(), String>,
+    S: FnMut(u64),
+{
+    let start = now_ms();
+    let deadline = start.saturating_add(budget_ms);
+    let mut attempts: u32 = 0;
+    loop {
+        attempts += 1;
+        if attempts > 1 {
+            // 按间隔等，但不越过预算：剩下的时间不够一个间隔就按剩余时间睡。
+            let left = deadline.saturating_sub(now_ms());
+            if left == 0 {
+                break;
+            }
+            sleep(left.min(interval_ms));
+        }
+        match attempt(attempts) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                if !attach_failure_is_transient(&e) || now_ms() >= deadline {
+                    return Err(e);
+                }
+            }
+        }
+    }
+    // 预算耗尽：再试最后一次，把它真实的错误带回去（而不是编一个「超时」）。
+    attempts += 1;
+    attempt(attempts)
+}
+
+impl Tmux {
     /// 起一个线程周期性探测内层目标 pane；确认已死（launcher 退出、remain-on-exit
     /// 留下的死画面）后，用 `detach-client -t <tty>` 把这次 attach 的客户端精确
     /// 摘下来。
@@ -579,6 +698,46 @@ impl Tmux {
     }
     pub fn has_session(&self, name: &str) -> bool {
         self.run(&["has-session", "-t", name]).is_ok()
+    }
+
+    /// 本 socket 上 tmux server 的 PID 与开机时长（秒）；server 没起时返回 None。
+    ///
+    /// 2027-01-01 的「进入会话后立刻退出」背后是内层 server 换代：同一个 view 目标
+    /// 在几十秒内两次 attach 都撞上 `no sessions`。ensure/doctor 用这个判据看出
+    /// 「server 又重启了」，而不是只在会话层看（会话重启时 server 可能一起换代）。
+    pub fn server_pid_and_uptime(&self) -> Option<(u32, u64)> {
+        let pid: u32 = self
+            .run(&["display-message", "-p", "#{pid}"])
+            .ok()?
+            .trim()
+            .parse()
+            .ok()?;
+        let started = self
+            .run(&["display-message", "-p", "#{start_time}"])
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(started);
+        Some((pid, now.saturating_sub(started)))
+    }
+
+    /// 本 socket 的 tmux server 落在哪个 cgroup。
+    ///
+    /// tmux 3.4 的 `tmux-spawn-*.scope`（或其 daemon 化后的父 scope）决定了 server 的
+    /// 生死：这些 scope 是 systemd 收编的瞬态单元，任何把进程挂进 oneshot 服务
+    /// （例如 `vibe-anchor ensure` 的 control-group）的做法，都会在该单位结束时
+    /// 把整个 cgroup（含 server 与所有 pane）一起 SIGTERM/SIGKILL。doctor 把它摊开给用户看。
+    pub fn server_cgroup(&self) -> Option<String> {
+        let pid = self.server_pid_and_uptime()?.0;
+        let cg = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+        cg.lines()
+            .next()
+            .and_then(|l| l.rsplit(':').next())
+            .map(|s| s.trim().to_string())
     }
 
     pub fn get_opt(&self, target: &str, key: &str) -> String {
@@ -1469,5 +1628,148 @@ mod v4_watchdog_tests {
         let q = shell_quote("it's a session");
         assert_eq!(q, "'it'\\''s a session'");
         assert!(!q.starts_with("\""));
+    }
+
+    #[test]
+    fn attach_failure_reason_prefers_the_dying_line() {
+        // tmux 先报「会话没了」，接着报 server 退出：后者才是真正的死因。
+        assert_eq!(
+            attach_failure_reason("no sessions\n[server exited]\n"),
+            "[server exited]"
+        );
+        assert_eq!(
+            attach_failure_reason("can't find session: va-demo-1"),
+            "can't find session: va-demo-1"
+        );
+        assert_eq!(
+            attach_failure_reason("  no server running on /tmp/tmux-1000/va  "),
+            "no server running on /tmp/tmux-1000/va"
+        );
+        // 空 stderr（例如 tmux 只给了退出码）：给空串，由调用方退化成「退出码 N」。
+        assert_eq!(attach_failure_reason(""), "");
+        assert_eq!(attach_failure_reason("\n \n"), "");
+    }
+
+    #[test]
+    fn attach_failure_transient_matches_session_gone_messages() {
+        // 会话/server 瞬时不可用 → 值得等一会再试（这是「进入会话后立刻退出」的触发条件）。
+        for reason in [
+            "tmux attach 退出码 1：no sessions",
+            "tmux attach 退出码 1：can't find session: va-demo-1",
+            "tmux attach 退出码 1：[server exited]",
+            "tmux attach 退出码 1：no server running on /tmp/tmux-1000/va",
+            "tmux attach 退出码 1",
+        ] {
+            assert!(
+                attach_failure_is_transient(reason),
+                "应判为瞬时失败：{reason}"
+            );
+        }
+        // 真正的配置/占用错误不该白等 10 秒。
+        for reason in [
+            "tmux attach 失败：No such file or directory (os error 2)",
+            "tmux attach 退出码 1：can't find client: /dev/pts/99",
+            "tmux attach 退出码 1：open terminal failed: not a terminal",
+        ] {
+            assert!(
+                !attach_failure_is_transient(reason),
+                "不该判为瞬时失败：{reason}"
+            );
+        }
+    }
+
+    #[test]
+    fn attach_budget_covers_at_least_a_dozen_attempts() {
+        // 预算必须覆盖「ensure 重建会话」的窗口（现场实测从失败到会话回来约 0~8 秒），
+        // 且不能长到让用户以为卡死。间隔固定在 500ms，预算内至少能试 10 次以上。
+        assert!(
+            ATTACH_BUDGET_MS >= 5_000,
+            "预算太短，撞上 server 重启窗口仍会弹回"
+        );
+        assert!(ATTACH_BUDGET_MS <= 30_000, "预算太长，失败时用户会以为卡死");
+        assert!(ATTACH_RETRY_INTERVAL_MS > 0);
+        assert!(
+            ATTACH_BUDGET_MS / ATTACH_RETRY_INTERVAL_MS >= 10,
+            "预算内重试次数太少"
+        );
+    }
+
+    #[test]
+    fn retries_until_session_comes_back_within_budget() {
+        // 2027-01-01 现场：attach 立刻失败（server 正在重启），会话几秒后回来。
+        // 旧实现最多 3 次、总共 <1 秒就放弃；新实现必须在预算内接上。
+        let now = std::cell::Cell::new(0u64);
+        let mut seen = 0u32;
+        let mut slept_total = 0u64;
+        let res = attach_with_budget(
+            ATTACH_BUDGET_MS,
+            ATTACH_RETRY_INTERVAL_MS,
+            |n| {
+                seen = n;
+                // 会话在第 6 次尝试（约 2.5 秒后）回来
+                if n < 6 {
+                    Err("tmux attach 退出码 1：no sessions".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+            |ms| {
+                slept_total += ms;
+                now.set(now.get() + ms);
+            },
+            &mut || now.get(),
+        );
+        assert!(res.is_ok(), "会话回来后必须接上，实际：{res:?}");
+        assert_eq!(seen, 6, "应在第 6 次尝试成功");
+        assert!(slept_total > 1000, "应真的等待过重建窗口，实际 {slept_total}ms");
+        assert!(slept_total <= ATTACH_BUDGET_MS, "总等待不得超预算");
+    }
+
+    #[test]
+    fn non_transient_failure_gives_up_immediately() {
+        // tty 被占 / 配置错误再等也不会好：只该试一次，不能占着 view 干等 10 秒。
+        let now = std::cell::Cell::new(0u64);
+        let mut seen = 0u32;
+        let mut slept_total = 0u64;
+        let res = attach_with_budget(
+            ATTACH_BUDGET_MS,
+            ATTACH_RETRY_INTERVAL_MS,
+            |n| {
+                seen = n;
+                Err("tmux attach 退出码 1：can't find client: /dev/pts/99".to_string())
+            },
+            |ms| {
+                slept_total += ms;
+                now.set(now.get() + ms);
+            },
+            &mut || now.get(),
+        );
+        assert!(res.is_err(), "非瞬时失败不该被吞掉");
+        assert_eq!(seen, 1, "非瞬时失败只应尝试一次");
+        assert_eq!(slept_total, 0, "非瞬时失败不该睡眠等待");
+        assert!(res.unwrap_err().contains("can't find client"));
+    }
+
+    #[test]
+    fn budget_exhaustion_returns_the_real_last_error() {
+        // 会话一直没回来：预算耗尽后要带回最后一次的真实原因，而不是编一个「超时」。
+        let now = std::cell::Cell::new(0u64);
+        let mut seen = 0u32;
+        let res = attach_with_budget(
+            2_000,
+            ATTACH_RETRY_INTERVAL_MS,
+            |n| {
+                seen = n;
+                Err(format!("tmux attach 退出码 1：can't find session: n{n}"))
+            },
+            |ms| now.set(now.get() + ms),
+            &mut || now.get(),
+        );
+        let err = res.expect_err("预算耗尽必须报错");
+        assert!(err.contains("can't find session"), "错误应含 stderr 原因：{err}");
+        assert!(err.contains(&format!("n{seen}")), "应带最后一次原因：{err}");
+        // 预算 2s / 间隔 0.5s ⇒ 4 次等待 + 首次 + 收尾最后一次，不会无限打转
+        assert!(seen <= 6, "预算内尝试次数过多：{seen}");
+        assert!(now.get() <= 2_000 + ATTACH_RETRY_INTERVAL_MS, "超预算：{}", now.get());
     }
 }

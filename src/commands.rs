@@ -4069,35 +4069,41 @@ fn cmd_view(ctx: &mut Ctx, args: ViewArgs) -> Result<i32, String> {
     if ctx.tmux.get_opt(&name, tmux::OPT_PREV_MODE).is_empty() {
         let _ = ctx.tmux.set_opt(&name, tmux::OPT_PREV_MODE, &prev);
     }
-    // 内层 attach 可能撞上目标会话刚被重建/瞬间切换；做 2 次短重试，失败时把原因
-    // 显示到外层客户端（display-message -c tty）而不是让用户「什么都没发生就弹回」。
+    // 内层 attach 可能撞上目标会话刚被重建 / 内层 server 正在重启的窗口：那时 tmux
+    // 立刻以退出码 1 失败（stderr `no sessions` / `can't find session`）。旧实现只做
+    // 3 次共 <1 秒的重试就放弃，于是正好落进窗口的 `vc` 会把人弹回外层，用户看到的
+    // 就是「进入会话后立刻退出」（2027-01-01 现场：attach 失败与 ensure 跑完同秒）。
+    // 现在按 `ATTACH_BUDGET_MS` 的时间预算重试：瞬时失败就等 `ATTACH_RETRY_INTERVAL_MS`
+    // 再来一次，目标会话回来即 attach 成功；只有非瞬时失败（配置错/tty 被占）或
+    // 预算耗尽才放弃，并在收尾时把真实原因显示给用户而不是「什么都没发生就弹回」。
     let mut attach_err = None;
     let mut attempts = 0;
+    let start = std::time::Instant::now();
     // setup 完成（不管后面 attach 成没成，失败也要让 cleanup hook 知道原因）：
     // 阶段改成 running，失败原因写进 view 的 session option，由 _view-cleanup 读到并显示。
-    for attempt in 0..3 {
-        attempts = attempt + 1;
-        match ctx.tmux.attach_session_raw(&name) {
-            Ok(()) => {
-                attach_err = None;
-                break;
-            }
-            Err(e) => {
-                crate::events::log_with(
-                    "view.attach_failed",
-                    &name,
-                    &format!("attempt {attempts}/3 failed: {e}"),
-                    json!({"attempt": attempts, "client_tty": args.client_tty}),
-                );
-                let transient = e.contains("can't find session")
-                    || e.contains("no such session")
-                    || e.contains("退出码 1");
-                attach_err = Some(e);
-                if !transient || attempt == 2 {
-                    break;
+    {
+        let mut clock = || start.elapsed().as_millis() as u64;
+        let res = tmux::attach_with_budget(
+            tmux::ATTACH_BUDGET_MS,
+            tmux::ATTACH_RETRY_INTERVAL_MS,
+            |n| {
+                attempts = n;
+                let r = ctx.tmux.attach_session_raw(&name);
+                if let Err(e) = &r {
+                    crate::events::log_with(
+                        "view.attach_failed",
+                        &name,
+                        &format!("attempt {n} failed: {e}"),
+                        json!({"attempt": n, "client_tty": args.client_tty}),
+                    );
                 }
-                std::thread::sleep(Duration::from_millis(250));
-            }
+                r
+            },
+            |ms| std::thread::sleep(Duration::from_millis(ms)),
+            &mut clock,
+        );
+        if let Err(e) = res {
+            attach_err = Some(e);
         }
     }
     if let Some(view) = &my_view {
@@ -4883,6 +4889,42 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
         true,
         format!("托管 {managed} / 全部 {total}"),
     ));
+    // 内层 server 的换代与 cgroup 归属（2027-01-01「进入会话后立刻退出」的两个现场判据）：
+    // - uptime 很短 ⇒ server 刚重启，attach 若撞在这个窗口里会以 `no sessions` 失败；
+    // - cgroup 落在 *.service（而非 tmux-spawn-*.scope） ⇒ server 被 oneshot 单位的
+    //   control-group 托管，该单位一停就会连带杀掉 server 与全部 pane。
+    match ctx.tmux.server_pid_and_uptime() {
+        Some((pid, uptime)) => {
+            let cg = ctx.tmux.server_cgroup().unwrap_or_default();
+            let in_service = cg.contains(".service/") && !cg.contains("tmux-spawn-");
+            lines.push((
+                "tmux-server".into(),
+                !in_service,
+                format!(
+                    "pid {pid}，已运行 {}（{}）{}",
+                    util::human_span(uptime as i64),
+                    if cg.is_empty() { "cgroup 未知" } else { &cg },
+                    if uptime < 60 {
+                        "；刚重启过，若紧接着进入会话失败属正常，可稍等重进"
+                    } else {
+                        ""
+                    }
+                ),
+            ));
+            if in_service {
+                lines.push((
+                    "tmux-server-cgroup".into(),
+                    false,
+                    "内层 server 绑在 oneshot 单位的 control-group 上：该单位结束时会连带杀掉 server（vibe-anchor 自身 ensure 已用 detached 单位规避；第三方挂载需自行排查）".into(),
+                ));
+            }
+        }
+        None => lines.push((
+            "tmux-server".into(),
+            false,
+            "内层 tmux server 未运行（`va ensure` 会按 registry 拉起）".into(),
+        )),
+    }
     if ctx.json {
         let v: Vec<_> = lines
             .iter()
@@ -5977,5 +6019,20 @@ mod launch_pane_command_tests {
             .expect("must set remain-on-exit");
         let exec_pos = c.find("exec \"$0\"").expect("must exec script");
         assert!(set_pos < exec_pos, "remain-on-exit 必须先于启动脚本：{c}");
+    }
+
+    #[test]
+    fn tmux_server_cgroup_ownership_is_readable_from_doctor() {
+        // doctor 的判据：server 落在 *.service/（而不是 tmux-spawn-*.scope）就说明它被
+        // oneshot 单位的 control-group 托管，单位一停会连带杀掉 server 与全部 pane
+        // （2027-01-01 内层 server 换代、attach 撞上 `no sessions` 的成因链）。
+        let bad = "/user.slice/user-1000.slice/user@1000.service/vibe-anchor-ensure.service";
+        let good = "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-c237a5de-...scope";
+        let judge = |cg: &str| cg.contains(".service/") && !cg.contains("tmux-spawn-");
+        assert!(judge(bad), "service control-group 应判为危险");
+        assert!(!judge(good), "tmux-spawn scope 是 tmux 自己的派生 scope，不该报警");
+        // 实测：本机内层 server 当前归属（tmux 3.4 自动收编）
+        let real = "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-c237a5de-6276-4ef6-a662-4c1e56b5c957.scope";
+        assert!(!judge(real));
     }
 }

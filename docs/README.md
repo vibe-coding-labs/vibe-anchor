@@ -31,6 +31,7 @@
 
 ### audits
 
+- [2027-01-01 `vc` 进入会话后立刻退出根因](audits/2027-01-01-vc-exit-rootcause.md) — 内层 tmux server 换代 + `_view` 重试预算 <1 秒 + attach 丢掉 stderr 三者叠加；附修复、红/绿回归与 detached 单位缓解。
 - [2026-12-29 会话隔离与多 AI CLI 支持](audits/2026-12-29-session-isolation.md) — 逐环审计 goal 的会话隔离链路，并对比 Claude Code / Codex CLI / Gemini CLI / Qwen Code / OpenCode / Cursor CLI / Aider 的会话机制，给出按协议族接入的方案。
 - [2026-12-29 仓库结构约定审查](audits/2026-12-29-structure-findings.md) — 一次性扫描两仓的同类「组织/结构约定」问题（docs 布局、索引、TESTFIXTURE、示例配置、PR/Issue 入口），15 项发现中标出已修/遗留及验证命令。
 - [2027-01-01 local-server-001 反复重启根因报告](audits/2027-01-01-repeated-reboot-mce-rootcause.md) — 12-31 一天 9 次硬复位：AMD MC5 Bank 5 不可纠正错误（物理核 core 5，cpu5/cpu21）+ data fabric sync flood，附完整时间线与排除项。
