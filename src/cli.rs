@@ -225,6 +225,11 @@ pub enum Command {
     /// 自动更新检查（内部：由后台 timer 每分钟驱动，按间隔节流）
     #[command(name = "_tick", hide = true)]
     Tick,
+    /// 内部：内层 tmux server 的专用持有单元里常驻的占位进程（见 templates::TMUX_HOLDER_SERVICE）。
+    /// 它只负责让 unit cgroup 一直存在；server 与 pane 被迁入同一个 cgroup 后，
+    /// 即使该进程被替换，迁入的进程也不受影响（systemd 的 KillMode=process 只杀主进程）。
+    #[command(name = "_tmux-holder", hide = true)]
+    TmuxHolder,
 }
 
 #[derive(Args, Debug, Clone)]

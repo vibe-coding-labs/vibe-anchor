@@ -30,10 +30,9 @@ fn main() {
         // 绝不在用户命令路径上等网络；未到期/开关关闭零 IO。
         // 用户手动敲 `vc up` 时跳过（用户已经在更新，不必再查）；
         // `_tick` 自己也不再拉起（它就是那条后台进程）。
-        if !is_manual_update(&raw)
-            && !is_internal_tick(&raw)
-            && let Ok(cfg) = config::Config::load()
-        {
+        let cfg_check =
+            !is_manual_update(&raw) && !is_internal_tick(&raw) && !is_internal_tmux_holder(&raw);
+        if cfg_check && let Ok(cfg) = config::Config::load() {
             auto_update::spawn_background_if_due(&cfg.update);
         }
     }
@@ -51,6 +50,11 @@ fn is_manual_update(raw: &[std::ffi::OsString]) -> bool {
 /// 是否是内部 `_tick`（它由 CLI 启动或 timer 拉起，自己不再派生后台 tick）。
 fn is_internal_tick(raw: &[std::ffi::OsString]) -> bool {
     first_subcommand(raw).is_some_and(|s| s == "_tick")
+}
+
+/// 是否是内部 `_tmux-holder` 常驻占位进程（后台长活，不触发自动更新检查）。
+fn is_internal_tmux_holder(raw: &[std::ffi::OsString]) -> bool {
+    first_subcommand(raw).is_some_and(|s| s == "_tmux-holder")
 }
 
 /// 跳过前导全局参数，返回第一个位置参数（子命令名）。

@@ -736,8 +736,12 @@ fn install_into(dir: &Path, url: &str, asset: &str, target: &Path) -> Result<Pat
     println!("刷新软链 / 补全 / shell hook（vibe-anchor install）");
     // 子进程带 INTERNAL_ENV：否则 install 进程启动时的自动更新 tick 会再查一次，
     // 刚更新完就发起网络请求既无意义又可能递归（update → install → tick）。
+    // 自更新发生在 systemd 管理的机器上：带上 `--systemd`（与 install.sh 一致）刷新
+    // ensure/update 单元与内层 tmux server 的专用持有单元（vibe-anchor-tmux.service，
+    // 2027-01-01 全部会话同时退出事故的根治），否则新版本升级后持有单元永远装不上。
+    // 没有 systemd 的机器（systemctl 不可用）由 install_with 自己降级为提示，不致命。
     match Command::new(target)
-        .arg("install")
+        .args(["install", "--systemd"])
         .env(crate::INTERNAL_ENV, "1")
         .output()
     {

@@ -72,6 +72,37 @@ Environment=PATH=%h/.local/bin:%h/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
 Restart=no
 "#;
 
+/// 内层 tmux server 的专用持有单元（2027-01-01 全部 va 会话同时退出事故的根治）。
+///
+/// 背景：tmux 3.4 给每个 pane 建 `tmux-spawn-<uuid>.scope`（`KillMode=control-group`）；
+/// server 本身不建 scope，而是继承**首次触发 `new-session` 的调用者**的 cgroup。
+/// 如果那个调用者在外层 pane scope、ensure 的 oneshot 单位或别的临时 scope 里，
+/// 该单位一结束/被 stop，整个 cgroup 连同 server 与全部会话一起被 SIGTERM。
+///
+/// 这里建一个永远活着的用户级 service：`KillMode=process`（停单元只杀 `_tmux-holder`
+/// 自己，不连坐控制组里迁进来的 server 与 pane），`Restart=always` 保证持有者崩了
+/// 立刻补一个，避免 unit cgroup 被回收导致 server 暴露。运行期由
+/// `tmux::ensure_server_in_holder_unit` 把 server pid 写进本单元 cgroup.procs 迁入。
+const TMUX_HOLDER_SERVICE: &str = r#"[Unit]
+Description=vibe-anchor tmux server holder (keeps the inner -L va tmux server out of transient scope/oneshot control-groups)
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/va _tmux-holder
+Environment=PATH=%h/.local/bin:%h/bin:%h/.cargo/bin:/usr/local/bin:/usr/bin:/bin
+Environment=VIBE_ANCHOR_INTERNAL=1
+KillMode=process
+Restart=always
+RestartSec=1
+
+[Install]
+WantedBy=default.target
+"#;
+
+/// 专用持有单元的 unit 名（写死；运行期读 `/proc/<pid>/cgroup` 的路径里认它）。
+pub const TMUX_HOLDER_UNIT: &str = "vibe-anchor-tmux.service";
+
 // ---- shell hook（claude 子会话里的 `va` 包装）----
 
 const SHELL_HOOK: &str = r#"#!/bin/bash
@@ -321,6 +352,26 @@ pub fn install_with(
             Ok(s) => msg.push(format!("启用 systemd timer 失败（退出码 {:?}），可手动执行：systemctl --user enable --now vibe-anchor-ensure.timer", s.code())),
             Err(e) => msg.push(format!("systemctl 不可用（{e}），跳过启用；请手动执行 systemctl --user enable --now vibe-anchor-ensure.timer")),
         }
+        // 内层 server 的专用持有单元（幂等：已启用则 enable --now 保持运行，不重启它）。
+        write_file(
+            &unit_dir.join(TMUX_HOLDER_UNIT),
+            &tmux_holder_service(&self_exe.display().to_string()),
+        )?;
+        msg.push(format!(
+            "写入 {} 下的 {TMUX_HOLDER_UNIT}",
+            unit_dir.display()
+        ));
+        let _ = Command::new("systemctl")
+            .args(["--user", "daemon-reload"])
+            .status();
+        match Command::new("systemctl")
+            .args(["--user", "enable", "--now", TMUX_HOLDER_UNIT])
+            .status()
+        {
+            Ok(s) if s.success() => msg.push("tmux server 持有单元已启用".into()),
+            Ok(s) => msg.push(format!("启用持有单元失败（退出码 {:?}），可手动执行：systemctl --user enable --now {TMUX_HOLDER_UNIT}", s.code())),
+            Err(e) => msg.push(format!("systemctl 不可用（{e}），跳过启用持有单元；请手动执行 systemctl --user enable --now {TMUX_HOLDER_UNIT}")),
+        }
         if update_on {
             match Command::new("systemctl")
                 .args(["--user", "enable", "--now", "vibe-anchor-update.timer"])
@@ -337,6 +388,11 @@ pub fn install_with(
         }
     }
     Ok(msg)
+}
+
+/// 专用持有单元内容（`self_exe` 为当前二进制绝对路径；`ExecStart` 跑 `_tmux-holder`）。
+pub fn tmux_holder_service(self_exe: &str) -> String {
+    TMUX_HOLDER_SERVICE.replace("%h/.local/bin/va", self_exe)
 }
 
 /// 自动更新单元文件（纯函数，便于单测）。开关开启返回 service + timer；
@@ -438,6 +494,32 @@ mod tests {
         assert!(
             update_unit_files("/opt/x/bin/vibe-anchor", false).is_empty(),
             "关闭自动更新时不应生成 update 单元"
+        );
+    }
+
+    /// 专用持有单元：`_tmux-holder` 前台、KillMode=process（停 unit 不连坐 server）、
+    /// Restart=always（持有者崩了自动补）、WantedBy=default.target、执行的是传入二进制。
+    #[test]
+    fn tmux_holder_service_has_safe_directives() {
+        let svc = tmux_holder_service("/opt/x/bin/vibe-anchor");
+        assert_eq!(TMUX_HOLDER_UNIT, "vibe-anchor-tmux.service");
+        assert!(
+            svc.contains("ExecStart=/opt/x/bin/vibe-anchor _tmux-holder"),
+            "ExecStart 必须跑 _tmux-holder：{svc}"
+        );
+        assert!(svc.contains("Type=simple"), "持有者应常驻前台：{svc}");
+        assert!(
+            svc.contains("KillMode=process"),
+            "必须是 KillMode=process，停 unit 时不能杀迁入 cgroup 的 server/pane：{svc}"
+        );
+        assert!(
+            svc.contains("Restart=always"),
+            "持有者意外退出要自动补起，避免 unit cgroup 被回收：{svc}"
+        );
+        assert!(svc.contains("WantedBy=default.target"));
+        assert!(
+            svc.contains("Environment=VIBE_ANCHOR_INTERNAL=1"),
+            "持有者进程是内部进程，不应再触发自动更新 tick：{svc}"
         );
     }
 }

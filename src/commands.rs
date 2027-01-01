@@ -141,6 +141,7 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::ViewCleanup(a)) => with_ctx(json, |ctx| cmd_view_cleanup(ctx, a)),
         Some(Command::Rescue(a)) => cmd_rescue(a),
         Some(Command::Tick) => with_ctx(json, |ctx| cmd_tick(ctx)),
+        Some(Command::TmuxHolder) => cmd_tmux_holder(),
     }
 }
 
@@ -1597,7 +1598,39 @@ pub(crate) fn tmux_start(
             last_state: String::new(),
         });
     })?;
+    // 2027-01-01 根治：刚 new-session 的 server 可能落在调用者 scope 或 tmux-spawn-*.scope 里，
+    // 立刻迁入自有持有单元（失败只记事件，不影响本次启动）。
+    let _ = ensure_server_cgroup(ctx);
     ctx.tmux.session_pid(name)
+}
+
+/// 把内层 server 迁入专用持有单元（`tmux::ensure_server_in_holder_unit`）。
+/// 只写 cgroup.procs 迁出，绝不 stop 任何真实 unit/scope；失败记事件、绝不返回错误把主流程带崩。
+fn ensure_server_cgroup(ctx: &Ctx) -> tmux::HolderMove {
+    if ctx.cfg.tmux.socket.is_empty() {
+        return tmux::HolderMove::NoServer;
+    }
+    let mv = tmux::ensure_server_in_holder_unit(&ctx.tmux);
+    match &mv {
+        tmux::HolderMove::Moved { pid, from, to } => {
+            events::log_with(
+                "server.cgroup_moved",
+                "",
+                &mv.describe(),
+                json!({"pid": pid, "from": from, "to": to}),
+            );
+        }
+        tmux::HolderMove::Skipped { pid, from, reason } => {
+            events::log_with(
+                "server.cgroup_move_skipped",
+                "",
+                &mv.describe(),
+                json!({"pid": pid, "from": from, "reason": reason}),
+            );
+        }
+        tmux::HolderMove::NoServer | tmux::HolderMove::AlreadyOwned { .. } => {}
+    }
+    mv
 }
 
 fn set_meta(
@@ -3683,6 +3716,12 @@ fn cmd_ensure(ctx: &mut Ctx, args: EnsureArgs) -> Result<i32, String> {
     auto_reconcile(ctx);
     ctx.reload_registry();
     let mut report = Vec::new();
+    // 先把内层 server 迁到专用持有单元（有 server 才做；dry-run 也迁，因为这是安全兜底而非会话变更）。
+    if let tmux::HolderMove::Moved { pid, from, to } = ensure_server_cgroup(ctx) {
+        report.push(format!(
+            "server cgroup 迁入自有持有单元：pid {pid}（{from} → {to}）"
+        ));
+    }
     let mut started = 0;
     // 0) 给在用的老 view 补「不会被踢出外层 tmux」的护栏。护栏只在新版 `vc a` 那一刻挂上，
     //    而用户手上常有一批旧版创建、正在用的 view；它们一旦 pane 退出就会被 detach 出去。
@@ -4323,6 +4362,16 @@ fn cmd_tick(ctx: &mut Ctx) -> Result<i32, String> {
     Ok(0)
 }
 
+/// `_tmux-holder`：专用持有单元（vibe-anchor-tmux.service）里的常驻占位进程。
+/// 不做任何事，只是让该 unit 一直 active、它的 cgroup 一直存在，供内层 tmux server
+/// 与 pane 迁入；即使它被 systemd 重启（新 PID 进同一 cgroup），已迁入的 server
+/// 仍留在该 cgroup 里不受影响。收到 SIGTERM/SIGINT 正常终止。
+fn cmd_tmux_holder() -> i32 {
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(3600));
+    }
+}
+
 /// 一行式 status-line 提示（`display-message` 只能显示单行：会话名 + 退出码 + 重开入口）。
 fn rescue_status_line(session: &str, code: i32) -> String {
     format!(
@@ -4891,15 +4940,17 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
     ));
     // 内层 server 的换代与 cgroup 归属（2027-01-01「进入会话后立刻退出」的两个现场判据）：
     // - uptime 很短 ⇒ server 刚重启，attach 若撞在这个窗口里会以 `no sessions` 失败；
-    // - cgroup 落在 *.service（而非 tmux-spawn-*.scope） ⇒ server 被 oneshot 单位的
-    //   control-group 托管，该单位一停就会连带杀掉 server 与全部 pane。
+    // - cgroup 不在 vibe-anchor 自有的持有单元（vibe-anchor-tmux.service）里 ⇒ server 可能
+    //   被别的单位/scope 的 control-group 连带杀掉（tmux 3.4 的 pane scope、ensure 的
+    //   oneshot 单位等），运行期自愈（tmux_start / ensure）本应已把它迁走。
     match ctx.tmux.server_pid_and_uptime() {
         Some((pid, uptime)) => {
             let cg = ctx.tmux.server_cgroup().unwrap_or_default();
-            let in_service = cg.contains(".service/") && !cg.contains("tmux-spawn-");
+            let class = tmux::classify_server_cgroup(&cg);
+            let ok = class == tmux::ServerCgroup::OwnHolder;
             lines.push((
                 "tmux-server".into(),
-                !in_service,
+                ok,
                 format!(
                     "pid {pid}，已运行 {}（{}）{}",
                     util::human_span(uptime as i64),
@@ -4911,12 +4962,26 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
                     }
                 ),
             ));
-            if in_service {
-                lines.push((
+            match class {
+                tmux::ServerCgroup::OwnHolder => {}
+                tmux::ServerCgroup::TmuxSpawnScope => lines.push((
                     "tmux-server-cgroup".into(),
                     false,
-                    "内层 server 绑在 oneshot 单位的 control-group 上：该单位结束时会连带杀掉 server（vibe-anchor 自身 ensure 已用 detached 单位规避；第三方挂载需自行排查）".into(),
-                ));
+                    format!(
+                        "内层 server 落在 tmux-spawn-*.scope（tmux 3.4 给 pane 建的瞬态 scope，KillMode=control-group）里：该 scope 结束/被停时会连带杀掉 server 与全部 pane；运行 `va ensure` 或 `va install --systemd` 让自愈把它迁入自有持有单元 {}",
+                        tmux::HOLDER_UNIT
+                    ),
+                )),
+                tmux::ServerCgroup::Foreign => lines.push((
+                    "tmux-server-cgroup".into(),
+                    false,
+                    format!(
+                        "内层 server 绑在非自有的控制组（{}）上：该单位结束时会连带杀掉 server；`va ensure` 会把它迁入自有持有单元 {}，若仍失败请确认用户级 systemd 可用（systemctl --user status {}）",
+                        if cg.is_empty() { "cgroup 未知" } else { &cg },
+                        tmux::HOLDER_UNIT,
+                        tmux::HOLDER_UNIT
+                    ),
+                )),
             }
         }
         None => lines.push((
@@ -6023,19 +6088,40 @@ mod launch_pane_command_tests {
 
     #[test]
     fn tmux_server_cgroup_ownership_is_readable_from_doctor() {
-        // doctor 的判据：server 落在 *.service/（而不是 tmux-spawn-*.scope）就说明它被
-        // oneshot 单位的 control-group 托管，单位一停会连带杀掉 server 与全部 pane
-        // （2027-01-01 内层 server 换代、attach 撞上 `no sessions` 的成因链）。
-        let bad = "/user.slice/user-1000.slice/user@1000.service/vibe-anchor-ensure.service";
-        let good = "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-c237a5de-...scope";
-        let judge = |cg: &str| cg.contains(".service/") && !cg.contains("tmux-spawn-");
-        assert!(judge(bad), "service control-group 应判为危险");
-        assert!(
-            !judge(good),
-            "tmux-spawn scope 是 tmux 自己的派生 scope，不该报警"
+        // doctor 的判据改为「server 是否在 vibe-anchor 自有的持有单元（vibe-anchor-tmux.service）里」：
+        // 在自有单元里 ⇒ 安全（安全单元 KillMode=process / Restart=always 不连坐控制组）；
+        // 在 tmux-spawn-*.scope（tmux 3.4 给 pane 建的瞬态 scope）或别的 service（如 ensure 的
+        // oneshot 单位）里 ⇒ 危险，单位一结束/被停就连带杀掉 server 与全部 pane
+        // （2027-01-01 事故根因；docs/audits/2027-01-01-vc-all-sessions-exit-incident.md）。
+        let unit = tmux::HOLDER_UNIT;
+        let base = "/user.slice/user-1000.slice/user@1000.service";
+        let good = format!("{base}/app.slice/{unit}");
+        let bad_scope = format!("{base}/tmux-spawn-c237a5de-6276-4ef6-a662-4c1e56b5c957.scope");
+        let bad_service = format!("{base}/vibe-anchor-ensure.service");
+        let assume = |cg: &str| tmux::classify_server_cgroup_for(cg, unit);
+        assert_eq!(
+            assume(&good),
+            tmux::ServerCgroup::OwnHolder,
+            "自有持有单元应放行：{good}"
         );
-        // 实测：本机内层 server 当前归属（tmux 3.4 自动收编）
-        let real = "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-c237a5de-6276-4ef6-a662-4c1e56b5c957.scope";
-        assert!(!judge(real));
+        // 末尾带 `/` 的变体（某些 systemctl 输出形态）也要认
+        assert_eq!(assume(&format!("{good}/")), tmux::ServerCgroup::OwnHolder);
+        assert_eq!(
+            assume(&bad_scope),
+            tmux::ServerCgroup::TmuxSpawnScope,
+            "tmux-spawn scope 应判危险（tmux 3.4 pane scope 一停就连坐）：{bad_scope}"
+        );
+        assert_eq!(
+            assume(&bad_service),
+            tmux::ServerCgroup::Foreign,
+            "ensure 的 oneshot 单位应判危险：{bad_service}"
+        );
+        // 空/未知 cgroup 不能当安全
+        assert_eq!(assume(""), tmux::ServerCgroup::Foreign);
+        // 旧判据（只放行 tmux-spawn scope、对自有 service 报警）在新语义下是反的：
+        // 本机实测的 tmux-spawn scope 必须不再被放行
+        let real = "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-46f7a549-82ac-4904-8d18-f2d60fec5b6e.scope";
+        assert_ne!(assume(real), tmux::ServerCgroup::OwnHolder);
+        assert_eq!(assume(real), tmux::ServerCgroup::TmuxSpawnScope);
     }
 }

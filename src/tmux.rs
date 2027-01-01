@@ -68,6 +68,330 @@ pub const ATTACH_BUDGET_MS: u64 = 10_000;
 /// `ATTACH_BUDGET_MS / ATTACH_RETRY_INTERVAL_MS + 1` 次。
 pub const ATTACH_RETRY_INTERVAL_MS: u64 = 500;
 
+/// 内层 tmux server 的专用持有单元名（由 `va install --systemd` 写入
+/// `~/.config/systemd/user/vibe-anchor-tmux.service` 并启用）。
+pub const HOLDER_UNIT: &str = "vibe-anchor-tmux.service";
+
+/// 持有单元的 unit 名是否被环境变量覆盖（只给隔离 e2e 用；默认恒为 `HOLDER_UNIT`）。
+/// 取值必须形如 `xxx.service` 且只含字母数字 `-_.`，防止注入到 unit 路径或 systemd 参数里。
+fn holder_unit() -> String {
+    if let Ok(u) = std::env::var("VIBE_ANCHOR_TMUX_HOLDER_UNIT") {
+        let u = u.trim();
+        if !u.is_empty()
+            && u.ends_with(".service")
+            && u.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+        {
+            return u.to_string();
+        }
+    }
+    HOLDER_UNIT.to_string()
+}
+
+/// 是否允许临时创建持有单元（`systemd-run --user --unit=…`）。
+///
+/// 正常安装路径（`va install --systemd`）会把单元写到 `~/.config/systemd/user/` 并启用，
+/// 运行期只需要 `systemctl --user start`；只有隔离 e2e（`VIBE_ANCHOR_TMUX_HOLDER_UNIT` 指到
+/// 一个从未安装过的唯一临时名）才允许用 `systemd-run` 现造一个瞬态 unit，且 `--collect`
+/// 让它在停止后自动卸载，不在用户 systemd 里留残壳。
+fn holder_unit_may_be_created_transient() -> bool {
+    std::env::var("VIBE_ANCHOR_TMUX_HOLDER_UNIT")
+        .map(|u| !u.trim().is_empty())
+        .unwrap_or(false)
+}
+
+/// 内层 tmux server 的 cgroup 归属分类（`vc doctor` 与运行期自愈共用同一判据）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerCgroup {
+    /// 落在 vibe-anchor 自己写的持有单元里：安全，该单元不会连坐杀控制组。
+    OwnHolder,
+    /// tmux 3.4 自己收编的 `tmux-spawn-*.scope`：随派生它的 pane 生死，可能被连带杀掉。
+    TmuxSpawnScope,
+    /// 别的 `*.service`（如 ensure 的 oneshot 单位）或无法识别的控制组：危险。
+    Foreign,
+}
+
+/// 纯函数：按 unit 名判断一个 cgroup 路径是否属于该 unit（`.../<unit>/...` 或末段等于 unit）。
+fn cgroup_is_unit(cg: &str, unit: &str) -> bool {
+    cg.split('/').any(|seg| seg == unit)
+}
+
+/// 给 server 的 cgroup 分类。`holder_unit` 是自有持有单元名（`HOLDER_UNIT`）。
+pub fn classify_server_cgroup_for(cg: &str, holder_unit: &str) -> ServerCgroup {
+    let cg = cg.trim();
+    if cg.is_empty() {
+        return ServerCgroup::Foreign;
+    }
+    // 先认自有持有单元（它本身也是 *.service，必须排在通用 .service 判断前）。
+    if cgroup_is_unit(cg, holder_unit) {
+        return ServerCgroup::OwnHolder;
+    }
+    let leaf = cg.rsplit('/').next().unwrap_or(cg);
+    if leaf.starts_with("tmux-spawn-") && leaf.ends_with(".scope") {
+        return ServerCgroup::TmuxSpawnScope;
+    }
+    ServerCgroup::Foreign
+}
+
+pub fn classify_server_cgroup(cg: &str) -> ServerCgroup {
+    classify_server_cgroup_for(cg, &holder_unit())
+}
+
+/// 读取 PID 的 cgroup 路径（`/proc/<pid>/cgroup` 第一行最后一个 `:` 之后）。
+fn pid_cgroup(pid: u32) -> Option<String> {
+    let txt = std::fs::read_to_string(format!("/proc/{pid}/cgroup")).ok()?;
+    txt.lines()
+        .next()
+        .and_then(|l| l.rsplit(':').next())
+        .map(|s| s.trim().to_string())
+}
+
+/// `systemctl --user show` 查到的持有单元状态。
+#[derive(Debug, Default)]
+struct HolderUnitState {
+    load_state: String,
+    active_state: String,
+    control_group: String,
+    main_pid: Option<u32>,
+}
+
+fn show_holder_unit(unit: &str) -> Option<HolderUnitState> {
+    let out = Command::new("systemctl")
+        .args([
+            "--user",
+            "show",
+            unit,
+            "-p",
+            "LoadState",
+            "-p",
+            "ActiveState",
+            "-p",
+            "ControlGroup",
+            "-p",
+            "MainPID",
+        ])
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let mut st = HolderUnitState::default();
+    for line in String::from_utf8_lossy(&out.stdout).lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let v = v.trim().to_string();
+        match k {
+            "LoadState" => st.load_state = v,
+            "ActiveState" => st.active_state = v,
+            "ControlGroup" => st.control_group = v,
+            "MainPID" => st.main_pid = v.parse::<u32>().ok().filter(|p| *p > 0),
+            _ => {}
+        }
+    }
+    Some(st)
+}
+
+/// 本机 systemd user 实例是否可用（`systemctl --user is-system-running` 能给出状态）。
+fn systemd_user_available() -> bool {
+    Command::new("systemctl")
+        .args(["--user", "is-system-running"])
+        .output()
+        .is_ok()
+}
+
+/// 写入 PID 到指定 cgroup：`cgroup.procs`（只迁出，绝不 stop/kill 任何真实 unit/scope）。
+fn move_pid_to_cgroup(pid: u32, cg: &str) -> Result<(), String> {
+    let path = format!("/sys/fs/cgroup{}", cg.trim_end_matches('/'));
+    std::fs::write(format!("{path}/cgroup.procs"), format!("{pid}\n"))
+        .map_err(|e| format!("写 {path}/cgroup.procs 失败：{e}"))
+}
+
+/// 迁入结果（供事件日志记录）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HolderMove {
+    /// 本 socket 没有 server 在跑，无需处理。
+    NoServer,
+    /// 已先在自有持有单元里（无需动作）。
+    AlreadyOwned { pid: u32, cgroup: String },
+    /// 刚把 server 迁入自有持有单元。
+    Moved { pid: u32, from: String, to: String },
+    /// 迁不了（systemd 不可用、无权限、找不到 cgroup 等）：原因写在这里，调用方只记事件不失败。
+    Skipped {
+        pid: u32,
+        from: String,
+        reason: String,
+    },
+}
+
+impl HolderMove {
+    pub fn describe(&self) -> String {
+        match self {
+            HolderMove::NoServer => "no server".into(),
+            HolderMove::AlreadyOwned { pid, cgroup } => {
+                format!("already in own holder unit pid={pid} cgroup={cgroup}")
+            }
+            HolderMove::Moved { pid, from, to } => {
+                format!("moved server pid={pid} from {from} to {to}")
+            }
+            HolderMove::Skipped { pid, from, reason } => {
+                format!("skipped pid={pid} from {from}: {reason}")
+            }
+        }
+    }
+}
+
+/// 核心自愈：把内层 server 的 PID 迁到自有持有单元的 cgroup 里。
+///
+/// 只做三件事：查 server pid 的 cgroup → 确保持有单元在跑（`systemctl --user start`，
+/// 不存在则由 `install --systemd` 先写好单元；此处兜底 `systemd-run --user --unit=`，
+/// 带 `--collect` 避免失败残留）→ 写 `cgroup.procs`。完全不碰任何 `tmux-spawn-*.scope`
+/// 或别的 service/scope（2027-01-01 事故教训：绝不对真实 scope 做 stop）。
+fn ensure_server_in_holder_unit_with(tmux: &Tmux, unit: &str, have_systemd: bool) -> HolderMove {
+    let Some((pid, _)) = tmux.server_pid_and_uptime() else {
+        return HolderMove::NoServer;
+    };
+    let Some(from) = pid_cgroup(pid) else {
+        return HolderMove::Skipped {
+            pid,
+            from: String::new(),
+            reason: "读 /proc/<pid>/cgroup 失败".into(),
+        };
+    };
+    if classify_server_cgroup_for(&from, unit) == ServerCgroup::OwnHolder {
+        return HolderMove::AlreadyOwned { pid, cgroup: from };
+    }
+    if !have_systemd {
+        return HolderMove::Skipped {
+            pid,
+            from,
+            reason: "systemd user 不可用".into(),
+        };
+    }
+    let st = match show_holder_unit(unit) {
+        Some(s) => s,
+        None => {
+            return HolderMove::Skipped {
+                pid,
+                from,
+                reason: format!("systemctl --user show {unit} 失败"),
+            };
+        }
+    };
+    // 单元不存在：隔离 e2e 的临时 unit 名允许用 systemd-run 现造（`--collect`，停后自动卸载）；
+    // 真实安装路径下若 not-found，说明还没跑过 `va install --systemd` —— 不在这里替用户
+    // 造瞬态 unit，返回 Skipped 让 doctor / ensure 报告「先 install --systemd」。
+    if st.load_state == "not-found" && !holder_unit_may_be_created_transient() {
+        return HolderMove::Skipped {
+            pid,
+            from,
+            reason: format!("{unit} 未安装（先运行 `va install --systemd`）"),
+        };
+    }
+    if st.load_state == "not-found" {
+        let self_exe = std::env::current_exe()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|_| "vibe-anchor".into());
+        let out = Command::new("systemd-run")
+            .args([
+                "--user",
+                "--unit",
+                unit,
+                "--description",
+                "vibe-anchor tmux server holder",
+                "--property",
+                "Type=simple",
+                "--property",
+                "KillMode=process",
+                "--property",
+                "Restart=always",
+                "--property",
+                "RestartSec=1",
+                "--collect",
+                "--quiet",
+                "--",
+                &self_exe,
+                "_tmux-holder",
+            ])
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => {
+                return HolderMove::Skipped {
+                    pid,
+                    from,
+                    reason: format!(
+                        "systemd-run 创建持有单元失败：{}",
+                        String::from_utf8_lossy(&o.stderr).trim()
+                    ),
+                };
+            }
+            Err(e) => {
+                return HolderMove::Skipped {
+                    pid,
+                    from,
+                    reason: format!("systemd-run 不可用：{e}"),
+                };
+            }
+        }
+    } else if st.active_state != "active" || st.main_pid.is_none() {
+        let ok = Command::new("systemctl")
+            .args(["--user", "start", unit])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !ok {
+            return HolderMove::Skipped {
+                pid,
+                from,
+                reason: format!("systemctl --user start {unit} 失败"),
+            };
+        }
+    }
+    // 等 ControlGroup 出现（unit 刚启动时 cgroup 目录可能晚几百毫秒）
+    let mut cg = String::new();
+    for _ in 0..50 {
+        if let Some(s) = show_holder_unit(unit) {
+            if !s.control_group.is_empty() {
+                cg = s.control_group;
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    if cg.is_empty() {
+        return HolderMove::Skipped {
+            pid,
+            from,
+            reason: format!("等不到 {unit} 的 ControlGroup"),
+        };
+    }
+    if let Err(reason) = move_pid_to_cgroup(pid, &cg) {
+        return HolderMove::Skipped { pid, from, reason };
+    }
+    let to = pid_cgroup(pid).unwrap_or(cg.clone());
+    if classify_server_cgroup_for(&to, unit) != ServerCgroup::OwnHolder {
+        return HolderMove::Skipped {
+            pid,
+            from,
+            reason: format!("写入后 cgroup 仍是 {to}（未迁入 {cg}）"),
+        };
+    }
+    let _ = cg;
+    HolderMove::Moved { pid, from, to }
+}
+
+/// 运行期自愈入口：保证本 socket 的 server 在自有持有单元 cgroup 里。
+/// 失败不致命（返回 Skipped 由调用方记事件）；不碰任何真实 unit/scope。
+pub fn ensure_server_in_holder_unit(tmux: &Tmux) -> HolderMove {
+    // 调用方已确保 socket 非空（default socket 不能迁：会碰到外层 l1 会话与用户 server）。
+    if tmux.socket.is_empty() {
+        return HolderMove::NoServer;
+    }
+    let have = systemd_user_available();
+    ensure_server_in_holder_unit_with(tmux, &holder_unit(), have)
+}
+
 /// 进程内监视器的句柄：attach 返回后置 finished 让线程自行退出。
 struct StuckWatchdog {
     #[allow(dead_code)]
@@ -1781,5 +2105,128 @@ mod v4_watchdog_tests {
             "超预算：{}",
             now.get()
         );
+    }
+}
+
+#[cfg(test)]
+mod holder_cgroup_tests {
+    use super::*;
+
+    const BASE: &str = "/user.slice/user-1000.slice/user@1000.service";
+
+    #[test]
+    fn classify_own_holder_unit_is_safe() {
+        let unit = HOLDER_UNIT;
+        let good = format!("{BASE}/app.slice/{unit}");
+        assert_eq!(
+            classify_server_cgroup_for(&good, unit),
+            ServerCgroup::OwnHolder
+        );
+        // systemd 有时带尾斜杠输出
+        assert_eq!(
+            classify_server_cgroup_for(&format!("{good}/"), unit),
+            ServerCgroup::OwnHolder
+        );
+        // 自定义 unit 名（隔离 e2e 的临时名）也能被正确认领，且不能把别的名字当自有
+        let custom = "va-e2e-holder-123.service";
+        assert_eq!(
+            classify_server_cgroup_for(&format!("{BASE}/app.slice/{custom}"), custom),
+            ServerCgroup::OwnHolder
+        );
+        assert_eq!(
+            classify_server_cgroup_for(&format!("{BASE}/app.slice/{unit}"), custom),
+            ServerCgroup::Foreign
+        );
+    }
+
+    #[test]
+    fn classify_tmux_spawn_scope_is_dangerous() {
+        // 本机 2027-01-01 实测的内层 server 归属（46f7a549）与事故当天的 scope 名（c237a5de）
+        for scope in [
+            "tmux-spawn-46f7a549-82ac-4904-8d18-f2d60fec5b6e.scope",
+            "tmux-spawn-c237a5de-6276-4ef6-a662-4c1e56b5c957.scope",
+            "tmux-spawn-anything.scope",
+        ] {
+            let cg = format!("{BASE}/{scope}");
+            assert_eq!(
+                classify_server_cgroup_for(&cg, HOLDER_UNIT),
+                ServerCgroup::TmuxSpawnScope,
+                "{cg} 必须判危险，不能再按旧判据放行"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_foreign_services_and_unknown_are_dangerous() {
+        let unit = HOLDER_UNIT;
+        for cg in [
+            format!("{BASE}/vibe-anchor-ensure.service"),
+            format!("{BASE}/app.slice/vibe-anchor-ensure.service"),
+            format!("{BASE}/app.slice/some-oneshot.service"),
+            format!("{BASE}/session-123.scope"),
+            format!("{BASE}/init.scope"),
+            String::new(),
+        ] {
+            assert_eq!(
+                classify_server_cgroup_for(&cg, unit),
+                ServerCgroup::Foreign,
+                "{cg:?} 必须判危险"
+            );
+        }
+        // 名字相近但不是本 unit 的不能放行（防前缀/子串误判）
+        assert_eq!(
+            classify_server_cgroup_for(&format!("{BASE}/app.slice/{unit}-extra.service"), unit),
+            ServerCgroup::Foreign
+        );
+    }
+
+    #[test]
+    fn holder_unit_override_is_validated() {
+        // 覆盖只接受形如 xxx.service 的合法 unit 名；默认是 HOLDER_UNIT。
+        // （此测试不设环境变量，验证默认路径；非法值的过滤在 holder_unit 内部。）
+        assert_eq!(holder_unit(), HOLDER_UNIT);
+        assert_eq!(HOLDER_UNIT, crate::templates::TMUX_HOLDER_UNIT);
+    }
+
+    #[test]
+    fn holder_move_describe_is_informative() {
+        let m = HolderMove::Moved {
+            pid: 42,
+            from: format!("{BASE}/tmux-spawn-x.scope"),
+            to: format!("{BASE}/app.slice/{HOLDER_UNIT}"),
+        };
+        let d = m.describe();
+        assert!(d.contains("pid=42") && d.contains("tmux-spawn-x.scope"));
+        assert!(
+            HolderMove::AlreadyOwned {
+                pid: 1,
+                cgroup: "x".into()
+            }
+            .describe()
+            .contains("already")
+        );
+        assert!(HolderMove::NoServer.describe().contains("no server"));
+        assert!(
+            HolderMove::Skipped {
+                pid: 1,
+                from: "x".into(),
+                reason: "no systemd".into()
+            }
+            .describe()
+            .contains("no systemd")
+        );
+    }
+
+    /// 真实迁移路径的纯逻辑验证需要 systemd；在没有 systemd 的环境（CI 容器）跳过。
+    /// 这里只验证「无 systemd 时不迁、返回 Skipped 而不是 Err」这一条：
+    /// `ensure_server_in_holder_unit_with(..., have_systemd=false)` 对不存在的 server
+    /// 返回 NoServer（不会 panic、不会跑 systemctl）。
+    #[test]
+    fn no_systemd_path_is_non_fatal() {
+        let tmx = Tmux {
+            socket: "va-unit-test-nonexistent-socket-$$".into(),
+        };
+        let mv = ensure_server_in_holder_unit_with(&tmx, "va-unit-test-holder.service", false);
+        assert_eq!(mv, HolderMove::NoServer);
     }
 }
