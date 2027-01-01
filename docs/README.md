@@ -32,6 +32,8 @@
 ### audits
 
 - [2027-01-01 `vc` 进入会话后立刻退出根因](audits/2027-01-01-vc-exit-rootcause.md) — 内层 tmux server 换代 + `_view` 重试预算 <1 秒 + attach 丢掉 stderr 三者叠加；附修复、红/绿回归与 detached 单位缓解。
+- [2027-01-01 14:19 全部 `va-*` 会话同时退出事故复盘](audits/2027-01-01-vc-all-sessions-exit-incident.md) — 本 agent 误 `systemctl --user stop tmux-spawn-…scope` 连带杀掉内层 server 与全部会话；含时间线、影响范围、恢复现状与防再犯约定。
+- [2027-01-01 tmux server 反复被连带杀掉：彻底修复](audits/2027-01-01-vc-tmux-server-cgroup-fix.md) — 新增专用持有单元 `vibe-anchor-tmux.service`（`KillMode=process`）并在 `va new`/`va ensure` 把 server 迁入其 cgroup；doctor 判据与隔离 e2e 回归。
 - [2026-12-29 会话隔离与多 AI CLI 支持](audits/2026-12-29-session-isolation.md) — 逐环审计 goal 的会话隔离链路，并对比 Claude Code / Codex CLI / Gemini CLI / Qwen Code / OpenCode / Cursor CLI / Aider 的会话机制，给出按协议族接入的方案。
 - [2026-12-29 仓库结构约定审查](audits/2026-12-29-structure-findings.md) — 一次性扫描两仓的同类「组织/结构约定」问题（docs 布局、索引、TESTFIXTURE、示例配置、PR/Issue 入口），15 项发现中标出已修/遗留及验证命令。
 - [2027-01-01 local-server-001 反复重启根因报告](audits/2027-01-01-repeated-reboot-mce-rootcause.md) — 12-31 一天 9 次硬复位：AMD MC5 Bank 5 不可纠正错误（物理核 core 5，cpu5/cpu21）+ data fabric sync flood，附完整时间线与排除项。
