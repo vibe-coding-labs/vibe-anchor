@@ -71,7 +71,9 @@ vc up                        # same thing, short alias
 `update` reads `https://api.github.com/repos/vibe-coding-labs/vibe-anchor/releases/latest`,
 picks `vibe-anchor-<version>-<target-triple>.tar.gz` for your platform (Linux x86_64/aarch64
 gnu or musl, macOS x86_64/arm64), checks it against `SHA256SUMS`, keeps the old binary as
-`vibe-anchor.prev`, and rolls back if the new one cannot run. `--version v0.2.0` installs a
+`vibe-anchor.prev`, and rolls back if the new one cannot run. Concurrent `update` processes
+are serialized by `<state>/update.lock` (O_EXCL, pid/token/time, stale after 600s); the loser
+prints "另一个更新正在进行" and never touches the binary. `--version v0.2.0` installs a
 specific release, `--force` reinstalls the latest, `--dry-run` only prints the plan,
 `--json` prints machine-readable output. It goes through `curl`, same as `install.sh`;
 `VIBE_ANCHOR_REPO`, `VIBE_ANCHOR_API_URL`, `VIBE_ANCHOR_RELEASE_BASE_URL`,
@@ -211,7 +213,7 @@ Full alias table (prefix-matching also works: `vc sta<TAB>` completes `start`):
 | `autostart` | `as` | `recover` | `rec` | `reconcile` | `rc` |
 | `keep` | `kp` | `prune` | `pr` | `goal` | `go` |
 | `doctor` | `doc` | `events` | `e` | `config` | `cfg` |
-| `update` | `up` | | | | |
+| `update` | `up` | `bug-report` | `diag` | | |
 
 ### Switching the launch script in place?
 
@@ -331,7 +333,7 @@ Key mechanisms (inspired by `lokafinnsw/claude-code-goal-mode`, rebuilt in pure 
   - `validate` can auto-cover **only criterion 1**, and only after passing **`min_validate_rounds` consecutive rounds** (default 2; `task-add --min-validate-rounds N`; a failure resets it).
   - Criterion 2+ always needs real evidence — no "validate is green so check everything".
   - **Quality gate**: `goal achieve` runs validate again and rejects on failure; hook auto-achieve requires `validate_passes >= 1`.
-  - **Observability event log**: `~/.local/state/vibe-anchor/events.log` (JSON Lines, 10 MiB rotation) records every state-changing action — `attach.begin`/`attach.mode`/`attach.end`, `view.start`/`view.spawn`/`view.attach_failed`/`view.end`, `view.cleanup`/`view.cleanup_done`/`view.switch_back`, `view.guard_cleanup`, `detach`, `kill`, `restart`, `release`, `guard.blocked`, `ensure.dead_session`/`ensure.respawn`/`ensure.start`, `goal.rotate`/`session.rebuild_kill` — with time, pid/ppid, `role` (claude/human), `caller_session`, full argv, attached/mode before the action. View with `vibe-anchor events [--session name] [--tail N]`; check it first when debugging "session suddenly exited". AI/Claude sub-shells (`CLAUDECODE`/`VIBE_ANCHOR_SESSION`) are blocked (`guard.blocked`) from detach/kill/release/restart on attached or `hold` sessions unless `VIBE_ANCHOR_AGENT_FORCE=1`. Inner `_view` attach retries twice and shows the failure reason to the outer client.
+  - **Observability event log**: `~/.local/state/vibe-anchor/events.log` (JSON Lines, 10 MiB rotation) records every state-changing action — `attach.begin`/`attach.mode`/`attach.end`, `view.start`/`view.spawn`/`view.attach_failed`/`view.end`, `view.cleanup`/`view.cleanup_done`/`view.switch_back`, `view.guard_cleanup`, `detach`, `kill`, `restart`, `release`, `guard.blocked`, `ensure.dead_session`/`ensure.respawn`/`ensure.start`, `goal.rotate`/`session.rebuild_kill` — with time, pid/ppid, `role` (claude/human), `caller_session`, full argv, attached/mode before the action. View with `vibe-anchor events [--session name] [--tail N]`; filter with `--event`/`--grep`/`--since`/`--until` and get per-event counts with `vibe-anchor events --summary [--json]`; check it first when debugging "session suddenly exited". Every CLI subcommand also records a `cmd` event (`sub`/`exit_code`/`duration_ms`/`error`), and the panic hook records a `panic` event (`message`/`location`). One command to collect a shareable diagnostics bundle: `vibe-anchor bug-report` (alias `va diag`; `--json` for machine-readable output; secrets are scrubbed). AI/Claude sub-shells (`CLAUDECODE`/`VIBE_ANCHOR_SESSION`) are blocked (`guard.blocked`) from detach/kill/release/restart on attached or `hold` sessions unless `VIBE_ANCHOR_AGENT_FORCE=1`. Inner `_view` attach retries twice and shows the failure reason to the outer client.
 - **Evidence quality**: `goal evidence` rejects too-short (<8 chars) or filler evidence (`done`/`ok`/`完成`/`全部完成，测试通过`…); it must contain a verifiable anchor (existing file path / command / output number, e.g. `cargo test --release passed exit 0`, `src/x.rs:10`); the same sentence cannot be reused within or across criteria; `.validate` auto c1 and tag evidence carry an `auto` marker; `goal verify`/`audit`/`status`/`report` show evidence pass rate, duplicates, coverage, and auto/human split.
 - **Full workflow**: the continuation prompt asks you to work like a full team ("research → plan → implement → build → test → self-review → deliver"), not minimal steps; `goal start` prints the same quality bar.
 - **First-round action**: `goal start` names the current task and asks to start now; `vibe-anchor start --no-attach` injects a short "start now" prompt when a pursuing goal exists (SessionStart context only fires at session start); SessionStart hook also injects the full goal + current task + criteria.
@@ -421,6 +423,8 @@ vibe-anchor ensure --dry-run
 vibe-anchor rename  <target> <new-name>
 
 vibe-anchor doctor [--fix]      # checks: tmux, claude, cc-* launchers, linger, Pillow, detach hook…
+vibe-anchor events --summary    # per-event counts (total/failed/by_event); --json for scripts
+vibe-anchor bug-report          # one-shot diagnostics bundle (alias `diag`; secrets scrubbed)
 vibe-anchor config              # effective config
 ```
 

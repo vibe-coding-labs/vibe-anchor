@@ -16,7 +16,7 @@ _va_subcommands() {
   printf '%s\n' \
     list ls l global g start st new n attach a release r detach d send s capture c anchor an run ru \
     restart re switch sw kill k prompt p ensure en rename mv install i autostart as recover rec \
-    reconcile rc keep kp prune pr goal go doctor doc events e config cfg update up help
+    reconcile rc keep kp prune pr goal go doctor doc events e bug-report diag config cfg update up help
 }
 
 # 启动器列表：PATH 与 ~/.local/bin 里的内置 AI CLI（claude/codex/opencode/gemini/…）与 cc-*（跳过 .bak）
@@ -148,7 +148,7 @@ _va_targets() {
 # 子命令名前缀（用于判断某个词是不是已知子命令）
 _va_is_subcmd() {
   case "$1" in
-    list|ls|l|global|g|start|st|new|n|attach|a|release|r|detach|d|send|s|capture|c|anchor|an|run|ru|restart|re|switch|sw|kill|k|prompt|p|ensure|en|rename|mv|install|i|autostart|as|recover|rec|reconcile|rc|keep|kp|prune|pr|goal|go|doctor|doc|events|e|config|cfg|update|up|help) return 0 ;;
+    list|ls|l|global|g|start|st|new|n|attach|a|release|r|detach|d|send|s|capture|c|anchor|an|run|ru|restart|re|switch|sw|kill|k|prompt|p|ensure|en|rename|mv|install|i|autostart|as|recover|rec|reconcile|rc|keep|kp|prune|pr|goal|go|doctor|doc|events|e|bug-report|diag|config|cfg|update|up|help) return 0 ;;
   esac
   return 1
 }
@@ -480,6 +480,12 @@ _va_complete() {
       fi
       return 0
       ;;
+    bug-report|diag)
+      if [[ "$cur" == -* ]]; then
+        COMPREPLY=($(compgen -W "--json" -- "$cur"))
+      fi
+      return 0
+      ;;
     install|i)
       if [[ "$cur" == -* ]]; then
         COMPREPLY=($(compgen -W "--systemd --shell-hook --link-aliases" -- "$cur"))
@@ -488,7 +494,7 @@ _va_complete() {
       ;;
     events|e)
       if [[ "$cur" == -* ]]; then
-        COMPREPLY=($(compgen -W "--session -s --tail -n --json" -- "$cur"))
+        COMPREPLY=($(compgen -W "--session -s --event --grep --since --until --summary --tail -n --json" -- "$cur"))
       elif [[ -n "$prev" && "$prev" != -* ]]; then
         COMPREPLY=($(compgen -W "$(_va_targets "$cur")" -- "$cur"))
       fi

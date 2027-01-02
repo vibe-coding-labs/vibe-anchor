@@ -52,7 +52,7 @@ impl Ctx {
     }
 }
 
-pub fn dispatch(cli: Cli) -> i32 {
+pub fn dispatch_with_error(cli: Cli) -> Result<i32, String> {
     let json = cli.json;
     let tui = cli.tui;
     let cmd = cli.command.clone();
@@ -65,7 +65,7 @@ pub fn dispatch(cli: Cli) -> i32 {
                 Ok(c) => c,
                 Err(e) => {
                     eprintln!("vibe-anchor：{e}");
-                    return 1;
+                    return Err(e);
                 }
             };
             ctx.json = json;
@@ -91,7 +91,7 @@ pub fn dispatch(cli: Cli) -> i32 {
                     }
                 }
             }
-            cmd_tui(&mut ctx, tui)
+            Ok(cmd_tui(&mut ctx, tui))
         }
         Some(Command::List(a)) => with_ctx(json, |ctx| cmd_list(ctx, a)),
         Some(Command::Global(a)) => with_ctx(json, |ctx| cmd_global(ctx, a)),
@@ -116,9 +116,10 @@ pub fn dispatch(cli: Cli) -> i32 {
         Some(Command::Reconcile(a)) => with_ctx(json, |ctx| cmd_reconcile(ctx, a)),
         Some(Command::Keep(a)) => with_ctx(json, |ctx| cmd_keep(ctx, a)),
         Some(Command::Prune(a)) => with_ctx(json, |ctx| cmd_prune(ctx, a)),
-        Some(Command::Goal(a)) => cmd_goal(a),
+        Some(Command::Goal(a)) => Ok(cmd_goal(a)),
         Some(Command::Doctor(a)) => with_ctx(json, |ctx| cmd_doctor(ctx, a)),
         Some(Command::Events(a)) => with_ctx(json, |ctx| cmd_events(ctx, a)),
+        Some(Command::BugReport(a)) => with_ctx(json || a.json, |ctx| cmd_bug_report(ctx, a.json)),
         Some(Command::Config) => with_ctx(json, |ctx| cmd_config(ctx)),
         Some(Command::Update(a)) => {
             let opts = crate::update::UpdateOptions {
@@ -130,22 +131,25 @@ pub fn dispatch(cli: Cli) -> i32 {
                 json: json || a.json,
             };
             match crate::update::run(&opts) {
-                Ok(code) => code,
+                Ok(code) => Ok(code),
                 Err(e) => {
                     eprintln!("vibe-anchor update：{e}");
-                    1
+                    Err(e)
                 }
             }
         }
         Some(Command::View(a)) => with_ctx(json, |ctx| cmd_view(ctx, a)),
         Some(Command::ViewCleanup(a)) => with_ctx(json, |ctx| cmd_view_cleanup(ctx, a)),
-        Some(Command::Rescue(a)) => cmd_rescue(a),
+        Some(Command::Rescue(a)) => Ok(cmd_rescue(a)),
         Some(Command::Tick) => with_ctx(json, |ctx| cmd_tick(ctx)),
-        Some(Command::TmuxHolder) => cmd_tmux_holder(),
+        Some(Command::TmuxHolder) => Ok(cmd_tmux_holder()),
+        Some(Command::Panic) => {
+            panic!("vibe-anchor: 触发 _panic（用于验证 panic hook 写入 events.log）")
+        }
     }
 }
 
-fn with_ctx<F>(json: bool, f: F) -> i32
+fn with_ctx<F>(json: bool, f: F) -> Result<i32, String>
 where
     F: FnOnce(&mut Ctx) -> Result<i32, String>,
 {
@@ -153,19 +157,19 @@ where
         Ok(c) => c,
         Err(e) => {
             eprintln!("vibe-anchor：{e}");
-            return 1;
+            return Err(e);
         }
     };
     ctx.json = json;
     match f(&mut ctx) {
-        Ok(code) => code,
+        Ok(code) => Ok(code),
         Err(e) => {
             if json {
                 println!("{}", json!({"ok": false, "error": e}));
             } else {
                 eprintln!("vibe-anchor：{e}");
             }
-            1
+            Err(e)
         }
     }
 }
@@ -4782,6 +4786,31 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
                 .run(&["set-option", "-t", &p.session, "window-size", "latest"]);
         }
     }
+    let lines = doctor_collect(ctx);
+    if ctx.json {
+        let v: Vec<_> = lines
+            .iter()
+            .map(|(n, ok, d)| json!({"name": n, "ok": ok, "detail": d}))
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&v).unwrap());
+    } else {
+        for (n, ok, d) in &lines {
+            println!(
+                "{} {}  {}",
+                if *ok { "✔" } else { "✘" },
+                util::pad_width(n, 16),
+                d
+            );
+        }
+        println!(
+            "提示：需要排查问题？运行 `va bug-report`（别名 `va diag`）一键收集版本/事件/更新/体检信息。"
+        );
+    }
+    Ok(0)
+}
+
+/// 收集 doctor 的体检项（与输出格式解耦，供 `doctor` 与 `bug-report` 共用）。
+fn doctor_collect(ctx: &mut Ctx) -> Vec<(String, bool, String)> {
     let mut lines: Vec<(String, bool, String)> = Vec::new();
     // tmux
     match ctx.tmux.run(&["-V"]) {
@@ -4843,6 +4872,16 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
         "state".into(),
         true,
         launch::state_dir().display().to_string(),
+    ));
+    lines.push((
+        "events-log".into(),
+        true,
+        format!(
+            "{}（轮转 {}MB × 保留 {} 份，[logging] events_log_mb / events_log_keep）",
+            crate::events::events_path().display(),
+            ctx.cfg.logging.events_log_mb,
+            ctx.cfg.logging.events_log_keep
+        ),
     ));
     // 自动更新：开关、间隔、上次检查结果
     let au_on = crate::auto_update::is_enabled(&ctx.cfg.update);
@@ -4990,22 +5029,286 @@ fn cmd_doctor(ctx: &mut Ctx, args: DoctorArgs) -> Result<i32, String> {
             "内层 tmux server 未运行（`va ensure` 会按 registry 拉起）".into(),
         )),
     }
-    if ctx.json {
-        let v: Vec<_> = lines
-            .iter()
-            .map(|(n, ok, d)| json!({"name": n, "ok": ok, "detail": d}))
-            .collect();
-        println!("{}", serde_json::to_string_pretty(&v).unwrap());
-    } else {
-        for (n, ok, d) in &lines {
-            println!(
-                "{} {}  {}",
-                if *ok { "✔" } else { "✘" },
-                util::pad_width(n, 16),
-                d
-            );
+    lines
+}
+
+/// `cmd_bug_report` 与 `events --summary` 共用的「失败事件」判定（panic / update.failed /
+/// exit_code!=0 / *-failed / *.failed）。
+fn is_failed_event(v: &serde_json::Value) -> bool {
+    let ev = v.get("event").and_then(|e| e.as_str()).unwrap_or("");
+    ev == "panic"
+        || ev == "update.failed"
+        || ev == "update-failed"
+        || v.get("exit_code")
+            .and_then(|c| c.as_i64())
+            .map(|c| c != 0)
+            .unwrap_or(false)
+        || ev.ends_with("-failed")
+        || ev.ends_with(".failed")
+}
+
+/// 把文本里出现的密钥值替换成 `***REDACTED***`（纯函数，便于单测）。
+fn scrub_secrets(text: &str, secrets: &[String]) -> String {
+    let mut out = text.to_string();
+    for s in secrets {
+        if !s.is_empty() && s != "***REDACTED***" {
+            out = out.replace(s.as_str(), "***REDACTED***");
         }
     }
+    out
+}
+
+/// 需要从 bug-report 输出里抹掉的密钥值：环境变量 token + `[env]` 配置里的所有值。
+/// 只用于脱敏匹配，绝不直接打印。
+fn secret_values(cfg: &Config) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for k in ["VIBE_ANCHOR_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"] {
+        if let Ok(v) = std::env::var(k) {
+            let v = v.trim().to_string();
+            if !v.is_empty() {
+                out.push(v);
+            }
+        }
+    }
+    for v in cfg.env.values() {
+        let v = v.trim().to_string();
+        if !v.is_empty() && !out.contains(&v) {
+            out.push(v);
+        }
+    }
+    out.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    out
+}
+
+/// 敏感环境变量的状态（只报是否已设置与长度，绝不输出值）。
+fn token_status(name: &str) -> String {
+    match std::env::var(name) {
+        Ok(v) if !v.trim().is_empty() => format!("已设置（长度 {}）", v.trim().chars().count()),
+        _ => "未设置".to_string(),
+    }
+}
+
+/// 一键诊断报告：版本、events.log 路径与摘要、update-check 状态、config 摘要、doctor 体检。
+/// 所有输出都经过 `scrub_secrets` 脱敏；无任何状态文件时不报错（退出 0）。
+fn cmd_bug_report(ctx: &mut Ctx, json_flag: bool) -> Result<i32, String> {
+    use std::collections::BTreeMap;
+    let as_json = ctx.json || json_flag;
+    let version = env!("CARGO_PKG_VERSION").to_string();
+    let os = std::env::consts::OS;
+    let arch = std::env::consts::ARCH;
+    let target = crate::update::host_target().unwrap_or_else(|_| "-".to_string());
+    let now = crate::util::fmt_time(crate::util::now_secs());
+
+    // ---- events.log 摘要 ----
+    let events_path = crate::events::events_path();
+    let raw_lines = crate::events::read_lines();
+    let mut by_event: BTreeMap<String, u64> = BTreeMap::new();
+    let mut failed: u64 = 0;
+    let mut failed_cmd: u64 = 0;
+    let mut panics: u64 = 0;
+    let mut update_failed: u64 = 0;
+    let mut update_installed: u64 = 0;
+    let mut recent_failures: Vec<serde_json::Value> = Vec::new();
+    for l in &raw_lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else {
+            continue;
+        };
+        let ev = v
+            .get("event")
+            .and_then(|e| e.as_str())
+            .unwrap_or("(unknown)")
+            .to_string();
+        *by_event.entry(ev.clone()).or_insert(0) += 1;
+        let exit_code = v.get("exit_code").and_then(|c| c.as_i64());
+        if ev == "cmd" && exit_code.map(|c| c != 0).unwrap_or(false) {
+            failed_cmd += 1;
+        }
+        if ev == "panic" {
+            panics += 1;
+        }
+        if ev == "update.failed" || ev == "update-failed" {
+            update_failed += 1;
+        }
+        if ev == "update.install" {
+            update_installed += 1;
+        }
+        if is_failed_event(&v) {
+            failed += 1;
+            recent_failures.push(json!({
+                "time": v.get("time").and_then(|t| t.as_str()).unwrap_or(""),
+                "event": ev,
+                "detail": v.get("detail").and_then(|d| d.as_str()).unwrap_or(""),
+                "sub": v.get("sub").and_then(|x| x.as_str()).unwrap_or(""),
+                "exit_code": exit_code,
+            }));
+        }
+    }
+    // 最近失败最多保留 10 条（从旧到新中取最新的 10 条）
+    if recent_failures.len() > 10 {
+        recent_failures = recent_failures.split_off(recent_failures.len() - 10);
+    }
+
+    // ---- update-check 状态 ----
+    let check_path = crate::auto_update::check_path();
+    let check_state = crate::auto_update::read_state(&check_path);
+    let au_enabled = crate::auto_update::is_enabled(&ctx.cfg.update);
+    let au_interval = crate::auto_update::interval_hours(&ctx.cfg.update);
+    let au_state_json = check_state.as_ref().map(|s| s.to_json());
+    let check_state_text = match &check_state {
+        Some(s) if !s.error.is_empty() => {
+            format!(
+                "上次失败：{}（上次检查 {}）",
+                s.error,
+                crate::util::fmt_time(s.last_check)
+            )
+        }
+        Some(s) => format!(
+            "最新 {}（当前 {}，update_available={}，上次检查 {}）",
+            if s.latest.is_empty() { "-" } else { &s.latest },
+            if s.current.is_empty() {
+                "-"
+            } else {
+                &s.current
+            },
+            s.update_available,
+            crate::util::fmt_time(s.last_check)
+        ),
+        None => format!("尚未检查（文件不存在或无法解析：{}）", check_path.display()),
+    };
+
+    // ---- config 摘要（[env] 只列键名，值已省略） ----
+    let config_path = crate::config::config_path();
+    let mut env_keys: Vec<String> = ctx.cfg.env.keys().cloned().collect();
+    env_keys.sort();
+    let logging_json = json!({
+        "events_log_mb": ctx.cfg.logging.events_log_mb,
+        "events_log_keep": ctx.cfg.logging.events_log_keep,
+    });
+
+    // ---- doctor 体检（复用 doctor 的收集逻辑） ----
+    let doctor_lines = doctor_collect(ctx);
+
+    let report = json!({
+        "version": version,
+        "platform": {"os": os, "arch": arch, "target": target},
+        "generated_at": now,
+        "events": {
+            "path": events_path.display().to_string(),
+            "total": raw_lines.len(),
+            "failed": failed,
+            "failed_cmd": failed_cmd,
+            "panics": panics,
+            "update_failed": update_failed,
+            "update_installed": update_installed,
+            "by_event": by_event,
+            "recent_failures": recent_failures,
+        },
+        "update": {
+            "enabled": au_enabled,
+            "interval_hours": au_interval,
+            "auto_install": ctx.cfg.update.auto_install,
+            "check_path": check_path.display().to_string(),
+            "state": au_state_json,
+            "github_token": token_status("VIBE_ANCHOR_GITHUB_TOKEN"),
+            "gh_token": token_status("GH_TOKEN"),
+        },
+        "config": {
+            "path": config_path.display().to_string(),
+            "exists": config_path.exists(),
+            "tmux_socket": ctx.cfg.tmux.socket,
+            "logging": logging_json,
+            "env_keys": env_keys,
+        },
+        "doctor": doctor_lines.iter().map(|(n, ok, d)| json!({"name": n, "ok": ok, "detail": d})).collect::<Vec<_>>(),
+    });
+
+    let secrets = secret_values(&ctx.cfg);
+    if as_json {
+        let text = serde_json::to_string_pretty(&report).unwrap();
+        println!("{}", scrub_secrets(&text, &secrets));
+        return Ok(0);
+    }
+
+    let mut out = String::new();
+    out.push_str(&format!("vibe-anchor 诊断报告（{}）\n", now));
+    out.push_str(&format!("版本：{version}\n"));
+    out.push_str(&format!("平台：{os} {arch}（target {target}）\n"));
+    out.push_str("\n【事件日志】\n");
+    out.push_str(&format!("events.log 路径：{}\n", events_path.display()));
+    out.push_str(&format!(
+        "事件总数：{} 条（失败 {failed} 条）\n",
+        raw_lines.len()
+    ));
+    out.push_str(&format!("最近失败 cmd 条数：{failed_cmd}\n"));
+    out.push_str(&format!("panic 条数：{panics}\n"));
+    out.push_str(&format!(
+        "自动更新失败条数（update.failed）：{update_failed}；成功安装条数（update.install）：{update_installed}\n"
+    ));
+    if !by_event.is_empty() {
+        let parts: Vec<String> = by_event.iter().map(|(k, n)| format!("{k}={n}")).collect();
+        out.push_str(&format!("按 event 计数：{}\n", parts.join(" ")));
+    }
+    if recent_failures.is_empty() {
+        out.push_str("最近失败事件：无\n");
+    } else {
+        out.push_str("最近失败事件（最多 10 条）：\n");
+        for f in &recent_failures {
+            out.push_str(&format!(
+                "  [{}] {} {}：{}\n",
+                f["time"].as_str().unwrap_or(""),
+                f["event"].as_str().unwrap_or(""),
+                f["sub"].as_str().unwrap_or(""),
+                crate::util::truncate_width(f["detail"].as_str().unwrap_or(""), 160)
+            ));
+        }
+    }
+    out.push_str("\n【自动更新】\n");
+    out.push_str(&format!(
+        "自动更新：{}（每 {}h 检查；auto_install={}）\n",
+        if au_enabled { "开启" } else { "已关闭" },
+        au_interval,
+        ctx.cfg.update.auto_install
+    ));
+    out.push_str(&format!("update-check 路径：{}\n", check_path.display()));
+    out.push_str(&format!("update-check 状态：{check_state_text}\n"));
+    out.push_str(&format!(
+        "GitHub Token 环境变量：VIBE_ANCHOR_GITHUB_TOKEN={}；GH_TOKEN={}\n",
+        token_status("VIBE_ANCHOR_GITHUB_TOKEN"),
+        token_status("GH_TOKEN")
+    ));
+    out.push_str("\n【配置】\n");
+    out.push_str(&format!(
+        "配置文件：{}{}\n",
+        config_path.display(),
+        if config_path.exists() {
+            ""
+        } else {
+            "（不存在，使用默认值）"
+        }
+    ));
+    out.push_str(&format!("tmux socket：{}\n", ctx.cfg.tmux.socket));
+    out.push_str(&format!(
+        "[logging] events_log_mb={} events_log_keep={}\n",
+        ctx.cfg.logging.events_log_mb, ctx.cfg.logging.events_log_keep
+    ));
+    out.push_str(&format!(
+        "[env] 键（值已省略）：{}\n",
+        if env_keys.is_empty() {
+            "（空）".to_string()
+        } else {
+            env_keys.join(", ")
+        }
+    ));
+    out.push_str("\n【环境体检（doctor）】\n");
+    for (n, ok, d) in &doctor_lines {
+        out.push_str(&format!(
+            "{} {}  {}\n",
+            if *ok { "✔" } else { "✘" },
+            util::pad_width(n, 16),
+            d
+        ));
+    }
+    print!("{}", scrub_secrets(&out, &secrets));
     Ok(0)
 }
 
@@ -5028,6 +5331,12 @@ fn cmd_config(ctx: &mut Ctx) -> Result<i32, String> {
                         "last_check": crate::auto_update::read_state(&crate::auto_update::check_path())
                             .map(|s| s.to_json()),
                     },
+                    "logging": {
+                        "events_log_mb": ctx.cfg.logging.events_log_mb,
+                        "events_log_keep": ctx.cfg.logging.events_log_keep,
+                    },
+                    // [env] 只露键名，绝不输出值（可能含 token/密钥）
+                    "env_keys": ctx.cfg.env.keys().cloned().collect::<Vec<_>>(),
                 }
             })
         );
@@ -5072,6 +5381,11 @@ enabled = {}
 interval_hours = {}
 auto_install = {}
 
+[logging]
+# events.log 轮转：单份上限 MB（0=不轮转），旧份保留数量（events.log.1 .. .N）
+events_log_mb = {}
+events_log_keep = {}
+
 [launchers]
 # 名字 = PATH 上的命令或绝对路径，可写 @别名 使用
 # my-fast = "cc-opencode"
@@ -5090,7 +5404,9 @@ auto_install = {}
         cfg.limits.auto_compact_window,
         crate::auto_update::is_enabled(&cfg.update),
         cfg.update.interval_hours,
-        cfg.update.auto_install
+        cfg.update.auto_install,
+        cfg.logging.events_log_mb,
+        cfg.logging.events_log_keep
     )
 }
 
@@ -5635,31 +5951,142 @@ mod target_tests {
     }
 }
 
-fn cmd_events(_ctx: &mut Ctx, args: EventsArgs) -> Result<i32, String> {
+fn cmd_events(ctx: &mut Ctx, args: EventsArgs) -> Result<i32, String> {
     let lines = crate::events::read_lines();
-    let filtered: Vec<&String> = lines
-        .iter()
-        .rev()
-        .filter(|l| {
-            args.session
-                .as_deref()
-                .map(|s| s.trim().is_empty() || l.contains(s))
-                .unwrap_or(true)
-        })
-        .take(args.tail)
-        .collect::<Vec<_>>()
-        .into_iter()
-        .rev()
-        .collect();
+    let keep = if args.summary { 0 } else { args.tail };
+    let filtered = filter_events(&lines, &args, keep);
+    if args.summary {
+        return print_events_summary(&filtered, ctx.json || args.json);
+    }
     if filtered.is_empty() {
         println!(
-            "（没有事件记录；events.log 路径：{}）",
+            "（没有匹配的事件记录；events.log 路径：{}）",
             crate::events::events_path().display()
         );
         return Ok(0);
     }
     for l in filtered {
         println!("{l}");
+    }
+    Ok(0)
+}
+
+/// 按 --session/--event/--grep/--since/--until 过滤事件行，再取最近 tail 条（保持从旧到新输出）。
+/// tail==0 表示不截断（汇总时用）；否则保留最近 tail 条。
+fn filter_events(raw: &[String], args: &EventsArgs, tail: usize) -> Vec<String> {
+    let want_events: Vec<&str> = args
+        .event
+        .as_deref()
+        .map(|s| {
+            s.split(',')
+                .map(str::trim)
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    let session = args
+        .session
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let grep = args
+        .grep
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let since = args
+        .since
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let until = args
+        .until
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let mut out: Vec<String> = raw
+        .iter()
+        .filter(|line| {
+            if session.is_some_and(|s| !line.contains(s)) || grep.is_some_and(|g| !line.contains(g))
+            {
+                return false;
+            }
+            let parsed = serde_json::from_str::<serde_json::Value>(line).ok();
+            if !want_events.is_empty() {
+                let ev = parsed
+                    .as_ref()
+                    .and_then(|v| v.get("event"))
+                    .and_then(|e| e.as_str())
+                    .unwrap_or("");
+                if !want_events.contains(&ev) {
+                    return false;
+                }
+            }
+            if since.is_some() || until.is_some() {
+                let t = event_time(parsed.as_ref());
+                if t.is_empty()
+                    || since.is_some_and(|s| t.as_str() < s)
+                    || until.is_some_and(|u| t.as_str() >= u)
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .cloned()
+        .collect();
+    if tail > 0 && out.len() > tail {
+        out = out.split_off(out.len() - tail);
+    }
+    out
+}
+
+/// 取事件时间字符串（优先 `time` 字段，其次 `ts` 转本地时间）。
+fn event_time(v: Option<&serde_json::Value>) -> String {
+    let Some(v) = v else {
+        return String::new();
+    };
+    if let Some(t) = v.get("time").and_then(|t| t.as_str()) {
+        return t.to_string();
+    }
+    if let Some(ts) = v.get("ts").and_then(|t| t.as_i64()) {
+        return crate::util::fmt_time(ts);
+    }
+    String::new()
+}
+
+fn print_events_summary(lines: &[String], json: bool) -> Result<i32, String> {
+    use std::collections::BTreeMap;
+    let mut by_event: BTreeMap<String, u64> = BTreeMap::new();
+    let mut failed: u64 = 0;
+    for l in lines {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(l) else {
+            continue;
+        };
+        let ev = v
+            .get("event")
+            .and_then(|e| e.as_str())
+            .unwrap_or("(unknown)")
+            .to_string();
+        *by_event.entry(ev.clone()).or_insert(0) += 1;
+        if is_failed_event(&v) {
+            failed += 1;
+        }
+    }
+    if json {
+        println!(
+            "{}",
+            json!({
+                "total": lines.len(),
+                "failed": failed,
+                "by_event": by_event,
+            })
+        );
+    } else {
+        println!("事件汇总：共 {} 条（失败 {failed} 条）", lines.len());
+        for (k, n) in &by_event {
+            println!("  {k:<24} {n}");
+        }
     }
     Ok(0)
 }
@@ -6123,5 +6550,21 @@ mod launch_pane_command_tests {
         let real = "/user.slice/user-1000.slice/user@1000.service/tmux-spawn-46f7a549-82ac-4904-8d18-f2d60fec5b6e.scope";
         assert_ne!(assume(real), tmux::ServerCgroup::OwnHolder);
         assert_eq!(assume(real), tmux::ServerCgroup::TmuxSpawnScope);
+    }
+}
+
+#[cfg(test)]
+mod bug_report_tests {
+    use super::scrub_secrets;
+
+    #[test]
+    fn scrub_secrets_replaces_all_occurrences() {
+        let secrets = vec!["tok-123".to_string(), "ghp_abc".to_string()];
+        let text = "a tok-123 b ghp_abc c tok-123";
+        assert_eq!(
+            scrub_secrets(text, &secrets),
+            "a ***REDACTED*** b ***REDACTED*** c ***REDACTED***"
+        );
+        assert_eq!(scrub_secrets(text, &[]), text);
     }
 }

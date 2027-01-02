@@ -40,7 +40,7 @@
 
 ### design
 
-（暂无）
+- [2027-01-02 可观测性与事件日志设计](design/2027-01-02-observability.md) — `events.log` 字段与关键事件（`cmd`/`panic`/`update.*`/`auto-update-*`）、`[logging]` 轮转与 flock 并发写、`events --summary` 与 `bug-report`（别名 `diag`）的字段/脱敏约定。
 
 ### ops
 
@@ -49,6 +49,7 @@
 
 ### guides
 
+- [2027-01-02 排障指南：events 与 bug-report](guides/2027-01-02-bug-report-and-events.md) — 出问题时按 `va events --summary` → `va bug-report` 的顺序取日志与诊断包，附常见症状速查表与回归测试入口。
 - [2026-12-30 自动更新机制](guides/2026-12-30-auto-update.md) — `vibe-anchor update` 如何检查 GitHub Releases、校验 SHA256SUMS、原子替换并回滚；以及默认开启的后台自动更新（`[update]` 开关、`_tick` 节流、systemd update.timer、环境变量与 e2e/CI 验证方式）。
 
 ### notes

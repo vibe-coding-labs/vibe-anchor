@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # 自动更新（后台 tick）端到端：用 127.0.0.1 上的本地静态服务模拟 GitHub Releases，
 # 走真实 HTTP（curl）验证 `vibe-anchor _tick`（即 `vc _tick` / systemd update.timer）的五条路径：
-#   1. 首次 tick 自动检查 → 发现新版本 → 自动下载、SHA256 校验、备份 .prev、替换目标二进制
+#   1. 首次 tick 自动检查 → 发现新版本 → 自动下载、SHA256 校验、备份 .prev、替换目标二进制，
+#      且 update-check.json 记录 latest 为新版本
+#   1b. 崩溃残留的过期 update-tick.lock 被回收：普通命令启动派生的后台 tick 仍能自动升级
 #   2. 未到间隔（刚检查过）→ 不再发请求、不改状态
 #   3. 开关关闭（VIBE_ANCHOR_AUTO_UPDATE=0）→ 零请求、不写状态文件
 #   4. 网络失败 → 退出 0、状态里带 error、目标二进制原封不动（不阻塞、不破坏）
@@ -169,6 +171,45 @@ if [ -f "$STATE/update-check.json" ] && grep -q '"checked":true' "$STATE/update-
   ok "检查状态落到 update-check.json"
 else
   bad "update-check.json 缺失或未写 checked:true"
+fi
+# T7 #1：状态文件必须把 latest 记录为假 release 的新版本号 9.9.9（不是空串/旧值）
+if [ -f "$STATE/update-check.json" ] && grep -q '"latest":"9.9.9"' "$STATE/update-check.json"; then
+  ok "update-check.json 记录 latest 为新版本 9.9.9"
+else
+  bad "update-check.json 未记录 latest=9.9.9：$(cat "$STATE/update-check.json" 2>/dev/null)"
+fi
+
+echo "== 1b) 过期 update-tick.lock 被回收后，普通命令派生的后台 tick 自动完成升级"
+# 模拟上次 tick 崩溃留下的锁（mtime 早于 600 秒）：普通命令启动 → spawn_background_if_due → 后台 _tick → 回收过期锁 → 升级。
+rm -f "$STATE/update-check.json" "$STATE/events.log" "$STATE/update-tick.lock" "$STATE/update.lock"
+reset_bin
+printf 'pid=1 token=stale-tick time=1\n' > "$STATE/update-tick.lock"
+python3 - "$STATE/update-tick.lock" <<'PY'
+import os, sys, time
+p = sys.argv[1]
+t = time.time() - 700
+os.utime(p, (t, t))
+PY
+# 普通命令（非 update、非 _tick）：自动更新默认开启，到期就派生后台 tick。
+VIBE_ANCHOR_AUTO_UPDATE=1 "$BIN" --version >/dev/null 2>&1
+upgraded=0
+for _ in $(seq 1 60); do
+  if VIBE_ANCHOR_AUTO_UPDATE=0 "$TARGET_BIN" --version 2>/dev/null | grep -q "vibe-anchor 9.9.9"; then
+    upgraded=1
+    break
+  fi
+  sleep 0.2
+done
+ver="$(VIBE_ANCHOR_AUTO_UPDATE=0 "$TARGET_BIN" --version 2>&1)"
+if [ "$upgraded" = 1 ] && printf '%s' "$ver" | grep -q "vibe-anchor 9.9.9"; then
+  ok "过期 update-tick.lock 被回收，后台 tick 自动升级到 9.9.9（$ver）"
+else
+  bad "过期 update-tick.lock 下后台 tick 未完成升级（ver=$ver，状态=$(cat "$STATE/update-check.json" 2>/dev/null)）"
+fi
+if [ ! -e "$STATE/update-tick.lock" ] || ! grep -q 'token=stale-tick' "$STATE/update-tick.lock" 2>/dev/null; then
+  ok "过期 update-tick.lock 已被回收（无旧 token 残留）"
+else
+  bad "过期 update-tick.lock 仍残留：$(cat "$STATE/update-tick.lock" 2>/dev/null)"
 fi
 
 echo "== 2) 未到间隔：不再发请求"

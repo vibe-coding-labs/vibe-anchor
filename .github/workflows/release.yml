@@ -38,6 +38,15 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
+      # 发版一致性守卫：tag（GITHUB_REF_NAME 去掉 v 前缀）必须等于 Cargo.toml 的 package.version，
+      # 否则客户端自动更新按 tag 取的版本号与二进制内嵌版本不一致，会反复重装或版本比较错乱。
+      # 本地等价校验脚本：bash tests/release_version_guard.sh（CI 也跑）。
+      - name: Verify tag matches Cargo.toml version
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash tests/release_version_guard.sh "$GITHUB_REF_NAME"
+
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:

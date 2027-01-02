@@ -131,7 +131,10 @@ check "vc go 后补 goal 子命令" "plan,task-add,start,status,current,evidence
 check "vc i -- 补 install 选项" "--systemd,--shell-hook,--link-aliases" vc i --
 check "vc doc -- 补 doctor 选项" "--fix,--json" vc doc --
 # events 的别名 e
-check "vc e -- 补 events 选项" "--session,--tail,--json" vc e --
+check "vc e -- 补 events 选项" "--session,--tail,--json,--event,--grep,--since,--until,--summary" vc e --
+# bug-report 的别名 diag：选项与顶层出现
+check "vc diag -- 补 bug-report 选项" "--json" vc diag --
+check "bug-report 出现在顶层补全" "bug-report,diag" vc ""
 # config 的别名 cfg：无候选
 check_not "vc cfg 后不补子命令" "plan" vc cfg ""
 # update 预留别名 up：选项

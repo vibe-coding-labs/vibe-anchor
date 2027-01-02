@@ -205,6 +205,10 @@ pub enum Command {
     /// 查看可观测性事件日志（谁在什么时候做了什么导致会话变化）
     #[command(alias = "e")]
     Events(EventsArgs),
+    /// 一键诊断报告：汇总版本、events.log 摘要、自动更新状态、config 摘要与 doctor 体检
+    /// （不含任何 token/密钥；出问题时整段贴给维护者即可定位）
+    #[command(visible_alias = "diag")]
+    BugReport(BugReportArgs),
     /// 打印当前生效的配置路径与内容
     #[command(alias = "cfg")]
     Config,
@@ -230,6 +234,9 @@ pub enum Command {
     /// 即使该进程被替换，迁入的进程也不受影响（systemd 的 KillMode=process 只杀主进程）。
     #[command(name = "_tmux-holder", hide = true)]
     TmuxHolder,
+    /// 内部：故意触发一次 panic（仅用于回归验证 panic hook 把崩溃信息写入 events.log）。
+    #[command(name = "_panic", hide = true)]
+    Panic,
 }
 
 #[derive(Args, Debug, Clone)]
@@ -614,6 +621,21 @@ pub struct EventsArgs {
     /// 只看某个会话（名字 / 目录子串）；省略=全部
     #[arg(long, short)]
     pub session: Option<String>,
+    /// 按 event 精确过滤（逗号分隔可多选，如 cmd,panic）
+    #[arg(long)]
+    pub event: Option<String>,
+    /// 关键字过滤（匹配整行 JSON / detail / error）
+    #[arg(long)]
+    pub grep: Option<String>,
+    /// 只看该时间及之后的事件（时间格式 "YYYY-MM-DD HH:MM:SS"，与日志 time 字段同格式）
+    #[arg(long)]
+    pub since: Option<String>,
+    /// 只看该时间之前的事件（左闭右开：[since, until)）
+    #[arg(long)]
+    pub until: Option<String>,
+    /// 输出按 event 的计数汇总（--json 输出单个 JSON 对象）
+    #[arg(long)]
+    pub summary: bool,
     /// 只看最近 N 条（默认 50）
     #[arg(long, short, default_value_t = 50)]
     pub tail: usize,
@@ -642,6 +664,13 @@ pub struct UpdateArgs {
     /// 要替换的二进制路径（默认 VIBE_ANCHOR_BIN_PATH 或当前可执行文件）
     #[arg(long)]
     pub bin: Option<String>,
+}
+
+#[derive(Args, Debug, Clone)]
+pub struct BugReportArgs {
+    /// 输出单个 JSON 对象（顶层键：version / events / update / config / doctor）
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Args, Debug, Clone)]

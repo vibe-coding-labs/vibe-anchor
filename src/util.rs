@@ -13,6 +13,158 @@ pub fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
+/// 跨进程文件锁的过期时间（秒）：持锁进程崩溃后，过期锁最多 600 秒即可被回收，
+/// 不会永久卡住后续的 tick / update。
+pub const LOCK_STALE_SECS: i64 = 600;
+
+/// 跨进程文件锁：O_EXCL 创建锁文件，内容记录 `pid=<pid> token=<token> time=<epoch>`。
+/// - 锁被另一个进程持有且未过期：`acquire` 返回 `None`（不修改/不删除别人的锁）；
+/// - 超过 `LOCK_STALE_SECS` 的过期锁（崩溃残留）：先原子挪到唯一回收名，
+///   核对拿到的确实是刚才看到的旧锁（内容一致且仍过期）才删除，避免误删别人刚建的新锁；
+/// - `Drop` 时只删除内容里 token 与自身一致的锁，避免误删别人新建的锁。
+pub struct FileLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl FileLock {
+    pub fn acquire(path: &Path) -> Option<FileLock> {
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        for attempt in 0..2 {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(path)
+            {
+                Ok(mut f) => {
+                    use std::io::Write as _;
+                    let token = new_lock_token();
+                    let content = format!(
+                        "pid={} token={} time={}\n",
+                        std::process::id(),
+                        token,
+                        now_secs()
+                    );
+                    if f.write_all(content.as_bytes()).is_err() {
+                        let _ = std::fs::remove_file(path);
+                        return None;
+                    }
+                    return Some(FileLock {
+                        path: path.to_path_buf(),
+                        token,
+                    });
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    if attempt == 0 && reclaim_stale_lock(path, now_secs()) {
+                        continue;
+                    }
+                    return None;
+                }
+                Err(_) => return None,
+            }
+        }
+        None
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // 只删自己持有的锁：锁可能已过期被回收、随后别人在同一路径新建了锁，
+        // 这时内容里的 token 变了，绝不能删。
+        if let Ok(content) = std::fs::read_to_string(&self.path)
+            && lock_field(&content, "token") == Some(self.token.as_str())
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// 从锁文件内容里取 `key=value` 字段（如 `pid` / `token` / `time`）。
+pub fn lock_field<'a>(content: &'a str, key: &str) -> Option<&'a str> {
+    let prefix = format!("{key}=");
+    content
+        .split_whitespace()
+        .find_map(|kv| kv.strip_prefix(prefix.as_str()))
+}
+
+/// 每次拿锁都生成新 token（pid + 纳秒时间 + 进程内序号），同一进程重复拿锁也不重复。
+fn new_lock_token() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{:x}-{:x}-{:x}", std::process::id(), nanos, seq)
+}
+
+pub fn lock_is_stale(meta: &std::fs::Metadata, now: i64) -> bool {
+    // 用「当前时间 - mtime」而不是 `mtime.elapsed()`：后者在 mtime 略早于本地时钟
+    // （`touch -d` 造旧文件、或时钟跳变）时会直接报错并落到 0，过期锁就回收不到。
+    let Ok(mtime) = meta.modified() else {
+        return false;
+    };
+    let age = match mtime.duration_since(UNIX_EPOCH) {
+        Ok(d) => now.saturating_sub(d.as_secs() as i64),
+        Err(_) => LOCK_STALE_SECS + 1, // 早于 1970 的时间戳必然过期
+    };
+    age > LOCK_STALE_SECS
+}
+
+/// 回收过期锁（带持有者校验）：`acquire` 的 create_new 失败后调用。
+fn reclaim_stale_lock(path: &Path, now: i64) -> bool {
+    let Ok(snapshot) = std::fs::read(path) else {
+        return false;
+    };
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    // 另一进程持有且未过期：绝不回收（调用方 acquire 返回 None）。
+    if !lock_is_stale(&meta, now) {
+        return false;
+    }
+    // 原子地挪到唯一回收名：多个进程同时回收只有一个 rename 成功，不会互相踩踏。
+    let trash = sibling_with_suffix(
+        path,
+        &format!(".stale.{}.{}", std::process::id(), new_lock_token()),
+    );
+    if std::fs::rename(path, &trash).is_err() {
+        return false;
+    }
+    // 核对拿到的确实是刚才看到的过期旧锁：若期间已被回收并换成了别人新建的新锁
+    // （内容或 mtime 对不上），就把这把新锁放回原位，绝不误删持有者。
+    let verified = std::fs::read(&trash)
+        .map(|c| c == snapshot)
+        .unwrap_or(false)
+        && std::fs::metadata(&trash)
+            .map(|m| lock_is_stale(&m, now))
+            .unwrap_or(false);
+    if verified {
+        let _ = std::fs::remove_file(&trash);
+        return true;
+    }
+    // hard_link 目标已存在时失败：说明 path 上已有新的有效锁，不能覆盖，丢弃回收副本即可。
+    if std::fs::hard_link(&trash, path).is_ok() {
+        let _ = std::fs::remove_file(&trash);
+    } else {
+        let _ = std::fs::remove_file(&trash);
+    }
+    false
+}
+
+fn sibling_with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut p = path.to_path_buf();
+    let mut name = p.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(suffix);
+    p.set_file_name(name);
+    p
+}
+
 /// 归一化绝对路径（仅做词法处理，不要求存在）。
 /// 解析 `~`、`.`、`..`，去掉多余斜杠；不解析 symlink，保证同一目录的写法唯一。
 pub fn normalize_abs(raw: &str) -> Result<PathBuf, String> {

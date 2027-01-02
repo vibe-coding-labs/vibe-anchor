@@ -4,6 +4,27 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Observability for "why did it break?"**: every CLI subcommand now writes a `cmd` event
+  (`sub`, `exit_code`, `duration_ms`, `error`) and a panic hook writes `panic`
+  (`message`, `location`, `thread`) into `<state>/events.log`; `vibe-anchor events` gained
+  `--event`/`--grep`/`--since`/`--until` filters and `vibe-anchor events --summary [--json]`
+  (per-event counts, `total`, `failed`), plus `[logging] events_log_mb` /
+  `events_log_keep` rotation limits (default 10 MB × 3, `0` disables) with `flock`-serialized
+  appends. One-shot diagnostics bundle: `vibe-anchor bug-report` (alias `diag`; `--json`
+  top-level keys `version`/`platform`/`generated_at`/`events`/`update`/`config`/`doctor`;
+  tokens and `[env]` values scrubbed, env tokens only reported as set/not-set + length).
+- **Safe concurrent self-update**: `vibe-anchor update` now takes `<state>/update.lock`
+  (O_EXCL, pid/token/time, stale after 600 s, holder-checked reclaim, Drop deletes only its
+  own token), writes a unique temp file `<bin>.new.<pid>.<nanos>.<seq>` before renaming,
+  renames the old binary to `<bin>.prev`, probes `--version` before keeping the new binary
+  and skips idempotently when the target is already at the requested version. The same
+  `FileLock` backs `_tick`'s `update-tick.lock`. Release pipeline guard:
+  `tests/release_version_guard.sh` runs in `release.yml` before packaging and fails when the
+  pushed tag differs from `Cargo.toml` version.
+
 ## [0.2.0] - 2026-12-30
 
 Headline: every subcommand has a short alias, and the binary can update itself

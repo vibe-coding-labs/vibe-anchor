@@ -24,6 +24,18 @@ use serde_json::json;
 
 pub const DEFAULT_REPO: &str = "vibe-coding-labs/vibe-anchor";
 
+/// 跨进程更新锁文件名（放在 state_dir 下）：同一时刻只允许一个 update 流程
+/// 下载/校验/替换目标二进制，避免并发替换把二进制写坏。
+pub const UPDATE_LOCK_FILE: &str = "update.lock";
+/// 更新锁：O_EXCL 创建，内容记录 pid/token/time，超过 600 秒的过期锁可回收，
+/// Drop 只删除 token 与自身一致的锁（`util::FileLock` 已实现全部语义）。
+pub type UpdateLock = crate::util::FileLock;
+
+/// 锁文件路径（跟随 VIBE_ANCHOR_STATE_DIR / XDG_STATE_HOME）。
+pub fn update_lock_path() -> PathBuf {
+    crate::launch::state_dir().join(UPDATE_LOCK_FILE)
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct UpdateOptions {
     /// 只检查是否有新版本，不下载
@@ -453,8 +465,9 @@ fn set_executable(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// 替换目标二进制：先把旧文件留一份 `<目标>.prev`（便于回滚），再原子 rename 覆盖。
-/// 先写 `<目标>.new` 再 rename，避免运行中的二进制被就地写入（Linux 会 ETXTBSY）。
+/// 替换目标二进制：先把旧文件 rename 成 `<目标>.prev`（原子备份，便于回滚），
+/// 再把每进程唯一的临时文件 rename 覆盖目标。临时文件名带 pid + 进程内序号 +
+/// 纳秒时间，并发调用也不会互相踩踏；任何一步失败都会清理自己的临时文件。
 /// `path` 后追加后缀（保留原名全部字符，不替换扩展名）。
 fn suffix_path(path: &Path, suffix: &str) -> PathBuf {
     let mut p = path.to_path_buf();
@@ -464,6 +477,18 @@ fn suffix_path(path: &Path, suffix: &str) -> PathBuf {
     p
 }
 
+/// 临时文件唯一后缀：pid + 纳秒时间 + 进程内自增序号。
+fn unique_new_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(".new.{}.{}.{}", std::process::id(), nanos, seq)
+}
+
 fn replace_binary(new_bin: &Path, target: &Path) -> Result<Option<PathBuf>, String> {
     if let Some(parent) = target.parent()
         && !parent.as_os_str().is_empty()
@@ -471,23 +496,63 @@ fn replace_binary(new_bin: &Path, target: &Path) -> Result<Option<PathBuf>, Stri
         fs::create_dir_all(parent)
             .map_err(|e| format!("创建目录失败 {}：{e}", parent.display()))?;
     }
-    // 备份命名不能直接 with_extension("prev")：`vibe-anchor` 没有扩展名时没问题，
-    // 但带点的文件名（如 /tmp/va-upd-smoke/vibe-anchor）会得到 `vibe-anchor.prev`，
-    // 而不带点的 `vibe-anchor` 会被 with_extension 换成 `vibe-anchor/prev` 这种怪路径。
-    let prev = suffix_path(target, ".prev");
-    if target.exists() {
-        fs::copy(target, &prev).map_err(|e| format!("备份旧版本失败 {}：{e}", prev.display()))?;
-    }
-    let tmp = suffix_path(target, ".new");
-    fs::copy(new_bin, &tmp).map_err(|e| {
-        format!(
+    // 先把自己的新版本完整写到唯一临时文件（避免运行中的二进制被就地写入触发 ETXTBSY）。
+    let tmp = suffix_path(target, &unique_new_suffix());
+    if let Err(e) = fs::copy(new_bin, &tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!(
             "写入新版本失败 {}：{e}（权限不足可用 sudo 重跑）",
             tmp.display()
-        )
-    })?;
-    set_executable(&tmp)?;
-    fs::rename(&tmp, target).map_err(|e| format!("替换 {} 失败：{e}", target.display()))?;
-    Ok(if prev.exists() { Some(prev) } else { None })
+        ));
+    }
+    if let Err(e) = set_executable(&tmp) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    // .prev 备份通过 rename 生成（原子挪走旧文件，而不是先 copy 一份再覆盖）。
+    // 备份命名不能直接用 with_extension("prev")（不带点的文件名会被换成怪路径）。
+    let prev = suffix_path(target, ".prev");
+    let mut had_prev = false;
+    match fs::rename(target, &prev) {
+        Ok(()) => had_prev = true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // 首次安装或并发调用中旧文件已被挪走：没有旧版本可备份。
+        }
+        Err(e) => {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("备份旧版本失败 {}：{e}", prev.display()));
+        }
+    }
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        // 换新失败时尽量把旧版本放回原位，避免把安装弄丢。
+        if had_prev {
+            let _ = fs::rename(&prev, target);
+        }
+        return Err(format!("替换 {} 失败：{e}", target.display()));
+    }
+    Ok(if had_prev { Some(prev) } else { None })
+}
+
+/// 跑目标二进制 `--version` 并返回其输出（带 INTERNAL_ENV 防止触发派生 tick）。
+fn probe_binary_version(target: &Path) -> Option<String> {
+    let out = Command::new(target)
+        .arg("--version")
+        .env(crate::INTERNAL_ENV, "1")
+        .output()
+        .ok()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if stdout.contains("vibe-anchor") {
+        Some(stdout)
+    } else {
+        None
+    }
+}
+
+/// `--version` 输出里的版本号（第二个空白分隔词）是否等于 `latest`。
+fn version_output_matches(output: &str, latest: &str) -> bool {
+    output.split_whitespace().nth(1) == Some(latest)
 }
 
 fn resolve_target_bin(explicit: Option<&str>) -> Result<PathBuf, String> {
@@ -547,7 +612,25 @@ pub fn check_latest() -> Result<CheckOutcome, String> {
 
 /// 入口：返回进程退出码。
 /// `--check`：已是最新 0、有新版本 2（便于脚本判断）、出错 1。
+/// 同时把成功/失败写进 events.log（update.install / update.failed，失败带 error 字段），
+/// 便于事后按日志定位自动升级或手动升级出了什么问题。
 pub fn run(opts: &UpdateOptions) -> Result<i32, String> {
+    let r = run_inner(opts);
+    if let Err(e) = &r {
+        crate::events::log_with(
+            "update.failed",
+            &crate::events::current_session_env(),
+            &format!("更新失败：{e}"),
+            json!({
+                "version": opts.version.clone().unwrap_or_default(),
+                "error": e.clone(),
+            }),
+        );
+    }
+    r
+}
+
+fn run_inner(opts: &UpdateOptions) -> Result<i32, String> {
     let repo = repo();
     let current = env!("CARGO_PKG_VERSION").to_string();
     let explicit_tag = opts.version.as_deref().map(normalize_tag).transpose()?;
@@ -627,7 +710,7 @@ pub fn run(opts: &UpdateOptions) -> Result<i32, String> {
         // GitHub API 偶尔被限流/响应精简时 assets 可能为空：先用 HEAD 确认，
         // 仍 404 再看 releases/latest 重定向解析出的 tag（比如 latest 指向别的 tag）。
         let tag = latest_tag_from_redirect(&repo)?;
-        return run(&UpdateOptions {
+        return run_inner(&UpdateOptions {
             version: Some(tag),
             ..opts.clone()
         });
@@ -654,9 +737,34 @@ pub fn run(opts: &UpdateOptions) -> Result<i32, String> {
             if target.exists() {
                 println!(
                     "旧版本会备份为：{}",
-                    target.with_extension("prev").display()
+                    suffix_path(&target, ".prev").display()
                 );
             }
+        }
+        return Ok(0);
+    }
+
+    // 跨进程更新锁：下载/校验/替换全程持有，并发时后来者直接提示而不碰目标二进制。
+    let lock_path = update_lock_path();
+    let Some(_lock) = UpdateLock::acquire(&lock_path) else {
+        return Err(format!(
+            "另一个更新正在进行（锁文件 {} 被占用），请稍后重试",
+            lock_path.display()
+        ));
+    };
+    // 拿锁后再看一次目标二进制：并发/重复触发时，前一个进程可能刚装好同一版本，
+    // 幂等跳过避免重复替换与重复记录 update.install（显式 --force 仍允许重装）。
+    if !opts.force
+        && let Some(v) = probe_binary_version(&target)
+        && version_output_matches(&v, &latest)
+    {
+        if opts.json {
+            println!(
+                "{}",
+                json!({"ok": true, "current": current, "latest": latest, "update_available": false, "installed": false})
+            );
+        } else {
+            println!("已是最新版：v{latest}（{} 已就位）", target.display());
         }
         return Ok(0);
     }
@@ -666,6 +774,20 @@ pub fn run(opts: &UpdateOptions) -> Result<i32, String> {
     let result = install_into(&dir, &url, &asset, &target);
     let _ = fs::remove_dir_all(&dir);
     let installed = result?;
+    crate::events::log_with(
+        "update.install",
+        &crate::events::current_session_env(),
+        &format!("已升级到 {latest}（{}）", target.display()),
+        json!({
+            "current": current,
+            "latest": latest,
+            "tag": release.tag,
+            "asset": asset,
+            "url": url,
+            "target": target.to_string_lossy(),
+            "prev": installed.to_string_lossy(),
+        }),
+    );
 
     if opts.json {
         println!(
@@ -713,14 +835,7 @@ fn install_into(dir: &Path, url: &str, asset: &str, target: &Path) -> Result<Pat
     // 自动回滚到刚备份的旧版本并报错，避免把能用的安装彻底弄坏。
     // 自检必须在刷新软链之前做：一旦 install 把软链指向坏二进制，回滚就失去意义了。
     // 判据用 `--version`（任何历史版本都有），不用只在新版里存在的新参数。
-    let version = match Command::new(target)
-        .arg("--version")
-        .env(crate::INTERNAL_ENV, "1")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|v| v.contains("vibe-anchor"))
-    {
+    let version = match probe_binary_version(target) {
         Some(v) => v,
         None => {
             if let Some(p) = &prev {
@@ -767,6 +882,77 @@ mod tests {
 
     /// 改进程级环境变量的测试必须串行（cargo test 默认并行跑）。
     static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// T5 验收 #2：release.yml 的构建矩阵与 update.rs 的 asset_name/target_triple 逐项对齐。
+    /// 矩阵里的 4 个 target 必须都能由 target_triple 从 (os, arch, libc) 生成，
+    /// 且 asset_name(version, triple) 与 release.yml 的 `vibe-anchor-${version}-${target}` 一致；
+    /// musl 变体不在默认矩阵内，由 VIBE_ANCHOR_TARGET_LIBC=musl 显式选择（有单独单测）。
+    #[test]
+    fn release_matrix_targets_align_with_update_asset_names() {
+        let yml = fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(".github/workflows/release.yml"),
+        )
+        .expect("读取 .github/workflows/release.yml 失败");
+        // 提取 matrix include 里 `target: <triple>` 的 4 个三元组（去重保序）。
+        let mut targets: Vec<String> = Vec::new();
+        for line in yml.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("target:") {
+                let triple = rest.trim();
+                if !triple.is_empty() && !targets.iter().any(|x| x == triple) {
+                    targets.push(triple.to_string());
+                }
+            }
+        }
+        let mut targets_sorted = targets.clone();
+        targets_sorted.sort();
+        assert_eq!(
+            targets_sorted,
+            vec![
+                "aarch64-apple-darwin",
+                "aarch64-unknown-linux-gnu",
+                "x86_64-apple-darwin",
+                "x86_64-unknown-linux-gnu",
+            ],
+            "release.yml 构建矩阵应恰好是这 4 个 target，实际：{targets:?}"
+        );
+        // 每个矩阵 target 都必须能由 target_triple(os, arch, "")（Linux 默认 gnu）生成。
+        let cases: [(&str, &str, &str); 4] = [
+            ("x86_64-unknown-linux-gnu", "linux", "x86_64"),
+            ("aarch64-unknown-linux-gnu", "linux", "aarch64"),
+            ("aarch64-apple-darwin", "macos", "aarch64"),
+            ("x86_64-apple-darwin", "macos", "x86_64"),
+        ];
+        for (triple, os, arch) in cases {
+            assert!(targets.iter().any(|t| t == triple), "矩阵缺少 {triple}");
+            assert_eq!(
+                target_triple(os, arch, ""),
+                Some(triple),
+                "target_triple({os}, {arch}, \"\") 应与矩阵 {triple} 一致"
+            );
+            let asset = asset_name("0.2.0", triple);
+            assert_eq!(asset, format!("vibe-anchor-0.2.0-{triple}.tar.gz"));
+            // release.yml 打包规则：name="vibe-anchor-${version}-${{ matrix.target }}" + .tar.gz
+            assert!(
+                yml.contains("name=\"vibe-anchor-${version}-${{ matrix.target }}"),
+                "release.yml 资产命名规则变化，请同步 asset_name"
+            );
+        }
+        // musl：不在默认矩阵内，需显式 VIBE_ANCHOR_TARGET_LIBC=musl 选择，且不会被默认 host_target() 选中。
+        assert_eq!(
+            target_triple("linux", "x86_64", "musl"),
+            Some("x86_64-unknown-linux-musl")
+        );
+        assert_eq!(
+            target_triple("linux", "aarch64", "musl"),
+            Some("aarch64-unknown-linux-musl")
+        );
+        assert!(!targets.iter().any(|t| t.contains("musl")));
+        assert_eq!(
+            asset_name("0.2.0", "x86_64-unknown-linux-musl"),
+            "vibe-anchor-0.2.0-x86_64-unknown-linux-musl.tar.gz"
+        );
+    }
 
     #[test]
     fn platform_mapping_covers_gnu_musl_and_macos() {
@@ -985,10 +1171,12 @@ esac
         fs::write(&target, "OLD-BINARY").unwrap();
         set_executable(&target).unwrap();
 
+        let state = dir.join("state");
         unsafe {
             std::env::set_var("VIBE_ANCHOR_CURL", &fake_curl);
             std::env::set_var("VIBE_ANCHOR_TARGET", "x86_64-unknown-linux-gnu");
             std::env::set_var("VIBE_ANCHOR_BIN_PATH", &target);
+            std::env::set_var("VIBE_ANCHOR_STATE_DIR", &state);
             std::env::remove_var("VIBE_ANCHOR_RELEASE_BASE_URL");
             std::env::remove_var("VIBE_ANCHOR_BASE_URL");
             std::env::remove_var("VIBE_ANCHOR_API_URL");
@@ -1004,11 +1192,393 @@ esac
         assert_eq!(fs::read_to_string(&target).unwrap(), "OLD-BINARY");
         assert!(!suffix_path(&target, ".new").exists());
         assert!(!suffix_path(&target, ".prev").exists());
+        // 失败路径必须写一条 update.failed 事件，error 字段带真实原因（校验和失败）。
+        let events = crate::events::read_lines_at(&state.join("events.log"));
+        let failed: Vec<serde_json::Value> = events
+            .iter()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v.get("event").and_then(|e| e.as_str()) == Some("update.failed"))
+            .collect();
+        assert_eq!(failed.len(), 1, "应恰好记一条 update.failed：{events:#?}");
+        let ev = &failed[0];
+        assert_eq!(ev.get("version").and_then(|v| v.as_str()), Some("v9.9.9"));
+        let err_field = ev.get("error").and_then(|v| v.as_str()).unwrap_or("");
+        assert!(
+            err_field.contains("SHA256 校验失败"),
+            "error 字段应记录失败原因：{ev}"
+        );
+        // 坏校验和路径不应写 update.install 成功事件。
+        assert!(
+            !events
+                .iter()
+                .any(|l| l.contains("\"event\":\"update.install\"")),
+            "校验失败时不应记 update.install：{events:#?}"
+        );
         unsafe {
             std::env::remove_var("VIBE_ANCHOR_CURL");
             std::env::remove_var("VIBE_ANCHOR_TARGET");
             std::env::remove_var("VIBE_ANCHOR_BIN_PATH");
+            std::env::remove_var("VIBE_ANCHOR_STATE_DIR");
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 成功路径：真的下载、校验、替换一个假的新版本二进制，断言写 update.install 事件
+    /// （带 current/latest/target 字段），且不写 update.failed。
+    #[test]
+    fn successful_update_records_install_event() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("va-upd-oksum-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 造一个假 release 归档：里面是可执行的 vibe-anchor 9.9.9（--version 输出含 vibe-anchor）。
+        let pkg = dir.join("pack/vibe-anchor-9.9.9-x86_64-unknown-linux-gnu");
+        fs::create_dir_all(&pkg).unwrap();
+        let fake_bin = pkg.join("vibe-anchor");
+        fs::write(
+            &fake_bin,
+            "#!/bin/sh\ncase \"${1:-}\" in\n  --version) echo 'vibe-anchor 9.9.9 (test)' ;;\n  install) echo 'INSTALLED-BY-FAKE' ;;\nesac\n",
+        )
+        .unwrap();
+        set_executable(&fake_bin).unwrap();
+        let asset = asset_name("9.9.9", "x86_64-unknown-linux-gnu");
+        let tar_path = dir.join("pack").join(&asset);
+        let st = Command::new("tar")
+            .arg("-C")
+            .arg(dir.join("pack"))
+            .args(["-czf", &tar_path.to_string_lossy()])
+            .arg("vibe-anchor-9.9.9-x86_64-unknown-linux-gnu")
+            .status()
+            .unwrap();
+        assert!(st.success(), "构造 tar.gz 失败");
+        let sum = sha256_file(&tar_path).unwrap();
+        let sums = dir.join("pack/SHA256SUMS");
+        fs::write(&sums, format!("{sum}  {asset}\n")).unwrap();
+
+        // 假 curl：把归档与 SHA256SUMS 按 URL 后缀复制到 -o 目标；API 返回 latest JSON。
+        let fake_curl = dir.join("curl");
+        fs::write(
+            &fake_curl,
+            format!(
+                "#!/bin/sh\nout=\"\"; url=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    -fsSL|--retry|--max-time|-H) shift 2 ;;\n    *) url=\"$1\"; shift ;;\n  esac\ndone\ncase \"$url\" in\n  *SHA256SUMS) cp '{}' \"$out\" ;;\n  *.tar.gz) cp '{}' \"$out\" ;;\n  *) printf '{{\"tag_name\":\"v9.9.9\",\"assets\":[{{\"name\":\"{}\"}},{{\"name\":\"SHA256SUMS\"}}]}}' ;;\nesac\n",
+                sums.display(),
+                tar_path.display(),
+                asset
+            ),
+        )
+        .unwrap();
+        set_executable(&fake_curl).unwrap();
+
+        let target = dir.join("vibe-anchor");
+        fs::write(&target, "OLD-BINARY").unwrap();
+        set_executable(&target).unwrap();
+        let state = dir.join("state");
+        unsafe {
+            std::env::set_var("VIBE_ANCHOR_CURL", &fake_curl);
+            std::env::set_var("VIBE_ANCHOR_TARGET", "x86_64-unknown-linux-gnu");
+            std::env::set_var("VIBE_ANCHOR_BIN_PATH", &target);
+            std::env::set_var("VIBE_ANCHOR_STATE_DIR", &state);
+            std::env::remove_var("VIBE_ANCHOR_RELEASE_BASE_URL");
+            std::env::remove_var("VIBE_ANCHOR_BASE_URL");
+            std::env::remove_var("VIBE_ANCHOR_API_URL");
+        }
+        let opts = UpdateOptions {
+            version: Some("v9.9.9".into()),
+            force: true,
+            json: true,
+            ..Default::default()
+        };
+        let code = run(&opts).expect("更新应成功");
+        assert_eq!(code, 0);
+        let ver = Command::new(&target).arg("--version").output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&ver.stdout).contains("vibe-anchor 9.9.9"),
+            "目标二进制应已替换为新版本"
+        );
+        let events = crate::events::read_lines_at(&state.join("events.log"));
+        let installed: Vec<serde_json::Value> = events
+            .iter()
+            .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+            .filter(|v| v.get("event").and_then(|e| e.as_str()) == Some("update.install"))
+            .collect();
+        assert_eq!(
+            installed.len(),
+            1,
+            "成功应记一条 update.install：{events:#?}"
+        );
+        let ev = &installed[0];
+        assert_eq!(ev.get("latest").and_then(|v| v.as_str()), Some("9.9.9"));
+        assert_eq!(ev.get("tag").and_then(|v| v.as_str()), Some("v9.9.9"));
+        assert_eq!(
+            ev.get("target").and_then(|v| v.as_str()),
+            Some(target.to_string_lossy().as_ref())
+        );
+        assert!(
+            !events
+                .iter()
+                .any(|l| l.contains("\"event\":\"update.failed\"")),
+            "成功路径不应写 update.failed：{events:#?}"
+        );
+        unsafe {
+            std::env::remove_var("VIBE_ANCHOR_CURL");
+            std::env::remove_var("VIBE_ANCHOR_TARGET");
+            std::env::remove_var("VIBE_ANCHOR_BIN_PATH");
+            std::env::remove_var("VIBE_ANCHOR_STATE_DIR");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 更新锁语义：内容含 pid 与 token；持锁期间第二个进程 acquire 返回 None 且不改锁；
+    /// 超过 600 秒的过期锁被回收；Drop 只删 token 与自身相同的锁。
+    #[test]
+    fn update_lock_records_pid_token_and_reclaims_only_stale_lock() {
+        let dir = std::env::temp_dir().join(format!("va-upd-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(UPDATE_LOCK_FILE);
+
+        let first = UpdateLock::acquire(&p).expect("首次拿锁");
+        let content = fs::read_to_string(&p).unwrap();
+        assert!(
+            content.contains(&format!("pid={}", std::process::id())),
+            "锁内容应含 pid：{content}"
+        );
+        assert!(
+            crate::util::lock_field(&content, "token").is_some(),
+            "锁内容应含 token：{content}"
+        );
+        assert!(
+            crate::util::lock_field(&content, "time").is_some(),
+            "锁内容应含时间：{content}"
+        );
+        let first_token = crate::util::lock_field(&content, "token")
+            .unwrap()
+            .to_string();
+
+        // 持锁期间第二个进程（再次 acquire）拿不到锁，锁内容不被改动。
+        assert!(UpdateLock::acquire(&p).is_none(), "持锁期间应返回 None");
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            content,
+            "持锁期间锁内容不得被改动"
+        );
+
+        // Drop 只删 token 相同的锁：把内容换成别人的 token，drop 后锁仍在。
+        fs::write(&p, "pid=999 token=other token-time=1\n").unwrap();
+        drop(first);
+        assert!(p.exists(), "token 不同时 Drop 不得删锁");
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "pid=999 token=other token-time=1\n"
+        );
+
+        // 刚写的锁（未过期）不能被回收，acquire 返回 None。
+        assert!(UpdateLock::acquire(&p).is_none(), "未过期锁应返回 None");
+
+        // 超过 LOCK_STALE_SECS 的过期锁应被回收并可重新拿到。
+        let stale = dir.join("stale.lock");
+        fs::write(&stale, "pid=1 token=old\n").unwrap();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(crate::util::LOCK_STALE_SECS as u64 + 60);
+        fs::File::options()
+            .write(true)
+            .open(&stale)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let second = UpdateLock::acquire(&stale).expect("过期锁应被回收后重新拿到");
+        let new_content = fs::read_to_string(&stale).unwrap();
+        assert_ne!(
+            crate::util::lock_field(&new_content, "token"),
+            Some("old"),
+            "回收后应写入自己的 token"
+        );
+        assert_ne!(first_token, "old");
+        drop(second);
+        assert!(!stale.exists(), "Drop 应删除自己持有的锁");
+
+        // 锁路径默认跟随 state_dir（改环境变量必须持 ENV_LOCK，避免干扰其他测试）。
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = std::env::var_os("VIBE_ANCHOR_STATE_DIR");
+        unsafe { std::env::set_var("VIBE_ANCHOR_STATE_DIR", &dir) };
+        assert_eq!(update_lock_path(), dir.join(UPDATE_LOCK_FILE));
+        match saved {
+            Some(v) => unsafe { std::env::set_var("VIBE_ANCHOR_STATE_DIR", v) },
+            None => unsafe { std::env::remove_var("VIBE_ANCHOR_STATE_DIR") },
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// replace_binary 并发调用：临时文件名唯一（含 pid）不互相踩踏；
+    /// 全部结束后目标二进制可执行且是某个新版本，无 `.new.*` 临时文件残留，`.prev` 备份由 rename 生成。
+    #[test]
+    fn replace_binary_concurrent_calls_leave_no_temp_files_and_target_runs() {
+        let dir = std::env::temp_dir().join(format!("va-upd-race-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let target = dir.join("vibe-anchor");
+        fs::write(&target, "#!/bin/sh\necho 'vibe-anchor 0.0.1 (old)'\n").unwrap();
+        set_executable(&target).unwrap();
+
+        let pid = std::process::id();
+        let mut handles = Vec::new();
+        for i in 0..8 {
+            let dir2 = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                let src = dir2.join(format!("src-{i}"));
+                fs::write(
+                    &src,
+                    format!("#!/bin/sh\necho 'vibe-anchor 9.9.{i} (new)'\n"),
+                )
+                .unwrap();
+                set_executable(&src).unwrap();
+                replace_binary(&src, &dir2.join("vibe-anchor"))
+            }));
+        }
+        for h in handles {
+            h.join().unwrap().expect("并发 replace_binary 不应报错");
+        }
+        // 目标可执行且输出版本属于某个新版本。
+        let out = Command::new(&target).arg("--version").output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("vibe-anchor 9.9."),
+            "目标应是某个新版本：{stdout}"
+        );
+        assert!(out.status.success());
+        // 无残留临时文件（新名带 pid + 纳秒 + 序号）。
+        let leftovers: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with("vibe-anchor.new"))
+            .collect();
+        assert!(leftovers.is_empty(), "不应有临时文件残留：{leftovers:?}");
+        // .prev 备份存在且可执行（rename 生成的旧版本之一）。
+        let prev = suffix_path(&target, ".prev");
+        assert!(prev.exists(), "应有 .prev 备份");
+        let out_prev = Command::new(&prev).arg("--version").output().unwrap();
+        assert!(out_prev.status.success(), ".prev 应仍可执行");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 并发 update 进程：同一目标二进制同时起多个 update（各自独立进程，共享 state_dir 锁），
+    /// 只有一个进程真正安装成功并记 update.install，其余返回「另一个更新正在进行」且不改目标。
+    #[test]
+    fn concurrent_update_processes_only_one_installs() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("va-upd-conc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // 构造假 release：一个可执行的 9.9.9 假二进制，install 故意 sleep 一下拉长持锁窗口。
+        let pkg = dir.join("pack/vibe-anchor-9.9.9-x86_64-unknown-linux-gnu");
+        fs::create_dir_all(&pkg).unwrap();
+        let fake_bin = pkg.join("vibe-anchor");
+        fs::write(
+            &fake_bin,
+            "#!/bin/sh\ncase \"${1:-}\" in\n  --version) echo 'vibe-anchor 9.9.9 (test)' ;;\n  install) sleep 0.4; echo 'INSTALLED-BY-FAKE' ;;\nesac\n",
+        )
+        .unwrap();
+        set_executable(&fake_bin).unwrap();
+        let asset = asset_name("9.9.9", "x86_64-unknown-linux-gnu");
+        let tar_path = dir.join("pack").join(&asset);
+        let st = Command::new("tar")
+            .arg("-C")
+            .arg(dir.join("pack"))
+            .args(["-czf", &tar_path.to_string_lossy()])
+            .arg("vibe-anchor-9.9.9-x86_64-unknown-linux-gnu")
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let sum = sha256_file(&tar_path).unwrap();
+        let sums = dir.join("pack/SHA256SUMS");
+        fs::write(&sums, format!("{sum}  {asset}\n")).unwrap();
+        let fake_curl = dir.join("curl");
+        fs::write(
+            &fake_curl,
+            format!(
+                "#!/bin/sh\nout=\"\"; url=\"\"\nwhile [ $# -gt 0 ]; do\n  case \"$1\" in\n    -o) out=\"$2\"; shift 2 ;;\n    -fsSL|--retry|--max-time|-H) shift 2 ;;\n    *) url=\"$1\"; shift ;;\n  esac\ndone\ncase \"$url\" in\n  *SHA256SUMS) cp '{}' \"$out\" ;;\n  *.tar.gz) cp '{}' \"$out\" ;;\n  *) printf '{{\"tag_name\":\"v9.9.9\",\"assets\":[{{\"name\":\"{}\"}},{{\"name\":\"SHA256SUMS\"}}]}}' ;;\nesac\n",
+                sums.display(),
+                tar_path.display(),
+                asset
+            ),
+        )
+        .unwrap();
+        set_executable(&fake_curl).unwrap();
+
+        let target = dir.join("vibe-anchor");
+        fs::write(&target, "#!/bin/sh\necho 'vibe-anchor 0.0.1 (old)'\n").unwrap();
+        set_executable(&target).unwrap();
+        let state = dir.join("state");
+        let exe = std::env::current_exe().unwrap();
+        // cargo test 的可执行文件是测试二进制，不是 vibe-anchor；用当前 build 产物。
+        let bin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/release/vibe-anchor");
+        assert!(
+            bin.exists(),
+            "需要先 cargo build --release：{}",
+            bin.display()
+        );
+        let _ = exe;
+
+        // 真正并发 spawn：不立刻 wait，全部启动后再统一收集输出。
+        let mut children = Vec::new();
+        for _ in 0..6 {
+            let child = Command::new(&bin)
+                .args(["update", "--version", "9.9.9", "--bin"])
+                .arg(&target)
+                .env("VIBE_ANCHOR_CURL", &fake_curl)
+                .env("VIBE_ANCHOR_TARGET", "x86_64-unknown-linux-gnu")
+                .env("VIBE_ANCHOR_BIN_PATH", &target)
+                .env("VIBE_ANCHOR_STATE_DIR", &state)
+                .env("VIBE_ANCHOR_AUTO_UPDATE", "0")
+                .env_remove("VIBE_ANCHOR_RELEASE_BASE_URL")
+                .env_remove("VIBE_ANCHOR_BASE_URL")
+                .env_remove("VIBE_ANCHOR_API_URL")
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn update");
+            children.push(child);
+        }
+        let outputs: Vec<_> = children
+            .into_iter()
+            .map(|c| c.wait_with_output().unwrap())
+            .collect();
+        let _ok_count = outputs.iter().filter(|o| o.status.success()).count();
+        let busy_count = outputs
+            .iter()
+            .filter(|o| String::from_utf8_lossy(&o.stderr).contains("另一个更新正在进行"))
+            .count();
+        // 持锁窗口内到场的进程明确提示；锁释放后迟到的进程走幂等跳过。
+        // 无论哪种，目标版本必须正确且成功安装只发生一次。
+        let skipped = outputs
+            .iter()
+            .filter(|o| {
+                let so = String::from_utf8_lossy(&o.stdout);
+                so.contains("已是最新版") || so.contains("已就位")
+            })
+            .count();
+        assert!(
+            busy_count + skipped >= 1,
+            "其余进程应提示忙碌或幂等跳过（busy={busy_count}, skipped={skipped}）：{outputs:?}"
+        );
+        let ver = Command::new(&target).arg("--version").output().unwrap();
+        assert!(
+            String::from_utf8_lossy(&ver.stdout).contains("vibe-anchor 9.9.9"),
+            "目标应升级到 9.9.9"
+        );
+        let events = crate::events::read_lines_at(&state.join("events.log"));
+        let installs = events
+            .iter()
+            .filter(|l| l.contains("\"event\":\"update.install\""))
+            .count();
+        assert_eq!(installs, 1, "update.install 应恰好 1 条：{events:#?}");
+        assert!(
+            !state.join(UPDATE_LOCK_FILE).exists(),
+            "结束后不得残留 update.lock"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

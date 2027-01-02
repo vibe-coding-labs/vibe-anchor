@@ -28,8 +28,8 @@ use crate::util::now_secs;
 
 pub const CHECK_FILE: &str = "update-check.json";
 pub const LOCK_FILE: &str = "update-tick.lock";
-/// 锁的过期时间：持锁进程崩溃不会永久卡住后续检查。
-const LOCK_STALE_SECS: i64 = 600;
+/// 锁的过期时间：持锁进程崩溃不会永久卡住后续检查（与 `util::FileLock` 共用）。
+pub const LOCK_STALE_SECS: i64 = crate::util::LOCK_STALE_SECS;
 
 fn env_flag(names: &[&str]) -> Option<String> {
     for n in names {
@@ -162,49 +162,18 @@ pub fn is_due(prev: Option<&CheckState>, interval: u64, now: i64) -> bool {
 }
 
 /// tick 互斥锁：并发命令 / 定时器同时到期时，只让一个真的去请求 GitHub。
-/// 返回 `Some(guard)` 表示拿到锁；`None` 表示别的进程正在跑。
-pub struct TickLock {
-    path: PathBuf,
-}
+/// 底层复用 `util::FileLock`（O_EXCL + pid/token 内容 + 过期回收前校验持有者 +
+/// Drop 只删 token 匹配的锁），不会误删别人刚新建的锁。
+pub type TickLock = crate::util::FileLock;
 
-impl TickLock {
-    pub fn acquire(path: &Path) -> Option<TickLock> {
-        let now = now_secs();
-        // 过期锁（崩溃残留）直接删掉；10 分钟远超一次检查的耗时。
-        if let Ok(meta) = fs::metadata(path)
-            && let Ok(mtime) = meta.modified()
-        {
-            // 用「当前时间 - mtime」而不是 `mtime.elapsed()`：后者在 mtime 略早于本地时钟
-            // （`touch -d` 造旧文件、或时钟跳变）时会直接报错并落到 0，过期锁就回收不到。
-            let age = match mtime.duration_since(std::time::UNIX_EPOCH) {
-                Ok(d) => now.saturating_sub(d.as_secs() as i64),
-                Err(_) => LOCK_STALE_SECS + 1, // 早于 1970 的时间戳必然过期
-            };
-            if age > LOCK_STALE_SECS {
-                let _ = fs::remove_file(path);
-            }
-        }
-        // create_new 是原子 O_EXCL：多个进程同时到达只有一个成功。
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-        {
-            Ok(mut f) => {
-                use std::io::Write;
-                let _ = writeln!(f, "{now}");
-                Some(TickLock {
-                    path: path.to_path_buf(),
-                })
-            }
-            Err(_) => None,
-        }
-    }
-}
-
-impl Drop for TickLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+/// 锁文件当前是否被一个**未过期**的持有者占用（判定语义与 `FileLock` 回收过期锁一致）：
+/// - 文件不存在 → false（没有 tick 在跑）；
+/// - 文件存在且 mtime 已超过 `LOCK_STALE_SECS` → false（崩溃残留，可被回收）；
+/// - 文件存在且未过期 → true（另一个 tick 正在跑，不要重复派生）。
+pub fn tick_running(lock_path: &Path, now: i64) -> bool {
+    match fs::metadata(lock_path) {
+        Ok(meta) => !crate::util::lock_is_stale(&meta, now),
+        Err(_) => false,
     }
 }
 
@@ -351,8 +320,10 @@ pub fn spawn_background_if_due(cfg: &UpdateConfig) {
     }
     // 后台 tick 自己会抢锁；这里先探测一次锁，有 tick 在跑就不再派生，
     // 避免并发（如脚本里连调多个 vc）拉起一串重复进程。
+    // 注意：只有「未过期的锁」才算有 tick 在跑。崩溃残留的过期锁若不视为失效，
+    // 派生的判断会一直早退，直到过期锁被回收，自动升级整个卡住。
     let lock_path = state_dir().join(LOCK_FILE);
-    if lock_path.exists() {
+    if tick_running(&lock_path, now_secs()) {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
@@ -456,6 +427,72 @@ mod tests {
         fs::write(&p, "1").unwrap();
         set_mtime(&p, future);
         assert!(TickLock::acquire(&p).is_none(), "未来时间戳的锁不应被回收");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// 另一进程持有且未过期：acquire 必须返回 None，且不能删/改这把锁；
+    /// 该进程 Drop 自己的锁时，若路径上已经是别人新建的锁（token 不同），不能误删。
+    #[test]
+    fn tick_lock_respects_other_holder_and_drop_never_deletes_foreign_lock() {
+        let dir = std::env::temp_dir().join(format!("va-auf-tick-hold-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(LOCK_FILE);
+        // 模拟另一进程持有未过期锁（内容含 pid 与 token）
+        fs::write(&p, "pid=424242 token=other-holder-token time=1700000000\n").unwrap();
+        assert!(
+            TickLock::acquire(&p).is_none(),
+            "另一进程持有且未过期时应返回 None"
+        );
+        assert_eq!(
+            fs::read_to_string(&p).unwrap(),
+            "pid=424242 token=other-holder-token time=1700000000\n",
+            "不能改动别人持有的锁"
+        );
+
+        // 验证 Drop 只删 token 相同的锁：
+        let stale = dir.join("other-path.lock");
+        fs::write(&stale, "pid=424242 token=holder-1 time=1700000000\n").unwrap();
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(LOCK_STALE_SECS as u64 + 60);
+        set_mtime(&stale, old);
+        let ours = TickLock::acquire(&stale).expect("过期锁被回收后自己拿到锁");
+        let ours_content = fs::read_to_string(&stale).unwrap();
+        let ours_token = crate::util::lock_field(&ours_content, "token")
+            .expect("新锁含 token")
+            .to_string();
+        assert!(
+            ours_content.contains(&format!("pid={}", std::process::id())),
+            "锁内容应含 pid：{ours_content}"
+        );
+        // 模拟锁过期后别人在同一路径新建了锁：内容 token 已变
+        fs::write(&stale, "pid=999 token=someone-else time=1\n").unwrap();
+        drop(ours);
+        assert_eq!(
+            fs::read_to_string(&stale).unwrap(),
+            "pid=999 token=someone-else time=1\n",
+            "Drop 不得误删别人新建的锁"
+        );
+        assert_ne!(ours_token, "someone-else");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `tick_running`：不存在 → false；未过期锁（有 tick 在跑）→ true；
+    /// 过期锁（崩溃残留，可回收）→ false，不能因此永久阻断后台派生的自动升级。
+    #[test]
+    fn tick_running_ignores_missing_and_stale_lock() {
+        let dir = std::env::temp_dir().join(format!("va-auf-running-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(LOCK_FILE);
+        let now = crate::util::now_secs();
+        assert!(!tick_running(&p, now), "锁不存在时没有 tick 在跑");
+        fs::write(&p, "pid=1 token=live time=1\n").unwrap();
+        assert!(tick_running(&p, now), "未过期锁应视为有 tick 在跑");
+        let old = std::time::SystemTime::now()
+            - std::time::Duration::from_secs(LOCK_STALE_SECS as u64 + 60);
+        set_mtime(&p, old);
+        assert!(!tick_running(&p, now), "过期锁不应阻断后台派生 tick");
         let _ = fs::remove_dir_all(&dir);
     }
 

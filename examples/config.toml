@@ -39,3 +39,8 @@ auto_compact_window = 150000   # Claude 家族注入 CLAUDE_CODE_AUTO_COMPACT_WI
 enabled = true                 # 总开关
 interval_hours = 24            # 两次自动检查的最小间隔小时数（0 = 不做定时检查）
 auto_install = true            # 发现新版本直接安装（false = 只提示，运行 `vc up` 手动更新）
+
+[logging]
+# events.log 轮转（JSON Lines 事件日志，路径见 `vc config --json` 的 logging 段）
+events_log_mb = 10             # 单份上限 MB；0 = 不按大小轮转
+events_log_keep = 3            # 旧份保留数量：events.log.1 .. .N

@@ -80,7 +80,8 @@ vc up                        # 同上，短别名
 `update` 请求 `https://api.github.com/repos/vibe-coding-labs/vibe-anchor/releases/latest`，
 按平台选择 `vibe-anchor-<版本>-<target-triple>.tar.gz`（Linux x86_64/aarch64 的 gnu 或 musl、
 macOS x86_64/arm64），用 `SHA256SUMS` 校验，旧版本备份为 `vibe-anchor.prev`，新二进制跑不起来
-会自动回滚。`--version v0.2.0` 装指定版本，`--force` 重装最新版，`--dry-run` 只打印计划，
+会自动回滚。多个 `update` 进程并发时由 `<state>/update.lock`（O_EXCL，内容含 pid/token/时间，超过 600 秒视为过期可回收）
+互斥，没抢到锁的进程提示「另一个更新正在进行」且不会改动目标二进制。`--version v0.2.0` 装指定版本，`--force` 重装最新版，`--dry-run` 只打印计划，
 `--json` 输出机器可读结果。走 `curl`，与 `install.sh` 一致；`VIBE_ANCHOR_REPO`、
 `VIBE_ANCHOR_API_URL`、`VIBE_ANCHOR_RELEASE_BASE_URL`、`VIBE_ANCHOR_BIN_PATH`、
 `VIBE_ANCHOR_GITHUB_TOKEN` 可覆盖默认值。
@@ -207,7 +208,7 @@ vibe-claude reconcile  # 目录改名后认领会话、报告游离/孤儿会话
 | `autostart` | `as` | `recover` | `rec` | `reconcile` | `rc` |
 | `keep` | `kp` | `prune` | `pr` | `goal` | `go` |
 | `doctor` | `doc` | `events` | `e` | `config` | `cfg` |
-| `update` | `up` | | | | |
+| `update` | `up` | `bug-report` | `diag` | | |
 
 ### 只想换个启动脚本（例如从 cc-opendesign-008 切到 cc-opendesign-004）？
 
@@ -340,7 +341,7 @@ vibe-goal human-detach --dir D --session S [--session-id ID] [--pid P]          
   - 有 `validate` 命令时，它**只**能自动覆盖第 1 条标准，且必须**连续通过 `min_validate_rounds` 轮**（默认 2；`task-add --min-validate-rounds N` 可调，失败即清零）。
   - 第 2 条起一律要真证据 —— 避免「validate 绿了就把所有标准打勾」的假验收。
   - **质量门禁**：`goal achieve` 会同步跑一遍 validate，失败直接拒绝；hook 自动 achieve 也要求 validate 已通过（`validate_passes >= 1`）。
-  - **可观测性事件日志**：`~/.local/state/vibe-anchor/events.log`（JSON Lines，10MiB 轮转）记录所有会导致会话变化的行为——`attach.begin`/`attach.mode`/`attach.end`、`view.start`/`view.spawn`/`view.attach_failed`/`view.end`、`view.cleanup`/`view.cleanup_done`/`view.switch_back`、`view.guard_cleanup`、`detach`、`kill`、`restart`、`release`、`guard.blocked`、`ensure.dead_session`/`ensure.respawn`/`ensure.start`、`goal.rotate`/`session.rebuild_kill` 等，每条带时间、pid/ppid、`role`（claude/human）、`caller_session`、完整 argv、操作前 attached/mode。用 `vibe-anchor events [--session 名] [--tail N]` 查看；排查「会话莫名退出」先看它。AI/Claude 子 shell（`CLAUDECODE`/`VIBE_ANCHOR_SESSION`）对有人连着或 `hold` 中的会话执行 detach/kill/release/restart 会被拒绝（`guard.blocked`），需 `VIBE_ANCHOR_AGENT_FORCE=1` 才放行。`_view` 内层 attach 失败会重试 2 次，并把失败原因用 `display-message` 显示到外层客户端。
+  - **可观测性事件日志**：`~/.local/state/vibe-anchor/events.log`（JSON Lines，10MiB 轮转）记录所有会导致会话变化的行为——`attach.begin`/`attach.mode`/`attach.end`、`view.start`/`view.spawn`/`view.attach_failed`/`view.end`、`view.cleanup`/`view.cleanup_done`/`view.switch_back`、`view.guard_cleanup`、`detach`、`kill`、`restart`、`release`、`guard.blocked`、`ensure.dead_session`/`ensure.respawn`/`ensure.start`、`goal.rotate`/`session.rebuild_kill` 等，每条带时间、pid/ppid、`role`（claude/human）、`caller_session`、完整 argv、操作前 attached/mode。用 `vibe-anchor events [--session 名] [--tail N]` 查看；支持 `--event`/`--grep`/`--since`/`--until` 过滤，`vibe-anchor events --summary [--json]` 输出按 event 的计数汇总；排查「会话莫名退出」先看它。每条 CLI 子命令也会记 `cmd` 事件（`sub`/`exit_code`/`duration_ms`/`error`），panic hook 记 `panic` 事件（`message`/`location`）。一键收集可贴给维护者的诊断包：`vibe-anchor bug-report`（别名 `diag`；`--json` 机器可读；token/密钥已脱敏）。AI/Claude 子 shell（`CLAUDECODE`/`VIBE_ANCHOR_SESSION`）对有人连着或 `hold` 中的会话执行 detach/kill/release/restart 会被拒绝（`guard.blocked`），需 `VIBE_ANCHOR_AGENT_FORCE=1` 才放行。`_view` 内层 attach 失败会重试 2 次，并把失败原因用 `display-message` 显示到外层客户端。
 - **证据质量**：`goal evidence` 拒绝过短（<8 字）或敷衍证据（`done`/`ok`/`完成`/`全部完成，测试通过` 等）；必须带真实可复核锚点（存在的文件路径 / 命令 / 输出数字，如 `cargo test --release passed exit 0`、`src/x.rs:10`）；同一句证据不能重复（同 criterion 或跨 criterion 复贴）；.validate 自动记的 c1 与 tag 证据带 `auto` 标记，人工为主；`goal verify`/`audit`/`status`/`report` 输出证据合格率、重复证据、有效覆盖与 auto/human 分布。
 - **完整工作流**：continuation prompt 要求像完整团队一样「调研 → 方案 → 实现 → 编译 → 测试 → 自审 → 交付」，不能只做最小一步就停；`goal start` 输出同样带质量要求。
 - **首轮即干**：`goal start` 的输出直接点名当前任务并要求立即动手；`vibe-anchor start --no-attach` 起来后发现该目录有 pursuing 的 goal，会先把一条「立即开工」短指令投进会话（`SessionStart` 上下文只在会话启动时注入一次，交互式 claude 停在空提示符不会自己动）；新会话启动时 `SessionStart` hook 也会注入完整目标+当前任务+验收标准。
@@ -454,6 +455,8 @@ vibe-anchor ensure --dry-run
 vibe-anchor rename  <目标> <新名>
 
 vibe-anchor doctor [--fix]      # 体检：tmux、claude、61 个 cc-* 启动器、linger、Pillow、detach hook…
+vibe-anchor events --summary    # 按 event 的计数汇总（total/failed/by_event）；--json 供脚本消费
+vibe-anchor bug-report          # 一键诊断包（别名 diag；已脱敏）
 vibe-anchor config              # 当前生效配置
 ```
 

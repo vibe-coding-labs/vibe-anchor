@@ -57,6 +57,27 @@ pub struct Config {
     pub launch: LaunchLayer,
     /// 自动更新（[update] 表）
     pub update: UpdateConfig,
+    /// 日志轮转（[logging] 表）
+    pub logging: LoggingConfig,
+}
+
+/// `[logging]`：events.log 轮转阈值与保留份数。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct LoggingConfig {
+    /// events.log 单份大小上限（MB）；0 = 不按大小轮转
+    pub events_log_mb: u64,
+    /// 轮转后最多保留几份旧文件（events.log.1 .. events.log.N）；0 = 不保留旧份
+    pub events_log_keep: usize,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        LoggingConfig {
+            events_log_mb: 10,
+            events_log_keep: 3,
+        }
+    }
 }
 
 /// `[update]`：自动更新开关。默认开启——连 GitHub Releases 检测新版本并自更新。
@@ -169,6 +190,7 @@ impl Default for Config {
             limits: Limits::default(),
             launch: LaunchLayer::default(),
             update: UpdateConfig::default(),
+            logging: LoggingConfig::default(),
         }
     }
 }
@@ -341,6 +363,10 @@ mod tests {
         assert_eq!(
             cfg.update, d.update,
             "examples/config.toml 的 [update] 应与默认值一致"
+        );
+        assert_eq!(
+            cfg.logging, d.logging,
+            "examples/config.toml 的 [logging] 应与默认值一致"
         );
     }
 
